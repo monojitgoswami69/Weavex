@@ -1,0 +1,1582 @@
+/**
+ * Asynchronous architecture detector for Weavex.
+ *
+ * Detects and links:
+ *   1. Node.js EventEmitter & Socket.IO (emit / on / once / addListener)
+ *   2. Bull / BullMQ (Queue / add / Worker / process)
+ *   3. Celery (Python @task / @shared_task / .delay / .apply_async / beat_schedule)
+ *   4. Cron & Scheduled Tasks (node-cron, cron, NestJS @Cron, Python APScheduler)
+ *   5. Redis Pub/Sub, Kafka, and AMQP / RabbitMQ topics
+ *
+ * Publishers and subscribers are connected to the same canonical
+ * `event:${name}`, `queue:${name}`, and `topic:${name}` nodes so indirect
+ * asynchronous flows remain connected across files.
+ */
+
+import path from 'node:path';
+import ts from 'typescript';
+import { makeEvidence, PROVENANCE } from '../schema.mjs';
+import { programFor } from '../typescript.mjs';
+
+const DETECTOR = 'async';
+
+const JS_EXT_RE = /\.(?:[cm]?js|[cm]?ts|[jt]sx)$/i;
+const PY_EXT_RE = /\.py$/i;
+
+const EVENT_PACKAGES = new Set(['events', 'node:events']);
+const SOCKET_IO_PACKAGES = new Set(['socket.io', 'socket.io-client']);
+const BULL_PACKAGES = new Set(['bull', 'bullmq']);
+const NODE_CRON_PACKAGES = new Set(['node-cron']);
+const CRON_PACKAGES = new Set(['cron']);
+const NEST_SCHEDULE_PACKAGES = new Set(['@nestjs/schedule']);
+const REDIS_PACKAGES = new Set(['redis', 'ioredis', '@redis/client']);
+const KAFKA_PACKAGES = new Set(['kafkajs']);
+const AMQP_PACKAGES = new Set(['amqplib', 'amqplib/callback_api']);
+
+const cleanPath = (value) => String(value ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+
+const isFunctionLike = (node) =>
+  ts.isFunctionDeclaration(node) ||
+  ts.isMethodDeclaration(node) ||
+  ts.isFunctionExpression(node) ||
+  ts.isArrowFunction(node) ||
+  ts.isConstructorDeclaration(node) ||
+  ts.isGetAccessorDeclaration(node) ||
+  ts.isSetAccessorDeclaration(node);
+
+function getStringLiteralValue(node) {
+  if (!node) return null;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text;
+  }
+  return null;
+}
+
+function getPropertyNameText(nameNode) {
+  if (!nameNode) return null;
+  if (ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode) || ts.isNumericLiteral(nameNode)) {
+    return nameNode.text;
+  }
+  return null;
+}
+
+function getLine(sf, node) {
+  return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+}
+
+function getObjectProperty(objLiteral, propName) {
+  if (!objLiteral || !ts.isObjectLiteralExpression(objLiteral)) return null;
+  for (const prop of objLiteral.properties) {
+    if (ts.isPropertyAssignment(prop) && getPropertyNameText(prop.name) === propName) {
+      return prop.initializer;
+    }
+    if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === propName) {
+      return prop.name;
+    }
+  }
+  return null;
+}
+
+function getRootIdentifierName(expr) {
+  let cur = expr;
+  while (cur) {
+    if (ts.isIdentifier(cur)) return cur.text;
+    if (ts.isPropertyAccessExpression(cur)) cur = cur.expression;
+    else if (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+    else if (ts.isNonNullExpression(cur)) cur = cur.expression;
+    else if (ts.isAsExpression(cur)) cur = cur.expression;
+    else return null;
+  }
+  return null;
+}
+
+function getCalleeName(expr) {
+  if (ts.isIdentifier(expr)) return expr.text;
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+  return null;
+}
+
+function isExportedDeclaration(node) {
+  if (!node.modifiers) return false;
+  return node.modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+}
+
+function resolveLocalModule(fromFile, specifier, allFiles) {
+  if (!specifier || !specifier.startsWith('.')) return null;
+  const fromDir = path.posix.dirname(fromFile);
+  const base = path.posix.normalize(path.posix.join(fromDir, specifier));
+  const candidates = [base];
+  const exts = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+  for (const ext of exts) candidates.push(`${base}${ext}`);
+  for (const ext of exts) candidates.push(`${base}/index${ext}`);
+  if (/\.js$/.test(base)) {
+    const stem = base.slice(0, -3);
+    for (const ext of ['.ts', '.tsx', '.mts', '.cts']) candidates.unshift(`${stem}${ext}`);
+  }
+  for (const cand of candidates) {
+    const cleaned = cleanPath(cand);
+    if (Object.hasOwn(allFiles, cleaned)) return cleaned;
+  }
+  return null;
+}
+
+function buildGraphNodeIndex(builder) {
+  const byFileLineName = new Map();
+  const byFileName = new Map();
+  for (const node of builder.nodes.values()) {
+    if (!node.file || node.type === 'file') continue;
+    const file = cleanPath(node.file);
+    if (node.name && node.line != null) {
+      const key = `${file}\0${node.line}\0${node.name}`;
+      if (!byFileLineName.has(key)) byFileLineName.set(key, []);
+      byFileLineName.get(key).push(node);
+    }
+    if (node.name) {
+      const fkey = `${file}\0${node.name}`;
+      if (!byFileName.has(fkey)) byFileName.set(fkey, []);
+      byFileName.get(fkey).push(node);
+    }
+  }
+  return { byFileLineName, byFileName };
+}
+
+function findEnclosingNode(nodeIndex, sf, file, astNode) {
+  let name = astNode.name && (ts.isIdentifier(astNode.name) || ts.isStringLiteral(astNode.name))
+    ? astNode.name.text
+    : null;
+  if (ts.isConstructorDeclaration(astNode)) name = 'constructor';
+  if (!name && (ts.isFunctionExpression(astNode) || ts.isArrowFunction(astNode))) {
+    const parent = astNode.parent;
+    if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
+      name = parent.name.text;
+    } else if (ts.isBinaryExpression(parent) && parent.right === astNode && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      if (ts.isPropertyAccessExpression(parent.left)) name = parent.left.name.text;
+    }
+  }
+  if (!name) return null;
+  const mappedDecl =
+    (ts.isFunctionExpression(astNode) || ts.isArrowFunction(astNode)) &&
+    (ts.isVariableDeclaration(astNode.parent) ||
+      (ts.isBinaryExpression(astNode.parent) && astNode.parent.right === astNode))
+      ? astNode.parent
+      : astNode;
+  const line = getLine(sf, mappedDecl);
+  const exact = nodeIndex.byFileLineName.get(`${file}\0${line}\0${name}`);
+  if (exact?.length) return exact[0];
+  const byName = nodeIndex.byFileName.get(`${file}\0${name}`);
+  if (byName?.length === 1) return byName[0];
+  return null;
+}
+
+function resolveHandlerNode(nodeIndex, file, arg, fileImports, allFiles) {
+  if (!arg) return null;
+  if (ts.isIdentifier(arg)) {
+    const local = nodeIndex.byFileName.get(`${file}\0${arg.text}`);
+    if (local?.length) return local[0];
+    const imp = fileImports?.get(arg.text);
+    if (imp?.localFile) {
+      const targetName = imp.imported === 'default' ? 'default' : imp.imported;
+      const remote = nodeIndex.byFileName.get(`${imp.localFile}\0${targetName}`);
+      if (remote?.length) return remote[0];
+    }
+  } else if (ts.isPropertyAccessExpression(arg) && ts.isIdentifier(arg.expression) && arg.expression.text === 'this') {
+    const local = nodeIndex.byFileName.get(`${file}\0${arg.name.text}`);
+    if (local?.length) return local[0];
+  }
+  return null;
+}
+
+function parseSourceFile(file, source, program) {
+  if (program) {
+    const cwd = process.cwd();
+    const abs = path.resolve(cwd, file);
+    const existing = program.getSourceFile(abs);
+    if (existing) return existing;
+  }
+  const ext = path.extname(file).toLowerCase();
+  const kind =
+    ext === '.tsx' || ext === '.jsx'
+      ? ts.ScriptKind.TSX
+      : ['.js', '.jsx', '.mjs', '.cjs'].includes(ext)
+        ? ts.ScriptKind.JS
+        : ts.ScriptKind.TS;
+  return ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, kind);
+}
+
+/**
+ * Strip Python line comments and triple-quoted docstrings/strings so
+ * line-based regex scans don't match commented-out or docstring code.
+ */
+function sanitizePythonLines(source) {
+  const rawLines = source.split(/\r?\n/);
+  const result = [];
+  let inTriple = null; // '"""' or "'''"
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i];
+    let code = '';
+    let idx = 0;
+    let quote = null;
+
+    while (idx < raw.length) {
+      if (inTriple) {
+        const endIdx = raw.indexOf(inTriple, idx);
+        if (endIdx === -1) {
+          idx = raw.length;
+          break;
+        }
+        idx = endIdx + 3;
+        inTriple = null;
+        continue;
+      }
+
+      const ch = raw[idx];
+      const tri = raw.slice(idx, idx + 3);
+
+      if (quote) {
+        code += ch;
+        if (ch === '\\' && idx + 1 < raw.length) {
+          code += raw[idx + 1];
+          idx += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        idx++;
+        continue;
+      }
+
+      if (tri === '"""' || tri === "'''") {
+        // Keep a placeholder so decorators/assignments still see valid syntax
+        inTriple = tri;
+        idx += 3;
+        const closeIdx = raw.indexOf(tri, idx);
+        if (closeIdx !== -1) {
+          idx = closeIdx + 3;
+          inTriple = null;
+        } else {
+          idx = raw.length;
+        }
+        continue;
+      }
+
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        code += ch;
+        idx++;
+        continue;
+      }
+
+      if (ch === '#') {
+        break;
+      }
+
+      code += ch;
+      idx++;
+    }
+
+    result.push({ line: i + 1, raw, code, indent: raw.search(/\S/) });
+  }
+
+  return result;
+}
+
+function getOrCreateSummary() {
+  return {
+    events: 0,
+    eventListeners: 0,
+    queues: 0,
+    jobs: 0,
+    workers: 0,
+    scheduledTasks: 0,
+    topics: 0,
+    edges: 0,
+  };
+}
+
+/**
+ * Detect async architecture patterns across JS/TS and Python files.
+ *
+ * @param {Record<string, string>} files - Map of relative file path -> source text
+ * @param {object} graph - Weavex graph object (may have a TS program attached via programFor)
+ * @param {import('../schema.mjs').GraphBuilder} builder - Shared GraphBuilder instance
+ * @param {object} [options={}] - Optional configuration
+ * @returns {object} Summary counts of detected async nodes and edges
+ */
+export function detectAsync(files, graph, builder, options = {}) {
+  void options;
+  const summary = getOrCreateSummary();
+  if (!files || !builder) return summary;
+
+  const allFiles = Object.create(null);
+  for (const [k, v] of Object.entries(files)) {
+    allFiles[cleanPath(k)] = String(v ?? '');
+  }
+
+  const program = graph ? programFor(graph) : undefined;
+  const nodeIndex = buildGraphNodeIndex(builder);
+
+  const seenNodeIds = new Set();
+  const trackAddNode = (raw, counterKey) => {
+    const isNew = !builder.hasNode(raw.id) && !seenNodeIds.has(raw.id);
+    const node = builder.addNode(raw);
+    if (isNew && node) {
+      seenNodeIds.add(raw.id);
+      if (counterKey && Object.hasOwn(summary, counterKey)) summary[counterKey]++;
+    }
+    return node;
+  };
+
+  const trackAddEdge = (raw) => {
+    const edge = builder.addEdge({
+      ...raw,
+      detector: DETECTOR,
+      evidence: raw.evidence ?? [
+        makeEvidence({
+          file: raw.file,
+          line: raw.line,
+          detector: DETECTOR,
+          method: raw.method,
+          provenance: raw.provenance ?? PROVENANCE.EXTRACTED,
+          detail: raw.detail,
+        }),
+      ],
+    });
+    if (edge) summary.edges++;
+    return edge;
+  };
+
+  const jsFiles = [];
+  const pyFiles = [];
+  for (const file of Object.keys(allFiles).sort()) {
+    if (JS_EXT_RE.test(file)) jsFiles.push(file);
+    else if (PY_EXT_RE.test(file)) pyFiles.push(file);
+  }
+
+  // ---------------------------------------------------------------------------
+  // JS / TS analysis using TypeScript AST (via programFor(graph))
+  // ---------------------------------------------------------------------------
+  if (jsFiles.length) {
+    const parsedFiles = new Map();
+    const importsByFile = new Map();
+    // Per-file metadata about tracked local bindings
+    const fileState = new Map();
+
+    const makeEmptyState = () => ({
+      eventEmitterCtors: new Set(),
+      eventEmitterVars: new Set(),
+      eventEmitterClasses: new Set(),
+      socketIoCtors: new Set(),
+      socketIoVars: new Set(),
+      bullQueueCtors: new Set(),
+      bullWorkerCtors: new Set(),
+      bullQueueVars: new Map(), // varName -> queueName
+      cronNamespaces: new Set(),
+      cronJobCtors: new Set(),
+      nestScheduleDecorators: new Set(),
+      redisNamespaces: new Set(),
+      redisVars: new Set(),
+      kafkaCtors: new Set(),
+      kafkaProducers: new Set(),
+      kafkaConsumers: new Set(),
+      amqpNamespaces: new Set(),
+      amqpChannels: new Set(),
+      exports: new Map(), // exportName -> { kind, queueName? }
+    });
+
+    // Pass 1: Collect imports, class inheritance, local constructors, and exports
+    for (const file of jsFiles) {
+      const sf = parseSourceFile(file, allFiles[file], program);
+      parsedFiles.set(file, sf);
+
+      const imports = new Map(); // localName -> { pkg, imported, localFile }
+      const state = makeEmptyState();
+      importsByFile.set(file, imports);
+      fileState.set(file, state);
+
+      const recordImport = (localName, specifier, imported) => {
+        const localFile = resolveLocalModule(file, specifier, allFiles);
+        imports.set(localName, { pkg: specifier, imported, localFile });
+
+        if (EVENT_PACKAGES.has(specifier) && (imported === 'EventEmitter' || imported === 'default' || imported === '*')) {
+          state.eventEmitterCtors.add(localName);
+        }
+        if (SOCKET_IO_PACKAGES.has(specifier) && (imported === 'Server' || imported === 'io' || imported === 'default' || imported === 'Socket' || imported === '*')) {
+          state.socketIoCtors.add(localName);
+        }
+        if (BULL_PACKAGES.has(specifier)) {
+          if (imported === 'Queue' || (specifier === 'bull' && imported === 'default')) {
+            state.bullQueueCtors.add(localName);
+          }
+          if (imported === 'Worker') {
+            state.bullWorkerCtors.add(localName);
+          }
+        }
+        if (NODE_CRON_PACKAGES.has(specifier)) {
+          state.cronNamespaces.add(localName);
+        }
+        if (CRON_PACKAGES.has(specifier) && (imported === 'CronJob' || imported === 'default' || imported === '*')) {
+          state.cronJobCtors.add(localName);
+        }
+        if (NEST_SCHEDULE_PACKAGES.has(specifier) && ['Cron', 'Interval', 'Timeout'].includes(imported)) {
+          state.nestScheduleDecorators.add(localName);
+        }
+        if (REDIS_PACKAGES.has(specifier)) {
+          state.redisNamespaces.add(localName);
+        }
+        if (KAFKA_PACKAGES.has(specifier) && (imported === 'Kafka' || imported === '*')) {
+          state.kafkaCtors.add(localName);
+        }
+        if (AMQP_PACKAGES.has(specifier)) {
+          state.amqpNamespaces.add(localName);
+        }
+      };
+
+      const scanImports = (node) => {
+        // ESM import declarations
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && node.importClause) {
+          const spec = node.moduleSpecifier.text;
+          const clause = node.importClause;
+          if (clause.name) recordImport(clause.name.text, spec, 'default');
+          if (clause.namedBindings) {
+            if (ts.isNamespaceImport(clause.namedBindings)) {
+              recordImport(clause.namedBindings.name.text, spec, '*');
+            } else if (ts.isNamedImports(clause.namedBindings)) {
+              for (const el of clause.namedBindings.elements) {
+                recordImport(el.name.text, spec, (el.propertyName ?? el.name).text);
+              }
+            }
+          }
+        }
+
+        // CommonJS require(...)
+        if (
+          ts.isVariableDeclaration(node) &&
+          node.initializer &&
+          ts.isCallExpression(node.initializer) &&
+          ts.isIdentifier(node.initializer.expression) &&
+          node.initializer.expression.text === 'require' &&
+          node.initializer.arguments.length === 1
+        ) {
+          const spec = getStringLiteralValue(node.initializer.arguments[0]);
+          if (spec) {
+            if (ts.isIdentifier(node.name)) {
+              recordImport(node.name.text, spec, 'default');
+            } else if (ts.isObjectBindingPattern(node.name)) {
+              for (const el of node.name.elements) {
+                if (ts.isIdentifier(el.name)) {
+                  const imported = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
+                  recordImport(el.name.text, spec, imported);
+                }
+              }
+            }
+          }
+        }
+
+        // `const { EventEmitter } = require('events')` handled above;
+        // also `const EventEmitter = require('events').EventEmitter`
+        if (
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.initializer &&
+          ts.isPropertyAccessExpression(node.initializer) &&
+          ts.isCallExpression(node.initializer.expression) &&
+          ts.isIdentifier(node.initializer.expression.expression) &&
+          node.initializer.expression.expression.text === 'require' &&
+          node.initializer.expression.arguments.length === 1
+        ) {
+          const spec = getStringLiteralValue(node.initializer.expression.arguments[0]);
+          if (spec) recordImport(node.name.text, spec, node.initializer.name.text);
+        }
+
+        ts.forEachChild(node, scanImports);
+      };
+      scanImports(sf);
+
+      const scanBindings = (node) => {
+        // Class extending EventEmitter
+        if (ts.isClassDeclaration(node) && node.name && node.heritageClauses) {
+          for (const clause of node.heritageClauses) {
+            if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+            for (const typeExpr of clause.types) {
+              const expr = typeExpr.expression;
+              const name = ts.isIdentifier(expr)
+                ? expr.text
+                : ts.isPropertyAccessExpression(expr)
+                  ? expr.name.text
+                  : null;
+              if (name && (state.eventEmitterCtors.has(name) || name === 'EventEmitter')) {
+                state.eventEmitterClasses.add(node.name.text);
+                if (isExportedDeclaration(node)) {
+                  state.exports.set(node.name.text, { kind: 'event_emitter_class' });
+                }
+              }
+            }
+          }
+        }
+
+        // Variable declarations initialized to emitter / socket / queue / redis / kafka / amqp
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          const varName = node.name.text;
+          let init = node.initializer;
+          if (ts.isAwaitExpression(init)) init = init.expression;
+
+          if (ts.isNewExpression(init)) {
+            const ctorName = ts.isIdentifier(init.expression)
+              ? init.expression.text
+              : ts.isPropertyAccessExpression(init.expression)
+                ? init.expression.name.text
+                : null;
+            if (ctorName && (state.eventEmitterCtors.has(ctorName) || state.eventEmitterClasses.has(ctorName))) {
+              state.eventEmitterVars.add(varName);
+            } else if (ctorName && state.socketIoCtors.has(ctorName)) {
+              state.socketIoVars.add(varName);
+            } else if (ctorName && state.bullQueueCtors.has(ctorName)) {
+              const qName = getStringLiteralValue(init.arguments?.[0]);
+              if (qName) state.bullQueueVars.set(varName, qName);
+            } else if (ctorName && state.redisNamespaces.has(ctorName)) {
+              state.redisVars.add(varName);
+            } else if (ctorName && state.kafkaCtors.has(ctorName)) {
+              state.kafkaCtors.add(varName);
+            }
+          } else if (ts.isCallExpression(init)) {
+            const callee = init.expression;
+            if (ts.isIdentifier(callee)) {
+              if (state.socketIoCtors.has(callee.text)) {
+                state.socketIoVars.add(varName);
+              } else if (state.bullQueueCtors.has(callee.text)) {
+                const qName = getStringLiteralValue(init.arguments?.[0]);
+                if (qName) state.bullQueueVars.set(varName, qName);
+              } else if (state.redisNamespaces.has(callee.text)) {
+                state.redisVars.add(varName);
+              }
+            } else if (ts.isPropertyAccessExpression(callee)) {
+              const recv = getRootIdentifierName(callee.expression);
+              const method = callee.name.text;
+              if (recv && state.redisNamespaces.has(recv) && method === 'createClient') {
+                state.redisVars.add(varName);
+              } else if (recv && state.redisVars.has(recv) && method === 'duplicate') {
+                state.redisVars.add(varName);
+              } else if (recv && state.kafkaCtors.has(recv) && method === 'producer') {
+                state.kafkaProducers.add(varName);
+              } else if (recv && state.kafkaCtors.has(recv) && method === 'consumer') {
+                state.kafkaConsumers.add(varName);
+              } else if (recv && state.amqpNamespaces.has(recv) && method === 'connect') {
+                state.amqpNamespaces.add(varName);
+              } else if (recv && state.amqpNamespaces.has(recv) && (method === 'createChannel' || method === 'createConfirmChannel')) {
+                state.amqpChannels.add(varName);
+              }
+            }
+          }
+        }
+
+        // Track exports
+        if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) {
+          const name = node.expression.text;
+          if (state.eventEmitterVars.has(name)) state.exports.set('default', { kind: 'event_emitter' });
+          else if (state.bullQueueVars.has(name)) state.exports.set('default', { kind: 'bull_queue', queueName: state.bullQueueVars.get(name) });
+          else if (state.socketIoVars.has(name)) state.exports.set('default', { kind: 'socket_io' });
+          else if (state.redisVars.has(name)) state.exports.set('default', { kind: 'redis' });
+        } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+          const left = node.left;
+          const right = node.right;
+          if (
+            ts.isPropertyAccessExpression(left) &&
+            ts.isIdentifier(left.expression) &&
+            left.expression.text === 'module' &&
+            left.name.text === 'exports' &&
+            ts.isIdentifier(right)
+          ) {
+            if (state.eventEmitterVars.has(right.text)) state.exports.set('default', { kind: 'event_emitter' });
+            else if (state.bullQueueVars.has(right.text)) state.exports.set('default', { kind: 'bull_queue', queueName: state.bullQueueVars.get(right.text) });
+            else if (state.redisVars.has(right.text)) state.exports.set('default', { kind: 'redis' });
+          }
+        }
+
+        ts.forEachChild(node, scanBindings);
+      };
+      scanBindings(sf);
+
+      // Register named exported variables
+      for (const stmt of sf.statements) {
+        if (ts.isVariableStatement(stmt) && isExportedDeclaration(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name)) continue;
+            const n = decl.name.text;
+            if (state.eventEmitterVars.has(n)) state.exports.set(n, { kind: 'event_emitter' });
+            else if (state.bullQueueVars.has(n)) state.exports.set(n, { kind: 'bull_queue', queueName: state.bullQueueVars.get(n) });
+            else if (state.socketIoVars.has(n)) state.exports.set(n, { kind: 'socket_io' });
+            else if (state.redisVars.has(n)) state.exports.set(n, { kind: 'redis' });
+            else if (state.kafkaProducers.has(n)) state.exports.set(n, { kind: 'kafka_producer' });
+            else if (state.kafkaConsumers.has(n)) state.exports.set(n, { kind: 'kafka_consumer' });
+            else if (state.amqpChannels.has(n)) state.exports.set(n, { kind: 'amqp_channel' });
+          }
+        }
+      }
+    }
+
+    // Propagate exported emitters/queues/clients across local imports (2 rounds handles chains)
+    for (let pass = 0; pass < 2; pass++) {
+      for (const file of jsFiles) {
+        const imports = importsByFile.get(file);
+        const state = fileState.get(file);
+        for (const [localName, imp] of imports) {
+          if (!imp.localFile) continue;
+          const targetState = fileState.get(imp.localFile);
+          if (!targetState) continue;
+          const exp = targetState.exports.get(imp.imported);
+          if (!exp) continue;
+          if (exp.kind === 'event_emitter') state.eventEmitterVars.add(localName);
+          else if (exp.kind === 'event_emitter_class') state.eventEmitterClasses.add(localName);
+          else if (exp.kind === 'socket_io') state.socketIoVars.add(localName);
+          else if (exp.kind === 'bull_queue' && exp.queueName) state.bullQueueVars.set(localName, exp.queueName);
+          else if (exp.kind === 'redis') state.redisVars.add(localName);
+          else if (exp.kind === 'kafka_producer') state.kafkaProducers.add(localName);
+          else if (exp.kind === 'kafka_consumer') state.kafkaConsumers.add(localName);
+          else if (exp.kind === 'amqp_channel') state.amqpChannels.add(localName);
+        }
+      }
+    }
+
+    // Pass 2: Emit nodes and edges for each JS/TS file
+    for (const file of jsFiles) {
+      const sf = parsedFiles.get(file);
+      const state = fileState.get(file);
+      const imports = importsByFile.get(file);
+      const fileNodeId = `file:${file}`;
+
+      const callerStack = [];
+      let currentClassIsEmitter = false;
+
+      const isKnownEmitterReceiver = (expr) => {
+        if (expr.kind === ts.SyntaxKind.ThisKeyword) return currentClassIsEmitter;
+        const root = getRootIdentifierName(expr);
+        if (!root) return false;
+        return state.eventEmitterVars.has(root) || state.socketIoVars.has(root);
+      };
+
+      const isSocketIoReceiver = (expr) => {
+        const root = getRootIdentifierName(expr);
+        return Boolean(root && state.socketIoVars.has(root));
+      };
+
+      const isRedisReceiver = (expr) => {
+        const root = getRootIdentifierName(expr);
+        return Boolean(root && state.redisVars.has(root));
+      };
+
+      const isKafkaProducer = (expr) => {
+        const root = getRootIdentifierName(expr);
+        return Boolean(root && state.kafkaProducers.has(root));
+      };
+
+      const isKafkaConsumer = (expr) => {
+        const root = getRootIdentifierName(expr);
+        return Boolean(root && state.kafkaConsumers.has(root));
+      };
+
+      const isAmqpChannel = (expr) => {
+        const root = getRootIdentifierName(expr);
+        return Boolean(root && state.amqpChannels.has(root));
+      };
+
+      const emitEvent = (eventName, sourceId, line, method, isSocket = false) => {
+        const eventId = `event:${eventName}`;
+        trackAddNode(
+          {
+            id: eventId,
+            type: 'event',
+            name: eventName,
+            metadata: { framework: isSocket ? 'socket.io' : 'event_emitter' },
+          },
+          'events',
+        );
+        trackAddEdge({
+          source: sourceId,
+          target: eventId,
+          label: 'publishes',
+          provenance: PROVENANCE.EXTRACTED,
+          file,
+          line,
+          method,
+          detail: `Emits event '${eventName}'`,
+        });
+      };
+
+      const emitEventListener = (eventName, handlerArg, sourceId, line, method, isSocket = false) => {
+        const eventId = `event:${eventName}`;
+        trackAddNode(
+          {
+            id: eventId,
+            type: 'event',
+            name: eventName,
+            metadata: { framework: isSocket ? 'socket.io' : 'event_emitter' },
+          },
+          'events',
+        );
+        const listenerId = `event_listener:${file}:${line}:${eventName}`;
+        trackAddNode(
+          {
+            id: listenerId,
+            type: 'event_listener',
+            name: `${eventName} listener`,
+            file,
+            line,
+            metadata: { event: eventName, framework: isSocket ? 'socket.io' : 'event_emitter' },
+          },
+          'eventListeners',
+        );
+        trackAddEdge({
+          source: sourceId,
+          target: listenerId,
+          label: 'contains',
+          provenance: PROVENANCE.EXTRACTED,
+          file,
+          line,
+          method,
+          detail: `Registers listener for '${eventName}'`,
+        });
+        trackAddEdge({
+          source: listenerId,
+          target: eventId,
+          label: 'subscribes_to',
+          provenance: PROVENANCE.EXTRACTED,
+          file,
+          line,
+          method,
+          detail: `Subscribes to event '${eventName}'`,
+        });
+        const handlerNode = resolveHandlerNode(nodeIndex, file, handlerArg, imports, allFiles);
+        if (handlerNode) {
+          trackAddEdge({
+            source: listenerId,
+            target: handlerNode.id,
+            label: 'invokes_callback',
+            provenance: PROVENANCE.RESOLVED,
+            file,
+            line,
+            method,
+            detail: `Dispatches '${eventName}' to ${handlerNode.name}`,
+          });
+        }
+      };
+
+      const emitTopicPublish = (topicName, sourceId, line, method, framework) => {
+        const topicId = `topic:${topicName}`;
+        trackAddNode(
+          {
+            id: topicId,
+            type: 'topic',
+            name: topicName,
+            metadata: { framework },
+          },
+          'topics',
+        );
+        trackAddEdge({
+          source: sourceId,
+          target: topicId,
+          label: 'publishes',
+          provenance: PROVENANCE.EXTRACTED,
+          file,
+          line,
+          method,
+          detail: `Publishes to ${framework} topic '${topicName}'`,
+        });
+      };
+
+      const emitTopicSubscribe = (topicName, handlerArg, sourceId, line, method, framework) => {
+        const topicId = `topic:${topicName}`;
+        trackAddNode(
+          {
+            id: topicId,
+            type: 'topic',
+            name: topicName,
+            metadata: { framework },
+          },
+          'topics',
+        );
+        trackAddEdge({
+          source: sourceId,
+          target: topicId,
+          label: 'subscribes_to',
+          provenance: PROVENANCE.EXTRACTED,
+          file,
+          line,
+          method,
+          detail: `Subscribes to ${framework} topic '${topicName}'`,
+        });
+        const handlerNode = resolveHandlerNode(nodeIndex, file, handlerArg, imports, allFiles);
+        if (handlerNode && handlerNode.id !== sourceId) {
+          trackAddEdge({
+            source: handlerNode.id,
+            target: topicId,
+            label: 'subscribes_to',
+            provenance: PROVENANCE.RESOLVED,
+            file,
+            line,
+            method,
+            detail: `Handler consumes ${framework} topic '${topicName}'`,
+          });
+        }
+      };
+
+      const emitScheduledTask = (name, schedule, sourceId, targetHandler, line, method, framework) => {
+        const taskId = `scheduled_task:${file}:${line}:${name}`;
+        trackAddNode(
+          {
+            id: taskId,
+            type: 'scheduled_task',
+            name,
+            file,
+            line,
+            metadata: { schedule, framework },
+          },
+          'scheduledTasks',
+        );
+        trackAddEdge({
+          source: sourceId,
+          target: taskId,
+          label: 'schedules',
+          provenance: PROVENANCE.EXTRACTED,
+          file,
+          line,
+          method,
+          detail: `Schedules '${name}' (${schedule})`,
+        });
+        if (targetHandler) {
+          trackAddEdge({
+            source: taskId,
+            target: targetHandler.id,
+            label: 'triggers',
+            provenance: PROVENANCE.RESOLVED,
+            file,
+            line,
+            method,
+            detail: `Triggers ${targetHandler.name}`,
+          });
+        }
+      };
+
+      const walk = (node) => {
+        const prevClassEmitter = currentClassIsEmitter;
+        let pushedCaller = false;
+
+        if (ts.isClassDeclaration(node) && node.name && state.eventEmitterClasses.has(node.name.text)) {
+          currentClassIsEmitter = true;
+        }
+
+        if (isFunctionLike(node)) {
+          const fnNode = findEnclosingNode(nodeIndex, sf, file, node);
+          if (fnNode) {
+            callerStack.push(fnNode.id);
+            pushedCaller = true;
+          }
+        }
+
+        const sourceId = callerStack.at(-1) ?? fileNodeId;
+
+        // NestJS @Cron / @Interval / @Timeout decorators on methods
+        if (ts.isMethodDeclaration(node) && ts.canHaveDecorators(node)) {
+          const decorators = ts.getDecorators(node) ?? [];
+          for (const dec of decorators) {
+            if (!ts.isCallExpression(dec.expression)) continue;
+            const decName = getCalleeName(dec.expression.expression);
+            if (!decName || !state.nestScheduleDecorators.has(decName)) continue;
+            const arg0 = dec.expression.arguments[0];
+            const sched = arg0 ? (getStringLiteralValue(arg0) ?? arg0.getText(sf)) : 'unspecified';
+            const methodName = getPropertyNameText(node.name) ?? 'anonymous';
+            const methodNode = findEnclosingNode(nodeIndex, sf, file, node);
+            emitScheduledTask(
+              methodName,
+              sched,
+              fileNodeId,
+              methodNode,
+              getLine(sf, dec),
+              `@${decName}`,
+              'nestjs-schedule',
+            );
+          }
+        }
+
+        // `new Queue('name', ...)` / `new Worker('name', processor)` / `new CronJob('expr', onTick)`
+        if (ts.isNewExpression(node)) {
+          const ctorName = ts.isIdentifier(node.expression)
+            ? node.expression.text
+            : ts.isPropertyAccessExpression(node.expression)
+              ? node.expression.name.text
+              : null;
+          const line = getLine(sf, node);
+
+          if (ctorName && state.bullQueueCtors.has(ctorName)) {
+            const queueName = getStringLiteralValue(node.arguments?.[0]);
+            if (queueName) {
+              const queueId = `queue:${queueName}`;
+              trackAddNode(
+                {
+                  id: queueId,
+                  type: 'queue',
+                  name: queueName,
+                  metadata: { framework: 'bullmq' },
+                },
+                'queues',
+              );
+              trackAddEdge({
+                source: sourceId,
+                target: queueId,
+                label: 'contains',
+                provenance: PROVENANCE.EXTRACTED,
+                file,
+                line,
+                method: 'new Queue',
+                detail: `Declares queue '${queueName}'`,
+              });
+            }
+          } else if (ctorName && state.bullWorkerCtors.has(ctorName)) {
+            const queueName = getStringLiteralValue(node.arguments?.[0]);
+            if (queueName) {
+              const queueId = `queue:${queueName}`;
+              const workerId = `worker:${file}:${queueName}`;
+              trackAddNode(
+                { id: queueId, type: 'queue', name: queueName, metadata: { framework: 'bullmq' } },
+                'queues',
+              );
+              trackAddNode(
+                {
+                  id: workerId,
+                  type: 'worker',
+                  name: `${queueName} worker`,
+                  file,
+                  line,
+                  metadata: { queue: queueName, framework: 'bullmq' },
+                },
+                'workers',
+              );
+              trackAddEdge({
+                source: workerId,
+                target: queueId,
+                label: 'consumes',
+                provenance: PROVENANCE.EXTRACTED,
+                file,
+                line,
+                method: 'new Worker',
+                detail: `Consumes jobs from queue '${queueName}'`,
+              });
+              const procNode = resolveHandlerNode(nodeIndex, file, node.arguments?.[1], imports, allFiles);
+              if (procNode) {
+                trackAddEdge({
+                  source: workerId,
+                  target: procNode.id,
+                  label: 'invokes_callback',
+                  provenance: PROVENANCE.RESOLVED,
+                  file,
+                  line,
+                  method: 'new Worker',
+                  detail: `Processes jobs with ${procNode.name}`,
+                });
+              }
+            }
+          } else if (ctorName && state.cronJobCtors.has(ctorName)) {
+            const expr = node.arguments?.[0] ? (getStringLiteralValue(node.arguments[0]) ?? node.arguments[0].getText(sf)) : 'unspecified';
+            const handlerNode = resolveHandlerNode(nodeIndex, file, node.arguments?.[1], imports, allFiles);
+            emitScheduledTask(
+              handlerNode?.name ?? `cron:${expr}`,
+              expr,
+              sourceId,
+              handlerNode,
+              line,
+              'new CronJob',
+              'cron',
+            );
+          }
+        }
+
+        // Call expressions
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+          const recv = node.expression.expression;
+          const method = node.expression.name.text;
+          const args = node.arguments;
+          const line = getLine(sf, node);
+          const rootName = getRootIdentifierName(recv);
+
+          // 1. EventEmitter & Socket.IO
+          if (isKnownEmitterReceiver(recv)) {
+            const isSocket = isSocketIoReceiver(recv);
+            const eventName = getStringLiteralValue(args[0]);
+            if (eventName) {
+              if (method === 'emit') {
+                emitEvent(eventName, sourceId, line, `${rootName ?? 'this'}.emit`, isSocket);
+              } else if (method === 'on' || method === 'once' || method === 'addListener') {
+                emitEventListener(eventName, args[1], sourceId, line, `${rootName ?? 'this'}.${method}`, isSocket);
+              }
+            }
+          }
+
+          // 2. Bull / BullMQ queue operations
+          if (rootName && state.bullQueueVars.has(rootName)) {
+            const queueName = state.bullQueueVars.get(rootName);
+            const queueId = `queue:${queueName}`;
+            if (method === 'add') {
+              const firstStr = getStringLiteralValue(args[0]);
+              const jobName = firstStr ?? 'default';
+              const jobId = `job:${queueName}:${jobName}`;
+              trackAddNode(
+                { id: queueId, type: 'queue', name: queueName, metadata: { framework: 'bullmq' } },
+                'queues',
+              );
+              trackAddNode(
+                {
+                  id: jobId,
+                  type: 'job',
+                  name: jobName,
+                  metadata: { queue: queueName, framework: 'bullmq' },
+                },
+                'jobs',
+              );
+              trackAddEdge({
+                source: sourceId,
+                target: queueId,
+                label: 'enqueues',
+                provenance: PROVENANCE.EXTRACTED,
+                file,
+                line,
+                method: `${rootName}.add`,
+                detail: `Enqueues job '${jobName}' on queue '${queueName}'`,
+              });
+              trackAddEdge({
+                source: sourceId,
+                target: jobId,
+                label: 'enqueues',
+                provenance: PROVENANCE.EXTRACTED,
+                file,
+                line,
+                method: `${rootName}.add`,
+                detail: `Enqueues job '${jobName}'`,
+              });
+            } else if (method === 'addBulk') {
+              trackAddNode(
+                { id: queueId, type: 'queue', name: queueName, metadata: { framework: 'bullmq' } },
+                'queues',
+              );
+              trackAddEdge({
+                source: sourceId,
+                target: queueId,
+                label: 'enqueues',
+                provenance: PROVENANCE.EXTRACTED,
+                file,
+                line,
+                method: `${rootName}.addBulk`,
+                detail: `Enqueues bulk jobs on queue '${queueName}'`,
+              });
+            } else if (method === 'process') {
+              const workerId = `worker:${file}:${queueName}`;
+              trackAddNode(
+                { id: queueId, type: 'queue', name: queueName, metadata: { framework: 'bull' } },
+                'queues',
+              );
+              trackAddNode(
+                {
+                  id: workerId,
+                  type: 'worker',
+                  name: `${queueName} worker`,
+                  file,
+                  line,
+                  metadata: { queue: queueName, framework: 'bull' },
+                },
+                'workers',
+              );
+              trackAddEdge({
+                source: workerId,
+                target: queueId,
+                label: 'consumes',
+                provenance: PROVENANCE.EXTRACTED,
+                file,
+                line,
+                method: `${rootName}.process`,
+                detail: `Consumes jobs from queue '${queueName}'`,
+              });
+              const procArg = args.find((a) => !getStringLiteralValue(a) && !ts.isNumericLiteral(a));
+              const procNode = resolveHandlerNode(nodeIndex, file, procArg, imports, allFiles);
+              if (procNode) {
+                trackAddEdge({
+                  source: workerId,
+                  target: procNode.id,
+                  label: 'invokes_callback',
+                  provenance: PROVENANCE.RESOLVED,
+                  file,
+                  line,
+                  method: `${rootName}.process`,
+                  detail: `Processes jobs with ${procNode.name}`,
+                });
+              }
+            }
+          }
+
+          // 3. node-cron: cron.schedule('expr', handler)
+          if (rootName && state.cronNamespaces.has(rootName) && method === 'schedule') {
+            const expr = args[0] ? (getStringLiteralValue(args[0]) ?? args[0].getText(sf)) : 'unspecified';
+            const handlerNode = resolveHandlerNode(nodeIndex, file, args[1], imports, allFiles);
+            emitScheduledTask(
+              handlerNode?.name ?? `cron:${expr}`,
+              expr,
+              sourceId,
+              handlerNode,
+              line,
+              `${rootName}.schedule`,
+              'node-cron',
+            );
+          }
+
+          // 4. cron: CronJob.from({ cronTime, onTick })
+          if (rootName && state.cronJobCtors.has(rootName) && method === 'from' && args[0] && ts.isObjectLiteralExpression(args[0])) {
+            const cronTimeProp = getObjectProperty(args[0], 'cronTime');
+            const onTickProp = getObjectProperty(args[0], 'onTick');
+            const expr = cronTimeProp ? (getStringLiteralValue(cronTimeProp) ?? cronTimeProp.getText(sf)) : 'unspecified';
+            const handlerNode = resolveHandlerNode(nodeIndex, file, onTickProp, imports, allFiles);
+            emitScheduledTask(
+              handlerNode?.name ?? `cron:${expr}`,
+              expr,
+              sourceId,
+              handlerNode,
+              line,
+              `${rootName}.from`,
+              'cron',
+            );
+          }
+
+          // 5. Redis Pub/Sub
+          if (isRedisReceiver(recv)) {
+            const channel = getStringLiteralValue(args[0]);
+            if (channel) {
+              if (method === 'publish') {
+                emitTopicPublish(channel, sourceId, line, `${rootName}.publish`, 'redis');
+              } else if (method === 'subscribe' || method === 'psubscribe') {
+                emitTopicSubscribe(channel, args[1], sourceId, line, `${rootName}.${method}`, 'redis');
+              }
+            }
+          }
+
+          // 6. Kafka producer.send / consumer.subscribe
+          if (isKafkaProducer(recv)) {
+            if (method === 'send' && args[0] && ts.isObjectLiteralExpression(args[0])) {
+              const topic = getStringLiteralValue(getObjectProperty(args[0], 'topic'));
+              if (topic) emitTopicPublish(topic, sourceId, line, `${rootName}.send`, 'kafka');
+            } else if (method === 'sendBatch' && args[0] && ts.isObjectLiteralExpression(args[0])) {
+              const list = getObjectProperty(args[0], 'topicMessages');
+              if (list && ts.isArrayLiteralExpression(list)) {
+                for (const el of list.elements) {
+                  const topic = getStringLiteralValue(getObjectProperty(el, 'topic'));
+                  if (topic) emitTopicPublish(topic, sourceId, line, `${rootName}.sendBatch`, 'kafka');
+                }
+              }
+            }
+          }
+          if (isKafkaConsumer(recv) && method === 'subscribe' && args[0] && ts.isObjectLiteralExpression(args[0])) {
+            const single = getStringLiteralValue(getObjectProperty(args[0], 'topic'));
+            if (single) emitTopicSubscribe(single, null, sourceId, line, `${rootName}.subscribe`, 'kafka');
+            const multi = getObjectProperty(args[0], 'topics');
+            if (multi && ts.isArrayLiteralExpression(multi)) {
+              for (const el of multi.elements) {
+                const t = getStringLiteralValue(el);
+                if (t) emitTopicSubscribe(t, null, sourceId, line, `${rootName}.subscribe`, 'kafka');
+              }
+            }
+          }
+
+          // 7. AMQP / RabbitMQ channel operations
+          if (isAmqpChannel(recv)) {
+            const targetName = getStringLiteralValue(args[0]);
+            if (targetName) {
+              if (method === 'sendToQueue') {
+                emitTopicPublish(targetName, sourceId, line, `${rootName}.sendToQueue`, 'amqp');
+              } else if (method === 'publish') {
+                emitTopicPublish(targetName, sourceId, line, `${rootName}.publish`, 'amqp');
+              } else if (method === 'consume') {
+                emitTopicSubscribe(targetName, args[1], sourceId, line, `${rootName}.consume`, 'amqp');
+              }
+            }
+          }
+        }
+
+        ts.forEachChild(node, walk);
+
+        if (pushedCaller) callerStack.pop();
+        currentClassIsEmitter = prevClassEmitter;
+      };
+
+      walk(sf);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Python analysis (AST-safe line scanner: strips comments & docstrings)
+  // ---------------------------------------------------------------------------
+  if (pyFiles.length) {
+    // First pass: collect Celery task definitions across all Python files
+    const celeryTasksByName = new Map(); // funcName -> jobId
+    const pyMetaByFile = new Map();
+
+    for (const file of pyFiles) {
+      const lines = sanitizePythonLines(allFiles[file]);
+      const hasCeleryImport = lines.some(({ code }) => /\b(?:from\s+celery\s+import|import\s+celery)\b/.test(code));
+      const hasApSchedulerImport = lines.some(({ code }) => /\b(?:from\s+apscheduler|import\s+apscheduler)\b/.test(code));
+      const hasRedisImport = lines.some(({ code }) => /\b(?:import\s+redis|from\s+redis\s+import)\b/.test(code));
+      const hasPikaImport = lines.some(({ code }) => /\b(?:import\s+pika|from\s+pika\s+import)\b/.test(code));
+
+      const celeryApps = new Set(['celery', 'app']);
+      const redisClients = new Set();
+      const schedulerVars = new Set(['scheduler']);
+      const amqpChannels = new Set();
+
+      for (const { code } of lines) {
+        const appMatch = code.match(/\b([A-Za-z_]\w*)\s*=\s*Celery\s*\(/);
+        if (appMatch) celeryApps.add(appMatch[1]);
+
+        if (hasRedisImport) {
+          const redisMatch = code.match(/\b([A-Za-z_]\w*)\s*=\s*(?:redis\.)?(?:Strict)?Redis\s*\(/);
+          if (redisMatch) redisClients.add(redisMatch[1]);
+          const pubsubMatch = code.match(/\b([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\.pubsub\s*\(/);
+          if (pubsubMatch && redisClients.has(pubsubMatch[2])) redisClients.add(pubsubMatch[1]);
+        }
+
+        if (hasApSchedulerImport) {
+          const schedMatch = code.match(/\b([A-Za-z_]\w*)\s*=\s*\w*Scheduler\s*\(/);
+          if (schedMatch) schedulerVars.add(schedMatch[1]);
+        }
+
+        if (hasPikaImport) {
+          const chMatch = code.match(/\b([A-Za-z_]\w*)\s*=\s*\w+\.channel\s*\(/);
+          if (chMatch) amqpChannels.add(chMatch[1]);
+        }
+      }
+
+      const fileMeta = {
+        lines,
+        hasCeleryImport,
+        hasApSchedulerImport,
+        hasRedisImport,
+        hasPikaImport,
+        celeryApps,
+        redisClients,
+        schedulerVars,
+        amqpChannels,
+      };
+      pyMetaByFile.set(file, fileMeta);
+
+      // Register Celery tasks
+      if (hasCeleryImport || [...lines].some(({ code }) => /@shared_task\b/.test(code))) {
+        for (let i = 0; i < lines.length; i++) {
+          const { code, line } = lines[i];
+          const decMatch = code.match(/^\s*@([A-Za-z_]\w*(?:\.task)?|shared_task)(?:\s*\((.*)\))?\s*$/);
+          if (!decMatch) continue;
+          const decorator = decMatch[1];
+          const isShared = decorator === 'shared_task';
+          const isAppTask = decorator.endsWith('.task') && celeryApps.has(decorator.slice(0, -5));
+          if (!isShared && !isAppTask) continue;
+
+          const decArgs = decMatch[2] ?? '';
+          const nameArg = decArgs.match(/\bname\s*=\s*['"]([^'"]+)['"]/);
+
+          // Find the decorated def line (skipping additional decorators / blanks)
+          for (let j = i + 1; j < Math.min(i + 8, lines.length); j++) {
+            const nextCode = lines[j].code.trim();
+            if (!nextCode || nextCode.startsWith('@')) continue;
+            const defMatch = nextCode.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
+            if (defMatch) {
+              const funcName = defMatch[1];
+              const jobId = `job:celery:${file}:${funcName}`;
+              const taskName = nameArg ? nameArg[1] : funcName;
+              trackAddNode(
+                {
+                  id: jobId,
+                  type: 'job',
+                  name: taskName,
+                  file,
+                  line: lines[j].line,
+                  metadata: { framework: 'celery', funcName, taskName },
+                },
+                'jobs',
+              );
+              trackAddEdge({
+                source: `file:${file}`,
+                target: jobId,
+                label: 'consumes',
+                provenance: PROVENANCE.EXTRACTED,
+                file,
+                line,
+                method: `@${decorator}`,
+                detail: `Defines Celery task '${taskName}'`,
+              });
+              celeryTasksByName.set(funcName, jobId);
+              if (nameArg) celeryTasksByName.set(nameArg[1], jobId);
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    // Second pass: Celery calls, beat_schedule, APScheduler, Redis/AMQP
+    for (const file of pyFiles) {
+      const {
+        lines,
+        hasCeleryImport,
+        hasApSchedulerImport,
+        hasRedisImport,
+        hasPikaImport,
+        celeryApps,
+        redisClients,
+        schedulerVars,
+        amqpChannels,
+      } = pyMetaByFile.get(file);
+      const fileNodeId = `file:${file}`;
+      let currentDef = null; // { name, indent, nodeId }
+
+      for (let i = 0; i < lines.length; i++) {
+        const { code, line, indent } = lines[i];
+        const trimmed = code.trim();
+        if (!trimmed) continue;
+
+        // Track enclosing def
+        if (currentDef && indent >= 0 && indent <= currentDef.indent) {
+          currentDef = null;
+        }
+        const defMatch = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
+        if (defMatch) {
+          const fnName = defMatch[1];
+          const existing = nodeIndex.byFileName.get(`${file}\0${fnName}`);
+          currentDef = {
+            name: fnName,
+            indent,
+            nodeId: existing?.[0]?.id ?? fileNodeId,
+          };
+          continue;
+        }
+
+        const sourceId = currentDef?.nodeId ?? fileNodeId;
+
+        // Celery .delay(...) / .apply_async(...)
+        const delayMatch = trimmed.match(/\b([A-Za-z_]\w*)\.(delay|apply_async)\s*\(/);
+        if (delayMatch) {
+          const targetName = delayMatch[1];
+          const callMethod = delayMatch[2];
+          const jobId = celeryTasksByName.get(targetName);
+          if (jobId) {
+            trackAddEdge({
+              source: sourceId,
+              target: jobId,
+              label: 'enqueues',
+              provenance: PROVENANCE.RESOLVED,
+              file,
+              line,
+              method: `${targetName}.${callMethod}`,
+              detail: `Enqueues Celery task '${targetName}'`,
+            });
+          } else if (hasCeleryImport) {
+            const fallbackId = `job:celery:${targetName}`;
+            trackAddNode(
+              {
+                id: fallbackId,
+                type: 'job',
+                name: targetName,
+                metadata: { framework: 'celery' },
+              },
+              'jobs',
+            );
+            trackAddEdge({
+              source: sourceId,
+              target: fallbackId,
+              label: 'enqueues',
+              provenance: PROVENANCE.INFERRED,
+              file,
+              line,
+              method: `${targetName}.${callMethod}`,
+              detail: `Enqueues Celery task '${targetName}'`,
+            });
+          }
+        }
+
+        // Celery beat_schedule entries
+        if (/\bbeat_schedule\s*=/.test(trimmed)) {
+          let depth = 0;
+          for (let j = i; j < Math.min(i + 40, lines.length); j++) {
+            const l = lines[j].code;
+            for (const ch of l) {
+              if (ch === '{') depth++;
+              else if (ch === '}') depth--;
+            }
+            const taskMatch = l.match(/['"]task['"]\s*:\s*['"]([^'"]+)['"]/);
+            if (taskMatch) {
+              const taskRef = taskMatch[1];
+              const shortName = taskRef.split('.').at(-1);
+              const schedId = `scheduled_task:${file}:${lines[j].line}:${shortName}`;
+              const schedLine = lines.slice(Math.max(i, j - 1), Math.min(lines.length, j + 3)).map((x) => x.code).join(' ');
+              const cronMatch = schedLine.match(/crontab\s*\(([^)]*)\)|['"]schedule['"]\s*:\s*([^,}]+)/);
+              const scheduleExpr = cronMatch ? (cronMatch[1] ? `crontab(${cronMatch[1].trim()})` : cronMatch[2].trim()) : 'beat_schedule';
+              trackAddNode(
+                {
+                  id: schedId,
+                  type: 'scheduled_task',
+                  name: shortName,
+                  file,
+                  line: lines[j].line,
+                  metadata: { schedule: scheduleExpr, task: taskRef, framework: 'celery-beat' },
+                },
+                'scheduledTasks',
+              );
+              trackAddEdge({
+                source: fileNodeId,
+                target: schedId,
+                label: 'schedules',
+                provenance: PROVENANCE.EXTRACTED,
+                file,
+                line: lines[j].line,
+                method: 'beat_schedule',
+                detail: `Schedules Celery task '${taskRef}'`,
+              });
+              const resolvedJob = celeryTasksByName.get(taskRef) ?? celeryTasksByName.get(shortName);
+              if (resolvedJob) {
+                trackAddEdge({
+                  source: schedId,
+                  target: resolvedJob,
+                  label: 'triggers',
+                  provenance: PROVENANCE.RESOLVED,
+                  file,
+                  line: lines[j].line,
+                  method: 'beat_schedule',
+                  detail: `Triggers Celery task '${taskRef}'`,
+                });
+              }
+            }
+            if (j > i && depth <= 0) break;
+          }
+        }
+
+        // APScheduler @scheduler.scheduled_job(...)
+        if (hasApSchedulerImport) {
+          const apDecMatch = trimmed.match(/^@([A-Za-z_]\w*)\.scheduled_job\s*\((.*)\)\s*$/);
+          if (apDecMatch && schedulerVars.has(apDecMatch[1])) {
+            const schedArgs = apDecMatch[2].trim();
+            let funcName = 'scheduled_job';
+            let targetNode = null;
+            for (let j = i + 1; j < Math.min(i + 6, lines.length); j++) {
+              const nc = lines[j].code.trim();
+              if (!nc || nc.startsWith('@')) continue;
+              const dm = nc.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
+              if (dm) {
+                funcName = dm[1];
+                targetNode = nodeIndex.byFileName.get(`${file}\0${funcName}`)?.[0] ?? null;
+              }
+              break;
+            }
+            const schedId = `scheduled_task:${file}:${line}:${funcName}`;
+            trackAddNode(
+              {
+                id: schedId,
+                type: 'scheduled_task',
+                name: funcName,
+                file,
+                line,
+                metadata: { schedule: schedArgs || 'scheduled_job', framework: 'apscheduler' },
+              },
+              'scheduledTasks',
+            );
+            trackAddEdge({
+              source: fileNodeId,
+              target: schedId,
+              label: 'schedules',
+              provenance: PROVENANCE.EXTRACTED,
+              file,
+              line,
+              method: `@${apDecMatch[1]}.scheduled_job`,
+              detail: `Schedules APScheduler job '${funcName}'`,
+            });
+            if (targetNode) {
+              trackAddEdge({
+                source: schedId,
+                target: targetNode.id,
+                label: 'triggers',
+                provenance: PROVENANCE.RESOLVED,
+                file,
+                line,
+                method: `@${apDecMatch[1]}.scheduled_job`,
+                detail: `Triggers ${targetNode.name}`,
+              });
+            }
+          }
+        }
+
+        // Python Redis publish / subscribe
+        if (hasRedisImport && redisClients.size) {
+          const redisPub = trimmed.match(/\b([A-Za-z_]\w*)\.publish\s*\(\s*['"]([^'"]+)['"]/);
+          if (redisPub && redisClients.has(redisPub[1])) {
+            const topicId = `topic:${redisPub[2]}`;
+            trackAddNode({ id: topicId, type: 'topic', name: redisPub[2], metadata: { framework: 'redis' } }, 'topics');
+            trackAddEdge({
+              source: sourceId,
+              target: topicId,
+              label: 'publishes',
+              provenance: PROVENANCE.EXTRACTED,
+              file,
+              line,
+              method: `${redisPub[1]}.publish`,
+              detail: `Publishes to Redis topic '${redisPub[2]}'`,
+            });
+          }
+          const redisSub = trimmed.match(/\b([A-Za-z_]\w*)\.(?:p?subscribe)\s*\(\s*['"]([^'"]+)['"]/);
+          if (redisSub && redisClients.has(redisSub[1])) {
+            const topicId = `topic:${redisSub[2]}`;
+            trackAddNode({ id: topicId, type: 'topic', name: redisSub[2], metadata: { framework: 'redis' } }, 'topics');
+            trackAddEdge({
+              source: sourceId,
+              target: topicId,
+              label: 'subscribes_to',
+              provenance: PROVENANCE.EXTRACTED,
+              file,
+              line,
+              method: `${redisSub[1]}.subscribe`,
+              detail: `Subscribes to Redis topic '${redisSub[2]}'`,
+            });
+          }
+        }
+
+        // Python pika AMQP basic_publish / basic_consume
+        if (hasPikaImport && amqpChannels.size) {
+          const pubMatch = trimmed.match(/\b([A-Za-z_]\w*)\.basic_publish\s*\([^)]*routing_key\s*=\s*['"]([^'"]+)['"]/);
+          if (pubMatch && amqpChannels.has(pubMatch[1])) {
+            const topicId = `topic:${pubMatch[2]}`;
+            trackAddNode({ id: topicId, type: 'topic', name: pubMatch[2], metadata: { framework: 'amqp' } }, 'topics');
+            trackAddEdge({
+              source: sourceId,
+              target: topicId,
+              label: 'publishes',
+              provenance: PROVENANCE.EXTRACTED,
+              file,
+              line,
+              method: `${pubMatch[1]}.basic_publish`,
+              detail: `Publishes to AMQP topic '${pubMatch[2]}'`,
+            });
+          }
+          const conMatch = trimmed.match(/\b([A-Za-z_]\w*)\.basic_consume\s*\([^)]*queue\s*=\s*['"]([^'"]+)['"]/);
+          if (conMatch && amqpChannels.has(conMatch[1])) {
+            const topicId = `topic:${conMatch[2]}`;
+            trackAddNode({ id: topicId, type: 'topic', name: conMatch[2], metadata: { framework: 'amqp' } }, 'topics');
+            trackAddEdge({
+              source: sourceId,
+              target: topicId,
+              label: 'subscribes_to',
+              provenance: PROVENANCE.EXTRACTED,
+              file,
+              line,
+              method: `${conMatch[1]}.basic_consume`,
+              detail: `Consumes AMQP topic '${conMatch[2]}'`,
+            });
+          }
+        }
+
+        // Avoid unused warning if celeryApps has custom names referenced elsewhere
+        void celeryApps;
+      }
+    }
+  }
+
+  return summary;
+}

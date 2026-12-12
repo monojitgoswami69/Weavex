@@ -6,12 +6,31 @@ import { analyze } from './analyze.mjs';
 import { history, sync, watch } from './sync.mjs';
 
 const [command, ...args] = process.argv.slice(2);
-const positional = args.filter((arg) => !arg.startsWith('-'));
+
+function flagValue(name) {
+  const idx = args.indexOf(name);
+  if (idx < 0) return undefined;
+  return args[idx + 1];
+}
+
+function getPositionalArgs() {
+  const result = [];
+  const takesValue = new Set(['--revision', '--depth', '--edges', '--port']);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (takesValue.has(arg)) { i++; continue; }
+    if (arg.startsWith('-')) continue;
+    result.push(arg);
+  }
+  return result;
+}
+
+const positional = getPositionalArgs();
 const historyLimit = command === 'history' ? positional[0] : undefined;
 const root = resolve((command === 'history' ? positional[1] : command === 'impact' ? undefined : positional[0]) ?? process.cwd());
 
 function usage() {
-  console.log(`Weavex — local code graph snapshots
+  console.log(`Weavex — local-first architecture intelligence & graph explorer
 
 Usage:
   weavex init [directory] [--enrich]
@@ -19,7 +38,8 @@ Usage:
   weavex sync [directory] [--enrich]
   weavex watch [directory] [--enrich]
   weavex history [limit] [directory]
-  weavex impact <symbol> [--revision SHA]`);
+  weavex impact <symbol> [--revision SHA] [--depth N] [--edges a,b] [--tests] [--json]
+  weavex serve [directory] [--port N] [--no-open]`);
 }
 
 async function analyzeWorkingTree(files, previous, onStructure) {
@@ -69,6 +89,14 @@ try {
           console.log(`${graph.nodes.length} nodes, ${graph.edges.length} edges in WORKTREE`);
           console.log(`${graph.unresolved?.length ?? 0} unresolved references`);
           console.log(`${graph.nodes.filter(node => node.summary).length} AI summaries`);
+          if (graph.stats?.nodesByType) {
+            const types = Object.entries(graph.stats.nodesByType)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 12)
+              .map(([t, c]) => `${t}:${c}`)
+              .join(', ');
+            if (types) console.log(`Types: ${types}`);
+          }
           for (const diagnostic of graph.diagnostics ?? []) {
             console.log(typeof diagnostic === 'string' ? diagnostic : JSON.stringify(diagnostic));
           }
@@ -108,15 +136,70 @@ try {
     const revisionFlag = args.indexOf('--revision');
     const revision = revisionFlag >= 0 ? args[revisionFlag + 1] : 'WORKTREE';
     if (!revision) throw new Error('--revision requires a revision ID');
+    const depthRaw = flagValue('--depth');
+    const maxDepth = depthRaw !== undefined ? Number(depthRaw) : Infinity;
+    if (depthRaw !== undefined && (!Number.isInteger(maxDepth) || maxDepth < 1)) {
+      throw new Error('--depth must be a positive integer');
+    }
+    const edgesRaw = flagValue('--edges');
+    const edgeTypes = edgesRaw ? edgesRaw.split(',').map(s => s.trim()).filter(Boolean) : null;
+    const onlyTests = args.includes('--tests');
+    const asJson = args.includes('--json');
+
     store = openStore(root);
     const graph = store.load(revision);
     if (!graph) throw new Error(`No graph is saved for ${revision}. Run "weavex sync" first.`);
     const { impact } = await import('./impact.mjs');
-    for (const result of impact(graph, symbol)) {
-      const node = result.node;
-      const location = `${node.file ?? '<unknown>'}:${node.line ?? 1}`;
-      console.log(`${node.name} (${location})  ${result.path.join(' -> ')}`);
-      if (node.summary) console.log(`  ${node.summary}`);
+    const results = impact(graph, symbol, { maxDepth, edgeTypes, onlyTests });
+    if (asJson) {
+      console.log(JSON.stringify({
+        symbol,
+        revision,
+        count: results.length,
+        results: results.map(r => ({
+          id: r.node.id,
+          name: r.node.name,
+          type: r.node.type,
+          file: r.node.file ?? null,
+          line: r.node.line ?? null,
+          hops: r.hops,
+          isTest: r.isTest,
+          path: r.path,
+          relations: r.relations,
+          summary: r.node.summary ?? null,
+        })),
+      }, null, 2));
+    } else {
+      for (const result of results) {
+        const node = result.node;
+        const location = `${node.file ?? '<unknown>'}:${node.line ?? 1}`;
+        console.log(`${node.name} (${location})  ${result.path.join(' -> ')}`);
+        if (node.summary) console.log(`  ${node.summary}`);
+      }
+    }
+  } else if (command === 'serve') {
+    if (!existsSync(databasePath(root))) {
+      throw new Error(`Weavex is not initialized in ${root}. Run "weavex init" first.`);
+    }
+    const portRaw = flagValue('--port');
+    const port = portRaw !== undefined ? Number(portRaw) : 0;
+    if (portRaw !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
+      throw new Error('--port must be an integer between 0 and 65535');
+    }
+    const noOpen = args.includes('--no-open');
+    const { startServer } = await import('./server.mjs');
+    store = openStore(root);
+    const server = await startServer({ root, store, port, openBrowser: !noOpen });
+    let finish;
+    const finished = new Promise(res => { finish = res; });
+    process.once('SIGINT', finish);
+    process.once('SIGTERM', finish);
+    try {
+      await finished;
+      await server.close();
+    } finally {
+      process.off('SIGINT', finish);
+      process.off('SIGTERM', finish);
     }
   } else {
     usage();

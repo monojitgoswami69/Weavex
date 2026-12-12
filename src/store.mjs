@@ -10,11 +10,28 @@ function databasePath(root) {
 }
 
 function createSchema(db) {
+  try {
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA synchronous = NORMAL;');
+    db.exec('PRAGMA busy_timeout = 5000;');
+  } catch {
+    // Some SQLite builds/filesystems may reject WAL; continue safely.
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS snapshots (
       revision TEXT PRIMARY KEY,
       graph_json TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS snapshot_meta (
+      revision TEXT PRIMARY KEY,
+      node_count INTEGER NOT NULL DEFAULT 0,
+      edge_count INTEGER NOT NULL DEFAULT 0,
+      file_count INTEGER NOT NULL DEFAULT 0,
+      unresolved_count INTEGER NOT NULL DEFAULT 0,
+      schema_version INTEGER NOT NULL DEFAULT 1,
+      stats_json TEXT,
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     ) STRICT;
   `);
@@ -80,6 +97,12 @@ export function openStore(root) {
       ensureOpen();
       validateRevision(revision);
       const graphJson = validateGraph(graph);
+      const nodeCount = graph.nodes.length;
+      const edgeCount = graph.edges.length;
+      const fileCount = Object.keys(graph.files).length;
+      const unresolvedCount = Array.isArray(graph.unresolved) ? graph.unresolved.length : 0;
+      const schemaVersion = Number.isInteger(graph.schemaVersion) ? graph.schemaVersion : 1;
+      const statsJson = graph.stats ? JSON.stringify(graph.stats) : null;
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare(`
@@ -89,6 +112,18 @@ export function openStore(root) {
             graph_json = excluded.graph_json,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         `).run(revision, graphJson);
+        db.prepare(`
+          INSERT INTO snapshot_meta (revision, node_count, edge_count, file_count, unresolved_count, schema_version, stats_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(revision) DO UPDATE SET
+            node_count = excluded.node_count,
+            edge_count = excluded.edge_count,
+            file_count = excluded.file_count,
+            unresolved_count = excluded.unresolved_count,
+            schema_version = excluded.schema_version,
+            stats_json = excluded.stats_json,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        `).run(revision, nodeCount, edgeCount, fileCount, unresolvedCount, schemaVersion, statsJson);
         db.exec('COMMIT');
       } catch (error) {
         db.exec('ROLLBACK');
@@ -108,6 +143,28 @@ export function openStore(root) {
       ensureOpen();
       return db.prepare('SELECT revision FROM snapshots ORDER BY rowid').all()
         .map(({ revision }) => revision);
+    },
+
+    listMeta() {
+      ensureOpen();
+      const rows = db.prepare(`
+        SELECT s.revision, s.created_at, s.updated_at,
+               m.node_count, m.edge_count, m.file_count, m.unresolved_count, m.schema_version, m.stats_json
+        FROM snapshots s
+        LEFT JOIN snapshot_meta m ON m.revision = s.revision
+        ORDER BY s.rowid
+      `).all();
+      return rows.map((row) => ({
+        revision: row.revision,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        nodeCount: row.node_count ?? null,
+        edgeCount: row.edge_count ?? null,
+        fileCount: row.file_count ?? null,
+        unresolvedCount: row.unresolved_count ?? null,
+        schemaVersion: row.schema_version ?? 1,
+        stats: row.stats_json ? JSON.parse(row.stats_json) : null,
+      }));
     },
 
     close() {

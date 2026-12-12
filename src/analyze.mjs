@@ -1,44 +1,50 @@
+import { createHash } from 'node:crypto';
 import { addFrameworks } from './frameworks.mjs';
 import { structural } from './structural.mjs';
 import { resolveTypeScript } from './typescript.mjs';
 import { analyzePython } from './python.mjs';
+import { GraphBuilder, validateAndReconcile } from './schema.mjs';
+import { detectWorkspace } from './detectors/workspace.mjs';
+import { detectSemantics } from './detectors/semantics.mjs';
+import { detectFrontend } from './detectors/frontend.mjs';
+import { detectBackend } from './detectors/backend.mjs';
+import { detectHttpTraces } from './detectors/http-trace.mjs';
+import { detectDatabase } from './detectors/database.mjs';
+import { detectAsync } from './detectors/async.mjs';
+import { detectInfra } from './detectors/infra.mjs';
+import { detectTesting } from './detectors/testing.mjs';
 
-const ranks = new Map([['INFERRED', 1], ['EXTRACTED', 2], ['RESOLVED', 3]]);
+const SOURCE_EXT = /\.(?:[cm]?[jt]sx?|py)$/i;
+const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
 
-function verify(graph) {
-  const ids = new Set();
-  for (const node of graph.nodes) {
-    if (!node.id || ids.has(node.id) || !Object.hasOwn(graph.files, node.file)) {
-      throw new Error(`Invalid graph node: ${node.id}`);
-    }
-    ids.add(node.id);
-  }
-  const unique = new Map();
-  for (const edge of graph.edges) {
-    if (edge.label === 'imports' && edge.source === edge.target) continue;
-    if (!ids.has(edge.source) || !ids.has(edge.target)) {
-      graph.diagnostics.push({ message: 'Dropped edge with missing endpoint', edge });
-      continue;
-    }
-    if (!ranks.has(edge.provenance)) throw new Error('Missing relationship provenance');
-    const key = JSON.stringify([edge.source, edge.target, edge.label]);
-    const prior = unique.get(key);
-    if (!prior || ranks.get(edge.provenance) > ranks.get(prior.provenance)) unique.set(key, edge);
-  }
-  graph.edges = [...unique.values()];
-  graph.unresolved = graph.unresolved.map(item => ({ ...item, provenance: 'UNRESOLVED' }));
-  graph.phase = 'complete';
-  graph.pipelineVersion = analyze.pipelineVersion;
-  return graph;
-}
+const DETECTORS = [
+  ['workspace', detectWorkspace],
+  ['semantics', detectSemantics],
+  ['frontend', detectFrontend],
+  ['backend', detectBackend],
+  ['http-trace', detectHttpTraces],
+  ['database', detectDatabase],
+  ['async', detectAsync],
+  ['infra', detectInfra],
+  ['testing', detectTesting],
+];
 
 export async function analyze(files, previous, onStructure) {
   const configs = Object.create(null);
   const sources = Object.create(null);
-  for (const [file, text] of Object.entries(files)) {
-    if (/(^|\/)[jt]sconfig\.json$/.test(file)) configs[file] = text;
-    else sources[file] = text;
+  const allFiles = Object.create(null);
+
+  for (const [file, text] of Object.entries(files ?? {})) {
+    const cleanFile = String(file).replace(/\\/g, '/').replace(/^\.\//, '');
+    const content = String(text);
+    allFiles[cleanFile] = content;
+    if (/(^|\/)[jt]sconfig(?:\.[^/]+)?\.json$/i.test(cleanFile)) {
+      configs[cleanFile] = content;
+    } else if (SOURCE_EXT.test(cleanFile)) {
+      sources[cleanFile] = content;
+    }
   }
+
   const graph = await structural(sources, previous);
   graph.phase = 'structural';
   graph.unresolved = [];
@@ -46,16 +52,19 @@ export async function analyze(files, previous, onStructure) {
     onStructure({ ...graph });
     await new Promise(resolve => setImmediate(resolve));
   }
+
   const js = Object.create(null);
   const py = Object.create(null);
   for (const [file, text] of Object.entries(sources)) {
     if (/\.py$/i.test(file)) py[file] = text;
     else js[file] = text;
   }
+
   if (Object.keys(js).length) {
     resolveTypeScript(js, graph, previous, configs);
     addFrameworks(js, graph);
   }
+
   if (Object.keys(py).length) {
     const unchanged = previous?.pipelineVersion === analyze.pipelineVersion &&
       previous._python && Object.keys(py).length === Object.keys(previous.files).filter(path => /\.py$/i.test(path)).length &&
@@ -69,7 +78,29 @@ export async function analyze(files, previous, onStructure) {
     graph.unresolved = graph.unresolved.concat(python.unresolved);
     graph.diagnostics = graph.diagnostics.concat(python.diagnostics);
   }
-  return verify(graph);
+
+  // Record content hashes for non-source manifests/configs/docs so incremental sync stays accurate.
+  for (const [file, content] of Object.entries(allFiles)) {
+    if (!Object.hasOwn(graph.files, file)) graph.files[file] = sha256(content);
+  }
+
+  // Run modular architectural detectors using a single shared GraphBuilder.
+  const builder = new GraphBuilder(graph);
+  const detectorSummary = {};
+  for (const [name, run] of DETECTORS) {
+    try {
+      detectorSummary[name] = run(allFiles, graph, builder);
+    } catch (error) {
+      builder.addDiagnostic({ detector: name, message: `Detector ${name} error: ${error.message}` });
+    }
+  }
+  builder.commit();
+  graph.detectors = detectorSummary;
+
+  validateAndReconcile(graph);
+  graph.phase = 'complete';
+  graph.pipelineVersion = analyze.pipelineVersion;
+  return graph;
 }
 
-analyze.pipelineVersion = 3;
+analyze.pipelineVersion = 4;

@@ -4,12 +4,25 @@ import { lstatSync, readFileSync, watch as watchFs } from 'node:fs';
 import path from 'node:path';
 
 const cached = new Map();
-const SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.py']);
+const SOURCE_EXTENSIONS = new Set([
+  '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.py',
+]);
+const EXTRA_EXTENSIONS = new Set([
+  '.prisma', '.sql', '.graphql', '.gql', '.md', '.yml', '.yaml', '.toml', '.tf',
+]);
+const SAFE_BASENAMES = new Set([
+  'package.json', 'tsconfig.json', 'jsconfig.json', 'pyproject.toml',
+  'pnpm-workspace.yaml', 'requirements.txt', 'Dockerfile', 'Makefile',
+  'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml',
+]);
+const SECRET_PATTERNS = /(?:^\.env(?:\.|$)|\.(?:pem|key|p12|pfx|crt|cer|der|jks|sqlite\w*|db|weavex)$|^id_(?:rsa|dsa|ecdsa|ed25519)|^credentials.*\.json$|^secrets.*\.json$|\.npmrc$|\.pypirc$)/i;
 const SKIP_DIRS = new Set([
   '.git', '.weavex', 'node_modules', 'vendor', 'dist', 'build', 'coverage',
   '.next', '.turbo', '.output', 'out', 'generated', '__generated__',
+  '__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache',
 ]);
-const GENERATED_NAMES = /(?:\.min\.[^.]+|\.generated\.[^.]+|\.g\.[^.]+)$/i;
+const GENERATED_NAMES = /(?:\.min\.[^.]+|\.generated\.[^.]+|\.g\.[^.]+|package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$/i;
+const MAX_EXTRA_BYTES = 512 * 1024;
 
 function git(root, args, options = {}) {
   return execFileSync('git', args, {
@@ -51,8 +64,20 @@ function isSource(relPath) {
   const parts = relPath.split('/');
   if (parts.some((part) => SKIP_DIRS.has(part) || part.startsWith('.weavex'))) return false;
   const base = parts.at(-1);
+  // Strict privacy guard: never read .env files, keys, credentials, or lockfiles.
+  if (SECRET_PATTERNS.test(base)) return false;
   if (GENERATED_NAMES.test(base)) return false;
-  return base === 'tsconfig.json' || base === 'jsconfig.json' || SOURCE_EXTENSIONS.has(path.posix.extname(base).toLowerCase());
+  if (SAFE_BASENAMES.has(base) || /^requirements[-_].+\.txt$/i.test(base) || /^Dockerfile\./i.test(base) || /^tsconfig\..+\.json$/i.test(base)) return true;
+  const ext = path.posix.extname(base).toLowerCase();
+  if (SOURCE_EXTENSIONS.has(ext)) return true;
+  if (EXTRA_EXTENSIONS.has(ext)) {
+    // Include CI workflows, k8s/compose YAML, Prisma, SQL, GraphQL, Terraform, and project docs
+    if (ext === '.yml' || ext === '.yaml') {
+      return /(?:^\.github\/workflows\/|compose|docker-compose|k8s|kubernetes|helm|deploy)/i.test(relPath);
+    }
+    return true;
+  }
+  return false;
 }
 
 function candidates(root) {
@@ -68,6 +93,8 @@ function readWorkingFiles(root) {
     try {
       const stat = lstatSync(absolute);
       if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      const ext = path.posix.extname(relPath).toLowerCase();
+      if (!SOURCE_EXTENSIONS.has(ext) && stat.size > MAX_EXTRA_BYTES) continue;
       files[relPath] = readFileSync(absolute, 'utf8');
     } catch (error) {
       if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;

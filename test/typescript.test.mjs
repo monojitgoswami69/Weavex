@@ -99,7 +99,7 @@ test('nearest config controls alias imports and calls across config-only edits',
   const next = await analyze(files, first);
   assert.ok(hasEdge(next, 'function:web/app.ts:start', 'function:web/other/lib.ts:run'));
   assert.deepEqual(next.edges.filter(e => e.label === 'imports').map(e => e.target), ['file:web/other/lib.ts']);
-  assert.ok(!next.nodes.some(n => n.file.endsWith('.json')));
+  assert.ok(!next.nodes.some(n => n.type === 'file' && n.file?.endsWith('.json')));
 });
 
 test('resolves a CommonJS constructor import to its local declaration', async () => {
