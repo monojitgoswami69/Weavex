@@ -117,3 +117,57 @@ def test_second(app):
     assert.equal(links[0].target, 'function:test_routes.py:' + route.metadata.owner.split('.')[0] + '.index');
   }
 });
+
+test('Nest JS handlers with stacked decorators resolve to their own controller', async () => {
+  const graph = await analyze({ 'cats.controller.js': `
+import { Controller, Get, Bind, Param } from '@nestjs/common';
+@Controller('cats')
+export class CatsController {
+  @Get(':id')
+  @Bind(Param('id'))
+  findOne(id) { return id; }
+}
+@Controller('dogs')
+export class DogsController {
+  @Get(':id')
+  findOne(id) { return id; }
+}
+` });
+  for (const [path, owner] of [['/cats/:id', 'CatsController'], ['/dogs/:id', 'DogsController']]) {
+    const route = graph.nodes.find(n => n.type === 'route' && n.path === path);
+    assert.ok(route);
+    const targets = graph.edges.filter(e => e.source === route.id && e.label === 'handles').map(e => e.target);
+    assert.deepEqual(targets, ['function:cats.controller.js:' + owner + '.findOne']);
+  }
+});
+
+test('unknown runtime handlers stay unresolved instead of acquiring unrelated targets', async () => {
+  const graph = await analyze({ 'server.js': `
+import express from 'express';
+const app = express();
+app.get('/dynamic', runtimeHandler);
+` });
+  const route = graph.nodes.find(n => n.type === 'route' && n.path === '/dynamic');
+  assert.ok(route);
+  assert.ok(!graph.edges.some(e => e.source === route.id && e.label === 'handles'));
+  assert.ok(graph.unresolved.some(u => u.source === route.id && u.kind === 'route-handler'));
+});
+
+test('versioned Nest endpoints with identical paths remain separate', async () => {
+  const graph = await analyze({ 'api.ts': `
+import { Controller, Get, Version as V } from '@nestjs/common';
+@Controller('api')
+class Api {
+  @V('1') @Get() first() {}
+  @V('2') @Get() second() {}
+}
+` });
+  const routes = graph.nodes.filter(n => n.type === 'route' && n.path === '/api');
+  assert.equal(routes.length, 2);
+  for (const [version, handler] of [['1', 'first'], ['2', 'second']]) {
+    const route = routes.find(n => n.metadata.version === version);
+    assert.ok(route);
+    const links = graph.edges.filter(e => e.source === route.id && e.label === 'handles');
+    assert.deepEqual(links.map(e => e.target), ['function:api.ts:Api.' + handler]);
+  }
+});

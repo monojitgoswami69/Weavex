@@ -38,13 +38,17 @@ export function addFrameworks(files, graph) {
     }
     if (!name) return null;
     if (ts.isMethodDeclaration(decl) && decl.name) startNode = decl.name;
-    const line = sf.getLineAndCharacterOfPosition(startNode.getStart(sf)).line + 1;
-    const candidates = byLocation.get(`${file}\0${line}\0${name}`) ?? [];
-    if (decl.parent && ts.isClassLike(decl.parent)) {
-      const match = candidates.find((node) => node.className === decl.parent.name?.text);
-      if (match) return match;
+    // JS declarations can start at the first decorator. TS may use the method name.
+    const lines = new Set([startNode, decl].map(node =>
+      sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1));
+    for (const line of lines) {
+      const candidates = byLocation.get(`${file}\0${line}\0${name}`) ?? [];
+      const matches = decl.parent && ts.isClassLike(decl.parent)
+        ? candidates.filter(node => node.className === decl.parent.name?.text)
+        : candidates;
+      if (matches.length === 1) return matches[0];
     }
-    return candidates[0] ?? null;
+    return null;
   };
   const symbolFunction = (expression) => {
     if (!expression) return null;
@@ -58,17 +62,19 @@ export function addFrameworks(files, graph) {
     return graphFunction(decl);
   };
   const routeRecords = new Map();
-  const addRoute = (file, method, routePath, sourceNode, handlers, ownerKey = '') => {
+  const addRoute = (file, method, routePath, sourceNode, handlers, ownerKey = '', version = '') => {
     const targets = [...new Set(handlers.map((handler) => {
       if (ts.isMethodDeclaration(handler) || ts.isFunctionDeclaration(handler)) return graphFunction(handler);
       return symbolFunction(handler);
     }).filter(Boolean).map((node) => node.id))];
     const line = sourceNode.getSourceFile().getLineAndCharacterOfPosition(sourceNode.getStart()).line + 1;
-    const baseId = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
+    const pathId = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
+    const baseId = version ? `${pathId}:version:${encodeURIComponent(version)}` : pathId;
     const recordKey = `${baseId}\0${ownerKey}`;
     let record = routeRecords.get(recordKey);
     if (!record) {
       const route = { id: baseId, baseId, ownerKey, name: `${method} ${routePath}`, type: 'route', file, line, endLine: line, method, path: routePath };
+      if (version) route.metadata = { framework: 'nestjs', version };
       record = { route, edges: [], targets: new Set() };
       routeRecords.set(recordKey, record);
     }
@@ -107,7 +113,7 @@ export function addFrameworks(files, graph) {
       const bindings = statement.importClause?.namedBindings;
       if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
         const original = binding.propertyName?.text ?? binding.name.text;
-        if (original.toLowerCase() === 'controller' || methods.has(original.toLowerCase())) nestDecorators.set(binding.name.text, original);
+        if (original === 'Version' || original.toLowerCase() === 'controller' || methods.has(original.toLowerCase())) nestDecorators.set(binding.name.text, original);
       }
     }
     // NestJS controller and method decorators declare route paths in metadata.
@@ -135,6 +141,8 @@ export function addFrameworks(files, graph) {
       for (const member of statement.members) {
         if (!ts.isMethodDeclaration(member) || !member.name) continue;
         const decorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) ?? [] : [];
+        const versionDecorator = decorators.find(d => nestDecorators.get(decoratorName(d)) === 'Version');
+        const version = versionDecorator ? decoratorArgPath(versionDecorator) : '';
         for (const decorator of decorators) {
           const importedName = nestDecorators.get(decoratorName(decorator));
           const method = importedName && methods.get(importedName.toLowerCase());
@@ -142,7 +150,7 @@ export function addFrameworks(files, graph) {
           const suffix = decoratorArgPath(decorator);
           if (suffix === null) continue;
           const routePath = `/${[prefix, suffix].map((part) => part.replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/')}`;
-          addRoute(file, method, routePath || '/', member, [member], statement.name?.text ?? '');
+          addRoute(file, method, routePath || '/', member, [member], statement.name.text, version);
         }
       }
     }

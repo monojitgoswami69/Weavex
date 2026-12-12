@@ -153,6 +153,17 @@ export async function analyze(files, previous, onStructure) {
   builder.commit();
   graph.detectors = detectorSummary;
 
+  // Surface dynamic handlers in CLI status even when the framework could only
+  // resolve the registration. Keep more specific detector diagnostics intact.
+  const accountedFor = new Set(graph.unresolved.map(entry => entry.source));
+  for (const edge of graph.edges) {
+    if (edge.label === 'handles' || edge.label === 'mounts') accountedFor.add(edge.source);
+  }
+  for (const node of graph.nodes) {
+    if (node.type !== 'route' || accountedFor.has(node.id)) continue;
+    builder.addUnresolved({ kind: 'route-handler', source: node.id, file: node.file, line: node.line });
+  }
+
   validateAndReconcile(graph);
   sortGraphDeterministically(graph);
   graph.phase = 'complete';
@@ -160,4 +171,4 @@ export async function analyze(files, previous, onStructure) {
   return graph;
 }
 
-analyze.pipelineVersion = 6;
+analyze.pipelineVersion = 7;
