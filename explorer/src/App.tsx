@@ -291,8 +291,16 @@ export default function App() {
   const jumpToNode = (id: string) => {
     setSelectedId(id);
     setSearchFocused(false);
-    setLod(prev => (prev === 'overview' || prev === 'architecture' ? 'symbols' : prev));
-    setTimeout(() => graphApiRef.current?.focusNode(id), 140);
+    const targetNode = graph?.nodes.find(n => n.id === id);
+    const needsSymbols = targetNode && ['function', 'class', 'method', 'interface', 'enum', 'hook', 'validation_schema', 'test_case'].includes(targetNode.type);
+    const needsAll = targetNode && ['column', 'type_alias', 'exported_constant', 'decorator', 'env_var'].includes(targetNode.type);
+    setLod(prev => {
+      if (needsAll) return 'all';
+      if (needsSymbols && (prev === 'overview' || prev === 'architecture' || prev === 'modules')) return 'symbols';
+      if (prev === 'overview' || prev === 'architecture') return 'modules';
+      return prev;
+    });
+    setTimeout(() => graphApiRef.current?.focusNode(id), 180);
   };
 
   const sendChat = async () => {

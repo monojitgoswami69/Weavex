@@ -215,7 +215,7 @@ export default function GraphView({
             res.size = data.size * 1.2;
             res.zIndex = 2;
           } else {
-            res.color = st.theme === 'dark' ? 'rgba(100,116,139,0.22)' : 'rgba(148,163,184,0.28)';
+            res.color = st.theme === 'dark' ? '#243044' : '#cbd5e1';
             res.label = '';
           }
           return res;
@@ -249,7 +249,7 @@ export default function GraphView({
             res.zIndex = 2;
             return res;
           }
-          res.color = st.theme === 'dark' ? 'rgba(71,85,105,0.18)' : 'rgba(148,163,184,0.24)';
+          res.color = st.theme === 'dark' ? '#1e293b' : '#cbd5e1';
           res.label = '';
           return res;
         }
@@ -263,7 +263,7 @@ export default function GraphView({
             return res;
           }
           if (!isNeighbor) {
-            res.color = st.theme === 'dark' ? 'rgba(100,116,139,0.22)' : 'rgba(148,163,184,0.28)';
+            res.color = st.theme === 'dark' ? '#243044' : '#cbd5e1';
             res.label = '';
           } else if (id === activeId) {
             res.highlighted = true;
@@ -295,16 +295,18 @@ export default function GraphView({
           return res;
         }
 
-        // In impact mode, highlight edges connecting impacted nodes
+        // In impact mode, highlight edges connecting impacted nodes and subdue unrelated background
         if (st.hasImpact && st.selectedId) {
           const sHit = src === st.selectedId || st.impactMap.has(src);
           const tHit = tgt === st.selectedId || st.impactMap.has(tgt);
           if (sHit && tHit) {
-            res.color = 'rgba(249, 115, 22, 0.78)';
-            res.size = 1.4;
+            res.color = '#f97316';
+            res.size = 1.6;
             res.zIndex = 2;
+          } else if (graph.size > 1500) {
+            res.hidden = true;
           } else {
-            res.color = st.theme === 'dark' ? 'rgba(148,163,184,0.03)' : 'rgba(100,116,139,0.04)';
+            res.color = st.theme === 'dark' ? '#131a26' : '#e2e8f0';
           }
           return res;
         }
@@ -312,13 +314,13 @@ export default function GraphView({
         const activeId = st.selectedId ?? hoveredRef.current;
         if (activeId && activeNeighborsRef.current.size > 0) {
           if (src === activeId || tgt === activeId) {
-            res.color = st.theme === 'dark' ? 'rgba(56, 189, 248, 0.82)' : 'rgba(2, 132, 199, 0.85)';
+            res.color = st.theme === 'dark' ? '#38bdf8' : '#0284c7';
             res.size = 1.5;
             res.zIndex = 2;
-          } else if (st.focusMode) {
+          } else if (st.focusMode || graph.size > 2000) {
             res.hidden = true;
           } else {
-            res.color = st.theme === 'dark' ? 'rgba(148,163,184,0.04)' : 'rgba(100,116,139,0.06)';
+            res.color = st.theme === 'dark' ? '#131a26' : '#e2e8f0';
           }
         }
         return res;
@@ -418,12 +420,13 @@ export default function GraphView({
       for (const oldId of currentGraph.nodes()) {
         if (!nextNodeIds.has(oldId)) currentGraph.dropNode(oldId);
       }
+      const visibleCount = msg.nodes.length;
       for (const node of msg.nodes) {
         const pos = nextPos.get(node.id) ?? { x: 0, y: 0 };
         const attrs = {
           x: pos.x,
           y: pos.y,
-          size: sizeForNode(node, degree.get(node.id) ?? 0),
+          size: sizeForNode(node, degree.get(node.id) ?? 0, visibleCount),
           label: node.name || node.id,
           color: colorForNode(node, currentTheme),
           nodeType: node.type,

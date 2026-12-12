@@ -1378,6 +1378,14 @@ function detectPythonBackend(input, graph, builder, counts) {
       const fullPath = joinRoutePaths(prefix, rawRoute);
 
       if (pat.include) {
+        if (pat.include.endsWith('.urls')) {
+          const routerName = pat.include.slice(0, -'.urls'.length);
+          const regs = drfRouters.get(`${file}\0${routerName}`);
+          if (regs) {
+            for (const reg of regs) emitDrfViewSetRoutes(file, fullPath, reg);
+            continue;
+          }
+        }
         const targetFile = resolveDjangoUrlFile(pat.include);
         if (targetFile) {
           builder.addEdge({
@@ -1395,7 +1403,7 @@ function detectPythonBackend(input, graph, builder, counts) {
         continue;
       }
 
-      // `include(router.urls)`
+      // `include(router.urls)` if emitted on pat.view
       if (pat.view && pat.view.endsWith('.urls')) {
         const routerName = pat.view.slice(0, -'.urls'.length);
         const regs = drfRouters.get(`${file}\0${routerName}`);

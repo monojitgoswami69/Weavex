@@ -43,7 +43,6 @@ function nodeFingerprint(node, edgeSigs) {
     node.path ?? null,
     node.className ?? null,
     edgeSigs.out.get(node.id) ?? [],
-    edgeSigs.inc.get(node.id) ?? [],
   ]);
 }
 

@@ -1,16 +1,16 @@
 import type { LodLevel, WeavexNode, ThemeMode } from './types';
 
-/** Cohesive, muted-for-density architectural palette (dark & light themes). */
+/** Cohesive, refined architectural palette (dark & light themes). */
 export const GROUP_COLORS: Record<string, { dark: string; light: string; glow: string; label: string }> = {
-  structure: { dark: '#5b9bd5', light: '#2563eb', glow: 'rgba(91, 155, 213, 0.11)', label: 'Structure' },
-  language:  { dark: '#9f7aea', light: '#7c3aed', glow: 'rgba(159, 122, 234, 0.10)', label: 'Symbols' },
-  frontend:  { dark: '#38bdf8', light: '#0284c7', glow: 'rgba(56, 189, 248, 0.12)', label: 'Frontend' },
-  backend:   { dark: '#ec4899', light: '#db2777', glow: 'rgba(236, 72, 153, 0.12)', label: 'Backend & API' },
-  data:      { dark: '#10b981', light: '#059669', glow: 'rgba(16, 185, 129, 0.12)', label: 'Data & Storage' },
-  async:     { dark: '#f97316', light: '#ea580c', glow: 'rgba(249, 115, 22, 0.11)', label: 'Async & Events' },
-  infra:     { dark: '#eab308', light: '#ca8a04', glow: 'rgba(234, 179, 8, 0.10)', label: 'Infra & Config' },
-  testing:   { dark: '#84cc16', light: '#4d7c0f', glow: 'rgba(132, 204, 22, 0.09)', label: 'Tests' },
-  docs:      { dark: '#94a3b8', light: '#475569', glow: 'rgba(148, 163, 184, 0.08)', label: 'Docs & ADRs' },
+  structure: { dark: '#60a5fa', light: '#2563eb', glow: 'rgba(96, 165, 250, 0.09)', label: 'Structure' },
+  language:  { dark: '#a78bfa', light: '#7c3aed', glow: 'rgba(167, 139, 250, 0.09)', label: 'Symbols' },
+  frontend:  { dark: '#38bdf8', light: '#0284c7', glow: 'rgba(56, 189, 248, 0.10)', label: 'Frontend' },
+  backend:   { dark: '#f472b6', light: '#db2777', glow: 'rgba(244, 114, 182, 0.10)', label: 'Backend & API' },
+  data:      { dark: '#34d399', light: '#059669', glow: 'rgba(52, 211, 153, 0.10)', label: 'Data & Storage' },
+  async:     { dark: '#fb923c', light: '#ea580c', glow: 'rgba(251, 146, 60, 0.09)', label: 'Async & Events' },
+  infra:     { dark: '#fbbf24', light: '#d97706', glow: 'rgba(251, 191, 36, 0.08)', label: 'Infra & Config' },
+  testing:   { dark: '#84cc16', light: '#4d7c0f', glow: 'rgba(132, 204, 22, 0.08)', label: 'Tests' },
+  docs:      { dark: '#94a3b8', light: '#475569', glow: 'rgba(148, 163, 184, 0.07)', label: 'Docs & ADRs' },
 };
 
 const TYPE_GROUP: Record<string, string> = {
@@ -75,55 +75,59 @@ export function lodForNode(node: WeavexNode): number {
 
 export function colorForNode(node: WeavexNode, theme: ThemeMode): string {
   const g = groupForNode(node);
-  return GROUP_COLORS[g]?.[theme] ?? (theme === 'dark' ? '#5b9bd5' : '#2563eb');
+  return GROUP_COLORS[g]?.[theme] ?? (theme === 'dark' ? '#60a5fa' : '#2563eb');
 }
 
-/** Crisp bounded node sizing: keeps hubs distinguishable without bloated overlapping discs. */
-export function sizeForNode(node: WeavexNode, degree: number): number {
-  const t = (node.kind ?? node.type)?.toLowerCase();
-  let base = 2.8;
+/** Crisp bounded node sizing scaled inversely with visible graph density. */
+export function sizeForNode(node: WeavexNode, degree: number, visibleNodeCount = 200): number {
+  const denseScale = visibleNodeCount > 2000 ? 0.55 : visibleNodeCount > 500 ? 0.72 : 1;
   if (node.metadata?.isAggregate) {
     const count = Number(node.metadata.memberCount ?? 1);
-    return Math.min(13, 5.5 + Math.sqrt(count) * 0.45);
+    return Math.min(10, 4.5 + Math.sqrt(count) * 0.28);
   }
-  if (t === 'repository' || t === 'service' || t === 'workspace') base = 7.5;
-  else if (t === 'internal_package' || t === 'database' || t === 'cache' || t === 'subsystem') base = 6.2;
-  else if (t === 'external_package' || t === 'external_api' || t === 'container' || t === 'deployment') base = 4.8;
-  else if (t === 'route' || t === 'endpoint' || t === 'page' || t === 'table' || t === 'collection' || t === 'queue' || t === 'worker') base = 4.6;
-  else if (t === 'file' || t === 'controller' || t === 'router' || t === 'component' || t === 'model') base = 3.8;
-  else if (t === 'column' || t === 'type_alias' || t === 'exported_constant') base = 2.2;
-  return base + Math.min(3.5, Math.sqrt(Math.max(0, degree)) * 0.42);
+  const t = (node.kind ?? node.type)?.toLowerCase();
+  let base = 2.4;
+  if (t === 'repository' || t === 'service' || t === 'workspace') base = 6.2;
+  else if (t === 'internal_package' || t === 'database' || t === 'cache' || t === 'subsystem') base = 5.0;
+  else if (t === 'external_package' || t === 'external_api' || t === 'container' || t === 'deployment') base = 4.0;
+  else if (t === 'route' || t === 'endpoint' || t === 'page' || t === 'table' || t === 'collection' || t === 'queue' || t === 'worker') base = 3.8;
+  else if (t === 'file' || t === 'controller' || t === 'router' || t === 'component' || t === 'model') base = 3.1;
+  else if (t === 'column' || t === 'type_alias' || t === 'exported_constant') base = 1.9;
+  const raw = base + Math.min(2.6, Math.sqrt(Math.max(0, degree)) * 0.28);
+  return Math.max(1.6, raw * denseScale);
 }
 
-/** Subdued default edge palette so dense graphs remain readable without starburst glare. */
+/**
+ * Opaque low-contrast hex colors prevent additive WebGL white-out when thousands
+ * of edges cross on dark or light backgrounds!
+ */
 export function edgeColor(label: string, theme: ThemeMode, edgeCountTotal = 0): string {
   const l = label.toLowerCase();
-  const dense = edgeCountTotal > 3000;
-  const alpha = dense ? (theme === 'dark' ? 0.14 : 0.16) : (theme === 'dark' ? 0.24 : 0.28);
+  const dense = edgeCountTotal > 1200;
 
   if (l === 'fetches' || l === 'submits_to' || l === 'requests' || l === 'invokes_action') {
-    return `rgba(236, 72, 153, ${Math.min(0.42, alpha * 1.6)})`;
+    return theme === 'dark' ? (dense ? '#6d284b' : '#9d3b6d') : (dense ? '#f3b7d3' : '#db2777');
   }
   if (l === 'reads_from' || l === 'writes_to' || l === 'deletes_from' || l === 'queries' || l === 'maps_to') {
-    return `rgba(16, 185, 129, ${Math.min(0.4, alpha * 1.5)})`;
+    return theme === 'dark' ? (dense ? '#14533d' : '#1d7a5a') : (dense ? '#a7e3cb' : '#059669');
   }
   if (l === 'renders' || l === 'uses_hook' || l === 'uses_store' || l === 'navigates_to') {
-    return `rgba(56, 189, 248, ${Math.min(0.36, alpha * 1.4)})`;
+    return theme === 'dark' ? (dense ? '#1a4966' : '#256c96') : (dense ? '#bae0f5' : '#0284c7');
   }
   if (l === 'publishes' || l === 'subscribes_to' || l === 'enqueues' || l === 'consumes') {
-    return `rgba(249, 115, 22, ${Math.min(0.36, alpha * 1.4)})`;
+    return theme === 'dark' ? (dense ? '#613314' : '#9a4d1b') : (dense ? '#f6cba9' : '#ea580c');
   }
   if (l === 'intercepts' || l === 'protects' || l === 'handles' || l === 'routes' || l === 'mounts') {
-    return `rgba(236, 72, 153, ${alpha})`;
+    return theme === 'dark' ? (dense ? '#4c223c' : '#7a335e') : (dense ? '#f3c3da' : '#db2777');
   }
   if (l === 'uses_env' || l === 'configured_by') {
-    return `rgba(234, 179, 8, ${alpha * 0.75})`;
+    return theme === 'dark' ? (dense ? '#3e3315' : '#6b5720') : (dense ? '#ede0a8' : '#ca8a04');
   }
   if (l === 'tests' || l === 'mocks') {
-    return `rgba(132, 204, 22, ${alpha * 0.55})`;
+    return theme === 'dark' ? (dense ? '#263616' : '#405d22') : (dense ? '#d4e8b4' : '#65a30d');
   }
   if (l === 'contains' || l === 'belongs_to') {
-    return theme === 'dark' ? 'rgba(148, 163, 184, 0.05)' : 'rgba(100, 116, 139, 0.07)';
+    return theme === 'dark' ? '#131a26' : '#e2e8f0';
   }
-  return theme === 'dark' ? `rgba(148, 163, 184, ${alpha})` : `rgba(71, 85, 105, ${alpha})`;
+  return theme === 'dark' ? (dense ? '#1c2638' : '#2c3b55') : (dense ? '#cbd5e1' : '#94a3b8');
 }

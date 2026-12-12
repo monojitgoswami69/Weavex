@@ -210,9 +210,13 @@ function buildHierarchicalGraph(
     }
   }
 
+  const denseView = finalNodes.length > 1200;
   const bundled = new Map<string, { source: string; target: string; labels: Map<string, number>; provenances: Set<string>; count: number }>();
   for (const e of rawEdges) {
     if (!includedIds.has(e.source) || !includedIds.has(e.target) || e.source === e.target) continue;
+    // In dense Module/Symbol views, omit structural containment lines to avoid center starburst;
+    // they remain visible in Inspector and in Full Detail mode.
+    if (denseView && lod !== 'all' && (e.label === 'contains' || e.label === 'belongs_to')) continue;
     const key = `${e.source}\0${e.target}`;
     let entry = bundled.get(key);
     if (!entry) {
@@ -269,7 +273,7 @@ function computeLayout(
   });
 
   const totalNodes = Math.max(1, nodes.length);
-  const spread = Math.max(260, Math.sqrt(totalNodes) * 40);
+  const spread = Math.max(360, Math.sqrt(totalNodes) * 58);
   const goldenAngle = 2.399963229728653;
 
   // Step 1: initial cluster center coordinates + collision radii
@@ -278,8 +282,8 @@ function computeLayout(
     const sectorAngle = (gIdx / GROUP_ORDER.length) * Math.PI * 2;
     const jitter = (hash01(clusterId) - 0.5) * 0.65;
     const angle = idx === 0 ? 0 : sectorAngle + jitter + (idx * goldenAngle * 0.14);
-    const dist = idx === 0 ? 0 : spread * (0.25 + 0.85 * Math.sqrt((idx + 0.5) / sortedClusters.length));
-    const radius = Math.max(36, Math.sqrt(info.nodes.length) * 18);
+    const dist = idx === 0 ? 0 : spread * (0.28 + 0.88 * Math.sqrt((idx + 0.5) / sortedClusters.length));
+    const radius = Math.max(44, Math.sqrt(info.nodes.length) * 24);
     return {
       clusterId,
       info,
