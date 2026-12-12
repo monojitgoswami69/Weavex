@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import ts from 'typescript';
 
 const SOURCE_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'];
+const CACHE_VERSION = 2;
 const hash = (source) => createHash('sha256').update(source).digest('hex');
 const isFunctionLike = (node) => ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) ||
   ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isConstructorDeclaration(node) ||
@@ -25,7 +26,7 @@ export function analyze(files, previous) {
   for (const file of paths) {
     const digest = hash(input[file]);
     hashes[file] = digest;
-    if (oldHashes[file] === digest && oldFacts[file]) fileFacts[file] = oldFacts[file];
+    if (previous?._analyzerVersion === CACHE_VERSION && oldHashes[file] === digest && oldFacts[file]) fileFacts[file] = oldFacts[file];
     else fileFacts[file] = parseFile(file, input[file]);
   }
 
@@ -103,7 +104,7 @@ export function analyze(files, previous) {
     }
   }
   const uniqueEdges = new Map(edges.map((edge) => [JSON.stringify(edge), edge]));
-  return { nodes, edges: [...uniqueEdges.values()], files: hashes, _fileFacts: fileFacts };
+  return { nodes, edges: [...uniqueEdges.values()], files: hashes, _fileFacts: fileFacts, _analyzerVersion: CACHE_VERSION };
 }
 
 function parseFile(file, source) {
@@ -114,6 +115,7 @@ function parseFile(file, source) {
   const declarations = [];
   const imports = [];
   const reExports = [];
+  const localExports = [];
   const calls = [];
   const declarationsByName = Object.create(null);
   const classMethods = Object.create(null);
@@ -137,7 +139,7 @@ function parseFile(file, source) {
     return { id, className: className ?? null, parent: parent?.id ?? topId };
   };
   const visit = (node) => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+    if (ts.isImportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       const bindings = [];
       const clause = node.importClause;
       if (clause?.name) bindings.push({ local: clause.name.text, imported: 'default' });
@@ -146,20 +148,30 @@ function parseFile(file, source) {
       if (nb && ts.isNamedImports(nb)) for (const el of nb.elements) bindings.push({ local: el.name.text, imported: el.propertyName?.text ?? el.name.text });
       imports.push({ specifier: node.moduleSpecifier.text, bindings });
     }
-    if (ts.isExportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+    if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       const clause = node.exportClause;
       if (clause && ts.isNamedExports(clause)) for (const e of clause.elements) reExports.push({ specifier: node.moduleSpecifier.text, imported: e.propertyName?.text ?? e.name.text });
       else if (!clause) reExports.push({ specifier: node.moduleSpecifier.text, imported: '*' });
     }
     if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
-      for (const e of node.exportClause.elements) exported.add(e);
+      for (const e of node.exportClause.elements) {
+        if (node.moduleSpecifier) exported.add(e);
+        else localExports.push({ local: e.propertyName?.text ?? e.name.text, exported: e.name.text });
+      }
     }
-    if (ts.isFunctionLike(node) && node.name && ts.isIdentifier(node.name)) {
-      const decl = addDecl(node, node.name.text, 'function', classStack.at(-1));
-      if (decl) functionStack.push({ ...decl, name: node.name.text });
-    } else if (ts.isClassDeclaration(node) && node.name) {
-      const decl = addDecl(node, node.name.text, 'class');
-      if (decl) classStack.push(node.name.text);
+    const isDefault = !!(ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Default);
+    if (ts.isFunctionLike(node) && ((node.name && ts.isIdentifier(node.name)) || (ts.isFunctionDeclaration(node) && isDefault))) {
+      const name = node.name?.text ?? 'default';
+      const decl = addDecl(node, name, 'function', classStack.at(-1));
+      if (decl) {
+        functionStack.push({ ...decl, name });
+        if (isDefault) declarations.at(-1).exportName = 'default';
+      }
+    } else if (ts.isClassDeclaration(node) && (node.name || isDefault)) {
+      const name = node.name?.text ?? 'default';
+      const decl = addDecl(node, name, 'class');
+      if (decl && isDefault) declarations.at(-1).exportName = 'default';
+      if (decl) classStack.push(name);
     } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))) {
       const decl = addDecl(node, node.name.text, 'function', classStack.at(-1));
       if (decl) functionStack.push({ ...decl, name: node.name.text });
@@ -169,8 +181,11 @@ function parseFile(file, source) {
       const callee = callPath(node.expression);
       if (callee) calls.push({ from, callee, ownerClass: functionStack.at(-1)?.className ?? null });
     }
+    if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) {
+      localExports.push({ local: node.expression.text, exported: 'default' });
+    }
     ts.forEachChild(node, visit);
-    if (ts.isFunctionLike(node) && node.name && ts.isIdentifier(node.name)) functionStack.pop();
+    if (ts.isFunctionLike(node) && ((node.name && ts.isIdentifier(node.name)) || (ts.isFunctionDeclaration(node) && isDefault))) functionStack.pop();
     else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))) functionStack.pop();
     if (ts.isClassDeclaration(node) && node.name) classStack.pop();
   };
@@ -182,7 +197,7 @@ function parseFile(file, source) {
     const isExport = !!(ts.getCombinedModifierFlags(stmt) & ts.ModifierFlags.Export);
     if (!isExport) continue;
     const name = stmt.name?.text;
-    if (name) for (const decl of declarations) if (decl.name === name && decl.node.line === posLine(sf, stmt.getStart(sf))) decl.exportName = name;
+    if (name) for (const decl of declarations) if (decl.name === name && decl.node.line === posLine(sf, stmt.getStart(sf))) decl.exportName = isExport && (ts.getCombinedModifierFlags(stmt) & ts.ModifierFlags.Default) ? 'default' : name;
     if ((ts.isVariableStatement(stmt) || ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) exported.add(stmt);
     if (ts.isVariableStatement(stmt)) for (const d of stmt.declarationList.declarations) if (ts.isIdentifier(d.name)) {
       const decl = declarations.find((x) => x.name === d.name.text && x.node.line >= posLine(sf, stmt.getStart(sf)) && x.node.line <= posLine(sf, stmt.end));
@@ -190,8 +205,12 @@ function parseFile(file, source) {
     }
     if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
       const decl = declarations.find((x) => x.name === stmt.name.text && x.node.line === posLine(sf, stmt.getStart(sf)));
-      if (decl) decl.exportName = stmt.name.text;
+      if (decl) decl.exportName = (ts.getCombinedModifierFlags(stmt) & ts.ModifierFlags.Default) ? 'default' : stmt.name.text;
     }
+  }
+  for (const entry of localExports) {
+    const decl = declarations.find((candidate) => candidate.name === entry.local);
+    if (decl) decl.exportName = entry.exported;
   }
   return { declarations, imports, reExports, calls, declarationsByName, classMethods };
 }

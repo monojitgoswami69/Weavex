@@ -28,6 +28,14 @@ test('reuses unchanged file facts but reparses edited files and drops deleted fi
   assert.ok(edgeSet(second, 'calls').has('function:b.ts:b -> function:a.ts:a'));
 });
 
+test('reparses prior snapshots without the current cache version', () => {
+  const first = analyze({ 'a.ts': 'export function a() {}' });
+  const legacy = { ...first };
+  delete legacy._analyzerVersion;
+  const refreshed = analyze({ 'a.ts': 'export function a() {}' }, legacy);
+  assert.notEqual(refreshed._fileFacts['a.ts'], first._fileFacts['a.ts']);
+});
+
 const firstSourceB = "import { a as renamed } from './a'; export function b() { renamed(); }";
 
 test('handles renamed imports and relative module resolution with index files', () => {
@@ -37,4 +45,14 @@ test('handles renamed imports and relative module resolution with index files', 
   });
   assert.ok(edgeSet(graph, 'imports').has('file:app/main.ts -> file:lib/index.ts'));
   assert.ok(edgeSet(graph, 'calls').has('function:app/main.ts:main -> function:lib/index.ts:run'));
+});
+
+test('resolves local export aliases and named/default imports across files', () => {
+  const graph = analyze({
+    'lib/exports.ts': `function hidden() {}\nexport { hidden as publicName };\nexport default hidden;`,
+    'app/use.ts': `import defaultFn from '../lib/exports';\nimport { publicName as renamed } from '../lib/exports';\nexport function use() { defaultFn(); renamed(); }`,
+  });
+  const calls = edgeSet(graph, 'calls');
+  assert.ok(calls.has('function:app/use.ts:use -> function:lib/exports.ts:hidden'));
+  assert.equal([...calls].length, 1);
 });
