@@ -67,10 +67,11 @@ export async function analyze(files, previous, onStructure) {
 
   if (Object.keys(py).length) {
     const unchanged = previous?.pipelineVersion === analyze.pipelineVersion &&
-      previous._python && Object.keys(py).length === Object.keys(previous.files).filter(path => /\.py$/i.test(path)).length &&
+      previous._python?.meta && Object.keys(py).length === Object.keys(previous.files).filter(path => /\.py$/i.test(path)).length &&
       Object.keys(py).every(path => previous.files[path] === graph.files[path]);
     const python = unchanged ? previous._python : await analyzePython(py);
     if (!python.diagnostics.length) Object.defineProperty(graph, '_python', { value: python });
+    if (python.meta) Object.defineProperty(graph, '_pythonMeta', { value: python.meta });
     const nodes = new Map(graph.nodes.map(node => [node.id, node]));
     for (const node of python.nodes) nodes.set(node.id, node);
     graph.nodes = [...nodes.values()];

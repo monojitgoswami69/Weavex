@@ -1,7 +1,7 @@
 import path from 'node:path';
 import ts from 'typescript';
 import { programFor } from '../typescript.mjs';
-import { makeEvidence } from '../schema.mjs';
+import { sanitizeUrl } from '../sanitize.mjs';
 
 const clean = (file) => String(file ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
 const JS_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
@@ -13,9 +13,7 @@ const HTTP_METHODS = new Map([
 /** Normalize an HTTP path: collapse duplicate slashes, ensure leading `/`, strip trailing slash (except `/`). */
 export function normalizeRoutePath(raw) {
   if (!raw || typeof raw !== 'string') return '/';
-  let p = raw.trim();
-  // Strip query string / hash
-  p = p.split(/[?#]/)[0];
+  let p = raw.trim().split(/[?#]/)[0];
   if (!p.startsWith('/')) p = '/' + p;
   p = p.replace(/\/{2,}/g, '/');
   if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
@@ -28,17 +26,6 @@ export function joinRoutePaths(prefix, suffix) {
   const b = String(suffix ?? '').trim().replace(/^\/+|\/+$/g, '');
   if (!a && !b) return '/';
   return normalizeRoutePath('/' + [a, b].filter(Boolean).join('/'));
-}
-
-function unquote(text) {
-  if (!text) return '';
-  const trimmed = text.trim();
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
-      (trimmed.startsWith('`') && trimmed.endsWith('`'))) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
 }
 
 function literalString(node) {
@@ -60,11 +47,46 @@ function extractRouteParams(routePath) {
   return [...new Set(params)];
 }
 
+function safeOrigin(url) {
+  try { return new URL(url).origin; } catch { return null; }
+}
+
 /**
- * Detect backend architecture: routers, controllers, mounted prefixes,
- * middleware chains, auth guards, dependency providers, proxies, rewrite rules,
- * Python FastAPI/Flask/Django/DRF endpoint nodes, webhooks, WebSocket events,
- * and GraphQL operations.
+ * Match a route/page path against Next.js `middleware.ts` / `proxy.ts` matchers.
+ * Handles `/prefix/:path*`, `/prefix/*`, exact paths, negative lookaheads,
+ * and ensures unmatched paths like `/api/send-email-v2` are NOT linked.
+ */
+export function matchesNextMiddleware(routePath, matchers) {
+  const cleanPath = normalizeRoutePath(routePath);
+  if (!matchers || !matchers.length) return true;
+  for (const matcher of matchers) {
+    if (typeof matcher !== 'string' || !matcher.trim()) continue;
+    // Handle negative lookahead exclusions like '/((?!api|_next/static|_next/image|favicon.ico).*)'
+    const negMatch = matcher.match(/^\/?\(\(\?!([^)]+)\)/) ?? matcher.match(/^\(\?!([^)]+)\)/);
+    if (negMatch) {
+      const excluded = negMatch[1].split('|').map(s => s.trim()).filter(Boolean);
+      const stripped = cleanPath.replace(/^\//, '');
+      if (excluded.some(prefix => stripped === prefix || stripped.startsWith(prefix + '/') || stripped.startsWith(prefix))) {
+        return false;
+      }
+      return true;
+    }
+
+    // Strip regex/Next path-to-regexp suffix (:path*, :slug+, *, (.*))
+    const base = matcher
+      .replace(/\/:\w+\*?\??$/, '')
+      .replace(/\/\*$/, '')
+      .replace(/\(\.\*\)$/, '');
+    const normBase = normalizeRoutePath(base);
+    if (normBase === '/') return true;
+    if (cleanPath === normBase || cleanPath.startsWith(normBase + '/')) return true;
+  }
+  return false;
+}
+
+/**
+ * Detect backend architecture: Express, Node HTTP, Next.js (App/Pages/middleware/proxy/rewrites),
+ * NestJS, FastAPI, Flask, Django/DRF, WebSockets, GraphQL, and webhooks.
  */
 export function detectBackend(files, graph, builder) {
   const counts = {
@@ -88,7 +110,6 @@ export function detectBackend(files, graph, builder) {
   const program = programFor(graph);
   const checker = program?.getTypeChecker?.();
 
-  // Map existing function/class nodes by (file, line, name) for fast lookup
   const declIndex = new Map();
   for (const node of builder.nodes.values()) {
     if (node.file && node.line != null && (node.type === 'function' || node.type === 'class')) {
@@ -129,7 +150,7 @@ export function detectBackend(files, graph, builder) {
     return graphNodeForDecl(decl);
   };
 
-  // Enrich any existing route nodes emitted by frameworks.mjs with normalized path & params
+  // Enrich existing route nodes emitted by frameworks.mjs with normalized path & params
   for (const node of [...builder.nodes.values()]) {
     if (node.type === 'route' && node.path) {
       node.path = normalizeRoutePath(node.path);
@@ -142,18 +163,49 @@ export function detectBackend(files, graph, builder) {
     }
   }
 
-  // Track routers and mount prefixes across Express files
-  const routersByFile = new Map(); // file -> Map<varName, { id, varName, file, line, mounts: [] }>
-  const mountedPrefixesByFile = new Map(); // targetFile -> Set<prefix>
+  const mountedPrefixesByFile = new Map();
+  let nextBasePath = '';
+  const globalPrefixes = [];
+  const nextMiddlewareNodes = [];
 
   if (program) {
+    // Pass 1: discover global prefixes (`next.config.*` basePath, Nest `setGlobalPrefix`)
+    for (const file of Object.keys(input)) {
+      if (!JS_EXTS.has(path.posix.extname(file).toLowerCase())) continue;
+      const sf = program.getSourceFile(path.resolve(cwd, file));
+      if (!sf) continue;
+      const base = path.posix.basename(file);
+      if (/^next\.config\.[cm]?[jt]s$/i.test(base)) {
+        const bp = extractNextBasePath(sf);
+        if (bp) nextBasePath = bp;
+        detectNextConfigRules(sf, file, builder, counts);
+      }
+      if (/^(?:src\/)?main\.[cm]?[jt]s$/i.test(file)) {
+        const gp = extractNestGlobalPrefix(sf);
+        if (gp) globalPrefixes.push(gp);
+      }
+    }
+
+    // Apply Next.js basePath if configured
+    if (nextBasePath) {
+      for (const node of builder.nodes.values()) {
+        if ((node.type === 'route' || node.type === 'page') && node.file && /(?:^|\/)(?:app|pages)\//.test(node.file)) {
+          const raw = node.type === 'route' ? node.path : (node.metadata?.routePath ?? node.name);
+          if (raw && !raw.startsWith(nextBasePath)) {
+            const full = joinRoutePaths(nextBasePath, raw);
+            node.metadata = { ...(node.metadata ?? {}), basePath: nextBasePath, fullPaths: [...new Set([...(node.metadata?.fullPaths ?? []), full])] };
+          }
+        }
+      }
+    }
+
+    // Pass 2: Express, Node HTTP, NestJS, Next.js middleware/proxy, WS, GraphQL
     for (const file of Object.keys(input)) {
       if (!JS_EXTS.has(path.posix.extname(file).toLowerCase())) continue;
       const sf = program.getSourceFile(path.resolve(cwd, file));
       if (!sf) continue;
       const base = path.posix.basename(file);
 
-      // 1. Next.js middleware.ts / proxy.ts
       if (/^(middleware|proxy)\.[cm]?[jt]sx?$/i.test(base) &&
           /(?:^|\/)(?:src\/)?(?:middleware|proxy)\.[cm]?[jt]sx?$/i.test(file)) {
         const isProxy = /^proxy\./i.test(base);
@@ -179,47 +231,40 @@ export function detectBackend(files, graph, builder) {
         });
         if (isProxy) counts.proxies++;
         else counts.middleware++;
-
-        // Intercept matching Next.js route/page nodes
-        for (const node of builder.nodes.values()) {
-          if (node.type === 'route' && node.path && matchesNextMiddleware(node.path, matchers)) {
-            builder.addEdge({
-              source: id,
-              target: node.id,
-              label: 'intercepts',
-              provenance: matchers.length ? 'RESOLVED' : 'INFERRED',
-              detector: 'backend',
-              file,
-              line: 1,
-              metadata: { scope: matchers.length ? matchers : ['/*'] },
-            });
-          }
-        }
+        nextMiddlewareNodes.push({ id, file, matchers });
       }
 
-      // 2. next.config.* rewrites and redirects
-      if (/^next\.config\.[cm]?[jt]s$/i.test(base)) {
-        detectNextConfigRules(sf, file, builder, counts);
-      }
-
-      // 3. Node.js native http.createServer
       detectNodeHttpServer(sf, file, builder, counts, resolveSymbolNode);
-
-      // 4. Express routers, mounts, middleware chains, static proxies
-      detectExpressArchitecture(sf, file, input, builder, counts, routersByFile, mountedPrefixesByFile, resolveSymbolNode);
-
-      // 5. NestJS controllers, guards, interceptors, middleware, injectable providers
-      detectNestArchitecture(sf, file, builder, counts, graphNodeForDecl);
-
-      // 6. WebSocket events (Socket.IO / ws)
+      detectExpressArchitecture(sf, file, input, builder, counts, mountedPrefixesByFile, resolveSymbolNode);
+      detectNestArchitecture(sf, file, builder, counts, graphNodeForDecl, resolveSymbolNode, globalPrefixes);
       detectWebSockets(sf, file, builder, counts);
-
-      // 7. GraphQL operations / resolvers
       detectGraphQL(sf, file, builder, counts);
     }
 
-    // Reconcile Express mounted router prefixes: create full normalized endpoint nodes
-    // for routes inside mounted sub-routers when prefix is statically known.
+    // Reconcile Next.js middleware/proxy interceptions across BOTH routes AND pages!
+    for (const mw of nextMiddlewareNodes) {
+      for (const node of builder.nodes.values()) {
+        let nodePath = null;
+        if (node.type === 'route' && node.path) nodePath = node.path;
+        else if (node.type === 'page') nodePath = String(node.metadata?.routePath ?? node.name ?? '');
+        if (!nodePath) continue;
+
+        if (matchesNextMiddleware(nodePath, mw.matchers)) {
+          builder.addEdge({
+            source: mw.id,
+            target: node.id,
+            label: 'intercepts',
+            provenance: mw.matchers.length ? 'RESOLVED' : 'INFERRED',
+            detector: 'backend',
+            file: mw.file,
+            line: 1,
+            metadata: { scope: mw.matchers.length ? mw.matchers : ['/*'], matchedPath: nodePath },
+          });
+        }
+      }
+    }
+
+    // Reconcile Express mounted router prefixes
     for (const [targetFile, prefixes] of mountedPrefixesByFile.entries()) {
       const fileRoutes = builder.nodesInFile(targetFile).filter(n => n.type === 'route' && n.path);
       for (const prefix of prefixes) {
@@ -238,8 +283,8 @@ export function detectBackend(files, graph, builder) {
     }
   }
 
-  // 8. Python backend endpoints: FastAPI, Flask, Django, DRF
-  detectPythonBackend(input, builder, counts);
+  // 8. Python backend endpoints via AST-extracted metadata: FastAPI, Flask, Django, DRF
+  detectPythonBackend(input, graph, builder, counts);
 
   return counts;
 }
@@ -250,12 +295,21 @@ function extractNextMatchers(sf) {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'config' &&
         node.initializer && ts.isObjectLiteralExpression(node.initializer)) {
       for (const prop of node.initializer.properties) {
-        if (ts.isPropertyAssignment(prop) && prop.name.getText(sf) === 'matcher') {
-          if (ts.isStringLiteral(prop.initializer)) matchers.push(prop.initializer.text);
+        if (ts.isPropertyAssignment(prop) && prop.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'matcher') {
+          const single = literalString(prop.initializer);
+          if (single) matchers.push(single);
           else if (ts.isArrayLiteralExpression(prop.initializer)) {
             for (const el of prop.initializer.elements) {
               const s = literalString(el);
               if (s) matchers.push(s);
+              else if (ts.isObjectLiteralExpression(el)) {
+                for (const sub of el.properties) {
+                  if (ts.isPropertyAssignment(sub) && sub.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'source') {
+                    const srcStr = literalString(sub.initializer);
+                    if (srcStr) matchers.push(srcStr);
+                  }
+                }
+              }
             }
           }
         }
@@ -267,27 +321,39 @@ function extractNextMatchers(sf) {
   return matchers;
 }
 
-function matchesNextMiddleware(routePath, matchers) {
-  if (!matchers.length) return true;
-  for (const matcher of matchers) {
-    // Handle negative lookahead exclusions like '/((?!api|_next/static|_next/image|favicon.ico).*)'
-    const negMatch = matcher.match(/^\(\?!([^)]+)\)/) ?? matcher.match(/^\/\(\(\?!([^)]+)\)/);
-    if (negMatch) {
-      const excluded = negMatch[1].split('|').map(s => s.trim()).filter(Boolean);
-      const cleanRoute = routePath.replace(/^\//, '');
-      if (excluded.some(prefix => cleanRoute.startsWith(prefix))) return false;
-      return true;
+function extractNextBasePath(sf) {
+  let found = null;
+  const visit = (node) => {
+    if (found) return;
+    if (ts.isPropertyAssignment(node) && node.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'basePath') {
+      const val = literalString(node.initializer);
+      if (val) found = normalizeRoutePath(val);
     }
-    const base = matcher.replace(/\/:path\*?$/, '').replace(/\/\*$/, '');
-    if (!base || base === '/' || routePath === base || routePath.startsWith(base + '/')) return true;
-  }
-  return false;
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+}
+
+function extractNestGlobalPrefix(sf) {
+  let found = null;
+  const visit = (node) => {
+    if (found) return;
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === 'setGlobalPrefix' && node.arguments.length >= 1) {
+      const val = literalString(node.arguments[0]);
+      if (val) found = normalizeRoutePath(val);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
 }
 
 function detectNextConfigRules(sf, file, builder, counts) {
   const visit = (node) => {
-    if (ts.isMethodDeclaration(node) && node.name) {
-      const name = node.name.getText(sf);
+    if ((ts.isMethodDeclaration(node) || ts.isPropertyAssignment(node)) && node.name) {
+      const name = node.name.getText(sf).replace(/^['"]|['"]$/g, '');
       if (name === 'rewrites' || name === 'redirects') {
         const edgeLabel = name === 'rewrites' ? 'rewrites_to' : 'redirects_to';
         const scanReturns = (inner) => {
@@ -302,15 +368,16 @@ function detectNextConfigRules(sf, file, builder, counts) {
             }
             if (source && destination) {
               const line = lineOf(sf, inner);
+              const safeDest = sanitizeUrl(destination);
               const id = `rewrite:${file}:${name}:${encodeURIComponent(source)}`;
               builder.addNode({
                 id,
-                name: `${name === 'rewrites' ? 'REWRITE' : 'REDIRECT'} ${source} -> ${destination}`,
+                name: `${name === 'rewrites' ? 'REWRITE' : 'REDIRECT'} ${source} -> ${safeDest}`,
                 type: 'rewrite_rule',
                 file,
                 line,
                 endLine: line,
-                metadata: { kind: name, source, destination, framework: 'nextjs' },
+                metadata: { kind: name, source, destination: safeDest, framework: 'nextjs' },
               });
               builder.addEdge({
                 source: `file:${file}`,
@@ -321,12 +388,11 @@ function detectNextConfigRules(sf, file, builder, counts) {
                 file,
                 line,
               });
-              // Link external destination as ExternalAPI or internal route as target
               if (/^https?:\/\//i.test(destination)) {
                 const origin = safeOrigin(destination);
                 if (origin) {
                   const extId = `external_api:${origin}`;
-                  builder.addNode({ id: extId, name: origin, type: 'external_api', metadata: { url: destination } });
+                  builder.addNode({ id: extId, name: origin, type: 'external_api', metadata: { origin } });
                   builder.addEdge({
                     source: id,
                     target: extId,
@@ -343,16 +409,12 @@ function detectNextConfigRules(sf, file, builder, counts) {
           }
           ts.forEachChild(inner, scanReturns);
         };
-        if (node.body) scanReturns(node.body);
+        scanReturns(node);
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-}
-
-function safeOrigin(url) {
-  try { return new URL(url).origin; } catch { return null; }
 }
 
 function detectNodeHttpServer(sf, file, builder, counts, resolveSymbolNode) {
@@ -405,41 +467,77 @@ function detectNodeHttpServer(sf, file, builder, counts, resolveSymbolNode) {
   visit(sf);
 }
 
-function detectExpressArchitecture(sf, file, input, builder, counts, routersByFile, mountedPrefixesByFile, resolveSymbolNode) {
-  const hasExpress = sf.statements.some(st =>
-    ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier) &&
-    st.moduleSpecifier.text === 'express') ||
-    /require\(['"]express['"]\)/.test(sf.text);
-  if (!hasExpress) return;
-
-  // Map imported identifiers to their relative local source file
+function detectExpressArchitecture(sf, file, input, builder, counts, mountedPrefixesByFile, resolveSymbolNode) {
+  let hasExpress = false;
+  const expressNames = new Set();
+  const routerFactoryNames = new Set();
   const localImports = new Map();
+
+  const isExpressModuleFile = (targetFile, seen = new Set()) => {
+    if (!targetFile || seen.has(targetFile)) return false;
+    seen.add(targetFile);
+    const src = input[targetFile];
+    if (!src) return false;
+    if (/\bcreateApplication\b/.test(src) && /\bRouter\b/.test(src)) return true;
+    const reexp = src.match(/module\.exports\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/);
+    if (reexp && reexp[1].startsWith('.')) {
+      return isExpressModuleFile(resolveLocalJsFile(targetFile, reexp[1], input), seen);
+    }
+    return false;
+  };
+
   for (const st of sf.statements) {
-    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier) && st.moduleSpecifier.text.startsWith('.')) {
-      const targetFile = resolveLocalJsFile(file, st.moduleSpecifier.text, input);
-      if (!targetFile) continue;
-      if (st.importClause?.name) localImports.set(st.importClause.name.text, targetFile);
-      if (st.importClause?.namedBindings && ts.isNamedImports(st.importClause.namedBindings)) {
-        for (const el of st.importClause.namedBindings.elements) localImports.set(el.name.text, targetFile);
+    if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier)) {
+      const mod = st.moduleSpecifier.text;
+      const resolvedLocal = mod.startsWith('.') ? resolveLocalJsFile(file, mod, input) : null;
+      if (mod === 'express' || /(?:^|\/)express$/.test(mod) || isExpressModuleFile(resolvedLocal)) {
+        hasExpress = true;
+        if (st.importClause?.name) expressNames.add(st.importClause.name.text);
+        const nb = st.importClause?.namedBindings;
+        if (nb && ts.isNamespaceImport(nb)) expressNames.add(nb.name.text);
+        if (nb && ts.isNamedImports(nb)) {
+          for (const el of nb.elements) {
+            if ((el.propertyName ?? el.name).text === 'Router') routerFactoryNames.add(el.name.text);
+          }
+        }
+      } else if (resolvedLocal) {
+        if (st.importClause?.name) localImports.set(st.importClause.name.text, resolvedLocal);
+        const nb = st.importClause?.namedBindings;
+        if (nb && ts.isNamedImports(nb)) {
+          for (const el of nb.elements) localImports.set(el.name.text, resolvedLocal);
+        }
       }
     }
     if (ts.isVariableStatement(st)) {
       for (const decl of st.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name) && decl.initializer && ts.isCallExpression(decl.initializer) &&
-            ts.isIdentifier(decl.initializer.expression) && decl.initializer.expression.text === 'require' &&
-            decl.initializer.arguments.length === 1 && ts.isStringLiteral(decl.initializer.arguments[0]) &&
-            decl.initializer.arguments[0].text.startsWith('.')) {
-          const targetFile = resolveLocalJsFile(file, decl.initializer.arguments[0].text, input);
-          if (targetFile) localImports.set(decl.name.text, targetFile);
+        if (!decl.initializer) continue;
+        if (ts.isCallExpression(decl.initializer) && ts.isIdentifier(decl.initializer.expression) &&
+            decl.initializer.expression.text === 'require' && decl.initializer.arguments.length === 1 &&
+            ts.isStringLiteral(decl.initializer.arguments[0])) {
+          const mod = decl.initializer.arguments[0].text;
+          const resolvedLocal = mod.startsWith('.') ? resolveLocalJsFile(file, mod, input) : null;
+          if (mod === 'express' || /(?:^|\/)express(?:\.js)?$/.test(mod) || isExpressModuleFile(resolvedLocal)) {
+            hasExpress = true;
+            if (ts.isIdentifier(decl.name)) expressNames.add(decl.name.text);
+            if (ts.isObjectBindingPattern(decl.name)) {
+              for (const el of decl.name.elements) {
+                if ((el.propertyName ?? el.name).text === 'Router' && ts.isIdentifier(el.name)) {
+                  routerFactoryNames.add(el.name.text);
+                }
+              }
+            }
+          }
+          if (resolvedLocal && ts.isIdentifier(decl.name)) {
+            localImports.set(decl.name.text, resolvedLocal);
+          }
         }
       }
     }
   }
 
-  const expressObjects = new Map(); // varName -> router node id
-  const fileRouters = new Map();
-  routersByFile.set(file, fileRouters);
+  if (!hasExpress && !expressNames.size && !routerFactoryNames.size) return;
 
+  const expressObjects = new Map();
   const registerRouter = (varName, node, kind) => {
     const line = lineOf(sf, node);
     const id = `router:${file}:${varName}`;
@@ -462,7 +560,6 @@ function detectExpressArchitecture(sf, file, input, builder, counts, routersByFi
       line,
     });
     expressObjects.set(varName, id);
-    fileRouters.set(varName, { id, varName, file, line });
     counts.routers++;
   };
 
@@ -470,34 +567,54 @@ function detectExpressArchitecture(sf, file, input, builder, counts, routersByFi
     if (!ts.isVariableStatement(st)) continue;
     for (const decl of st.declarationList.declarations) {
       if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
-      const text = decl.initializer.getText(sf);
-      if (/\bRouter\s*\(/.test(text)) registerRouter(decl.name.text, decl, 'Router');
-      else if (/\bexpress\s*\(/.test(text)) registerRouter(decl.name.text, decl, 'Application');
+      let init = decl.initializer;
+      if (ts.isBinaryExpression(init) && init.operatorToken.kind === ts.SyntaxKind.EqualsToken) init = init.right;
+      if (ts.isCallExpression(init)) {
+        const callee = init.expression;
+        if (ts.isIdentifier(callee) && expressNames.has(callee.text)) {
+          registerRouter(decl.name.text, decl, 'Application');
+        } else if ((ts.isIdentifier(callee) && routerFactoryNames.has(callee.text)) ||
+                   (ts.isPropertyAccessExpression(callee) && callee.name.text === 'Router' &&
+                    ts.isIdentifier(callee.expression) && expressNames.has(callee.expression.text))) {
+          registerRouter(decl.name.text, decl, 'Router');
+        }
+      }
     }
   }
 
   if (!expressObjects.size) return;
 
-  // Detect `app.use(prefix?, handlerOrRouter, ...)` and static proxy registrations
-  const middlewareOrder = new Map(); // routerId -> counter
+  const flattenHandlers = (args) => {
+    const out = [];
+    for (const arg of args) {
+      if (ts.isArrayLiteralExpression(arg)) {
+        for (const el of arg.elements) out.push(el);
+      } else {
+        out.push(arg);
+      }
+    }
+    return out;
+  };
+
+  const middlewareOrder = new Map();
   const visit = (node) => {
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-        ts.isIdentifier(node.expression.expression)) {
-      const receiver = node.expression.expression.text;
-      const method = node.expression.name.text;
-      const routerId = expressObjects.get(receiver);
-      if (routerId && method === 'use' && node.arguments.length >= 1) {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const propName = node.expression.name.text;
+      const receiver = node.expression.expression;
+
+      // Handle `app.use(...)` / `router.use(...)`
+      if (ts.isIdentifier(receiver) && expressObjects.has(receiver.text) && propName === 'use' && node.arguments.length >= 1) {
+        const routerId = expressObjects.get(receiver.text);
         const line = lineOf(sf, node);
         const firstStr = literalString(node.arguments[0]);
         const prefix = firstStr ? normalizeRoutePath(firstStr) : null;
-        const handlers = firstStr ? node.arguments.slice(1) : node.arguments;
-        for (const arg of handlers) {
+        const rawHandlers = firstStr ? node.arguments.slice(1) : [...node.arguments];
+        for (const arg of flattenHandlers(rawHandlers)) {
           const order = (middlewareOrder.get(routerId) ?? 0) + 1;
           middlewareOrder.set(routerId, order);
           const argText = arg.getText(sf);
 
-          // Static Express proxy registration (`createProxyMiddleware({ target })`)
-          if (/createProxyMiddleware|httpProxy|proxy\s*\(/i.test(argText)) {
+          if (/createProxyMiddleware|httpProxy/i.test(argText)) {
             const targetMatch = argText.match(/target\s*:\s*['"`](https?:\/\/[^'"`]+)['"`]/);
             const proxyId = `proxy:${file}:${prefix ?? '/'}:${line}`;
             builder.addNode({
@@ -507,39 +624,21 @@ function detectExpressArchitecture(sf, file, input, builder, counts, routersByFi
               file,
               line,
               endLine: line,
-              metadata: { framework: 'express', prefix: prefix ?? '/', target: targetMatch?.[1] ?? null },
+              metadata: { framework: 'express', prefix: prefix ?? '/', target: targetMatch?.[1] ? sanitizeUrl(targetMatch[1]) : null },
             });
-            builder.addEdge({
-              source: routerId,
-              target: proxyId,
-              label: 'mounts',
-              provenance: 'EXTRACTED',
-              detector: 'backend',
-              file,
-              line,
-              metadata: { order },
-            });
+            builder.addEdge({ source: routerId, target: proxyId, label: 'mounts', provenance: 'EXTRACTED', detector: 'backend', file, line, metadata: { order } });
             if (targetMatch?.[1]) {
               const origin = safeOrigin(targetMatch[1]);
               if (origin) {
                 const extId = `external_api:${origin}`;
-                builder.addNode({ id: extId, name: origin, type: 'external_api', metadata: { url: targetMatch[1] } });
-                builder.addEdge({
-                  source: proxyId,
-                  target: extId,
-                  label: 'forwards_to',
-                  provenance: 'EXTRACTED',
-                  detector: 'backend',
-                  file,
-                  line,
-                });
+                builder.addNode({ id: extId, name: origin, type: 'external_api', metadata: { origin } });
+                builder.addEdge({ source: proxyId, target: extId, label: 'forwards_to', provenance: 'EXTRACTED', detector: 'backend', file, line });
               }
             }
             counts.proxies++;
             continue;
           }
 
-          // Mounted local sub-router file
           const argName = ts.isIdentifier(arg) ? arg.text : null;
           const mountedFile = argName ? localImports.get(argName) : null;
           if (mountedFile && prefix) {
@@ -559,10 +658,10 @@ function detectExpressArchitecture(sf, file, input, builder, counts, routersByFi
             continue;
           }
 
-          // Middleware function / factory
           const targetFn = ts.isIdentifier(arg) ? resolveSymbolNode(arg) :
             ts.isCallExpression(arg) ? resolveSymbolNode(arg.expression) : null;
           const mwName = argName ?? (ts.isCallExpression(arg) ? arg.expression.getText(sf) : 'middleware');
+          const isErrorMw = (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) && arg.parameters.length === 4;
           const mwId = targetFn?.id ?? `middleware:${file}:${mwName}:${line}`;
           if (!targetFn) {
             builder.addNode({
@@ -572,10 +671,10 @@ function detectExpressArchitecture(sf, file, input, builder, counts, routersByFi
               file,
               line,
               endLine: line,
-              metadata: { framework: 'express', scope: prefix ?? '/*', order },
+              metadata: { framework: 'express', scope: prefix ?? '/*', order, errorMiddleware: isErrorMw },
             });
           } else {
-            targetFn.metadata = { ...(targetFn.metadata ?? {}), role: 'middleware', scope: prefix ?? '/*', order };
+            targetFn.metadata = { ...(targetFn.metadata ?? {}), role: 'middleware', scope: prefix ?? '/*', order, errorMiddleware: isErrorMw };
           }
           const isAuth = /auth|jwt|session|protect|guard|verify|requireRole|passport/i.test(mwName);
           builder.addEdge({
@@ -592,24 +691,118 @@ function detectExpressArchitecture(sf, file, input, builder, counts, routersByFi
         }
       }
 
-      // Connect router to its route nodes defined in this file
-      if (routerId && HTTP_METHODS.has(method.toLowerCase())) {
-        const routePath = literalString(node.arguments[0]);
-        if (routePath && routePath.startsWith('/')) {
-          const normPath = normalizeRoutePath(routePath);
-          const routeId = `route:${file}:${method.toUpperCase()}:${encodeURIComponent(routePath)}`;
-          if (builder.hasNode(routeId)) {
-            builder.addEdge({
-              source: routerId,
-              target: routeId,
-              label: 'exposes',
-              provenance: 'EXTRACTED',
-              detector: 'backend',
-              file,
-              line: lineOf(sf, node),
-              metadata: { normalizedPath: normPath },
-            });
+      // Handle `app.get(...)` / `router.post(...)` / `app.route('/x').get(...).post(...)`
+      const method = HTTP_METHODS.get(propName.toLowerCase());
+      if (method) {
+        let routerId = ts.isIdentifier(receiver) ? expressObjects.get(receiver.text) : null;
+        let routePath = literalString(node.arguments[0]);
+        let handlerArgs = node.arguments.slice(1);
+
+        // Check chained `router.route('/path').get(h1).post(h2)`
+        let routeChain = receiver;
+        while (!routerId && ts.isCallExpression(routeChain) && ts.isPropertyAccessExpression(routeChain.expression)) {
+          const innerName = routeChain.expression.name.text;
+          const innerRecv = routeChain.expression.expression;
+          if (innerName === 'route' && ts.isIdentifier(innerRecv) && expressObjects.has(innerRecv.text)) {
+            routerId = expressObjects.get(innerRecv.text);
+            routePath = literalString(routeChain.arguments[0]);
+            handlerArgs = [...node.arguments];
+            break;
           }
+          routeChain = innerRecv;
+        }
+
+        if (routerId && routePath && routePath.startsWith('/')) {
+          const normPath = normalizeRoutePath(routePath);
+          const line = lineOf(sf, node);
+          const routeId = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
+          if (!builder.hasNode(routeId)) {
+            builder.addNode({
+              id: routeId,
+              name: `${method} ${normPath}`,
+              type: 'route',
+              file,
+              line,
+              endLine: line,
+              method,
+              path: normPath,
+              metadata: { framework: 'express', params: extractRouteParams(normPath) },
+            });
+            builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line });
+            counts.endpoints++;
+          }
+          builder.addEdge({
+            source: routerId,
+            target: routeId,
+            label: 'exposes',
+            provenance: 'EXTRACTED',
+            detector: 'backend',
+            file,
+            line,
+            metadata: { normalizedPath: normPath },
+          });
+
+          // Link ALL handlers, middleware factories, array middleware, AND inline anonymous callbacks!
+          const flatHandlers = flattenHandlers(handlerArgs);
+          flatHandlers.forEach((handler, idx) => {
+            const isFinalHandler = idx === flatHandlers.length - 1;
+            const hLine = lineOf(sf, handler);
+
+            if (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) {
+              const inlineId = `function:${file}:${method}:${normPath}:${hLine}`;
+              const inlineName = `${method} ${normPath} handler`;
+              builder.addNode({
+                id: inlineId,
+                name: inlineName,
+                type: 'function',
+                file,
+                line: hLine,
+                endLine: sf.getLineAndCharacterOfPosition(handler.getEnd()).line + 1,
+                metadata: { inlineRouteHandler: true, framework: 'express' },
+              });
+              builder.addEdge({ source: `file:${file}`, target: inlineId, label: 'contains', provenance: 'EXTRACTED', detector: 'backend', file, line: hLine });
+              builder.addEdge({
+                source: routeId,
+                target: inlineId,
+                label: 'handles',
+                provenance: 'EXTRACTED',
+                detector: 'backend',
+                file,
+                line: hLine,
+              });
+              return;
+            }
+
+            const resolved = ts.isCallExpression(handler)
+              ? resolveSymbolNode(handler.expression)
+              : resolveSymbolNode(handler);
+
+            if (resolved) {
+              if (!isFinalHandler) {
+                const isAuth = /auth|jwt|session|protect|guard|verify|requireRole|passport/i.test(resolved.name);
+                builder.addEdge({
+                  source: resolved.id,
+                  target: routeId,
+                  label: isAuth ? 'protects' : 'intercepts',
+                  provenance: 'RESOLVED',
+                  detector: 'backend',
+                  file,
+                  line: hLine,
+                  metadata: { order: idx + 1 },
+                });
+              } else {
+                builder.addEdge({
+                  source: routeId,
+                  target: resolved.id,
+                  label: 'handles',
+                  provenance: 'RESOLVED',
+                  detector: 'backend',
+                  file,
+                  line: hLine,
+                });
+              }
+            }
+          });
         }
       }
     }
@@ -618,7 +811,7 @@ function detectExpressArchitecture(sf, file, input, builder, counts, routersByFi
   visit(sf);
 }
 
-function detectNestArchitecture(sf, file, builder, counts, graphNodeForDecl) {
+function detectNestArchitecture(sf, file, builder, counts, graphNodeForDecl, resolveSymbolNode, globalPrefixes) {
   const nestImports = new Map();
   for (const st of sf.statements) {
     if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier)) continue;
@@ -654,49 +847,43 @@ function detectNestArchitecture(sf, file, builder, counts, graphNodeForDecl) {
           file,
           line,
           endLine: classNode?.endLine ?? line,
-          metadata: { framework: 'nestjs', prefix: normalizeRoutePath(prefix) },
+          metadata: { framework: 'nestjs', prefix: normalizeRoutePath(prefix), globalPrefixes },
         });
-        builder.addEdge({
-          source: `file:${file}`,
-          target: ctrlId,
-          label: 'contains',
-          provenance: 'EXTRACTED',
-          detector: 'backend',
-          file,
-          line,
-        });
-        if (classNode) {
-          classNode.metadata = { ...(classNode.metadata ?? {}), role: 'controller', prefix };
-        }
+        builder.addEdge({ source: `file:${file}`, target: ctrlId, label: 'contains', provenance: 'EXTRACTED', detector: 'backend', file, line });
+        if (classNode) classNode.metadata = { ...(classNode.metadata ?? {}), role: 'controller', prefix };
         counts.controllers++;
 
-        // Detect @UseGuards / @UseInterceptors on controller
         for (const guardDec of decorators) {
           const gExpr = guardDec.expression;
           const gCallee = ts.isCallExpression(gExpr) ? gExpr.expression : gExpr;
           const gName = ts.isIdentifier(gCallee) ? nestImports.get(gCallee.text) : null;
-          if (gName === 'UseGuards' && ts.isCallExpression(gExpr)) {
+          if ((gName === 'UseGuards' || gName === 'UseInterceptors' || gName === 'UsePipes') && ts.isCallExpression(gExpr)) {
             for (const arg of gExpr.arguments) {
-              const gId = `guard:${file}:${arg.getText(sf)}`;
-              builder.addNode({
-                id: gId,
-                name: arg.getText(sf),
-                type: 'guard',
-                file,
-                line: lineOf(sf, guardDec),
-                endLine: lineOf(sf, guardDec),
-                metadata: { framework: 'nestjs' },
-              });
+              const targetCls = ts.isIdentifier(arg) ? resolveSymbolNode(arg) : null;
+              const isGuard = gName === 'UseGuards';
+              const gId = targetCls?.id ?? `${isGuard ? 'guard' : 'middleware'}:${file}:${arg.getText(sf)}`;
+              if (!targetCls) {
+                builder.addNode({
+                  id: gId,
+                  name: arg.getText(sf),
+                  type: isGuard ? 'guard' : 'middleware',
+                  file,
+                  line: lineOf(sf, guardDec),
+                  endLine: lineOf(sf, guardDec),
+                  metadata: { framework: 'nestjs', decorator: gName },
+                });
+              }
               builder.addEdge({
                 source: gId,
                 target: ctrlId,
-                label: 'protects',
+                label: isGuard ? 'protects' : 'intercepts',
                 provenance: 'EXTRACTED',
                 detector: 'backend',
                 file,
                 line: lineOf(sf, guardDec),
               });
-              counts.guards++;
+              if (isGuard) counts.guards++;
+              else counts.middleware++;
             }
           }
         }
@@ -712,10 +899,32 @@ function detectNestArchitecture(sf, file, builder, counts, graphNodeForDecl) {
           metadata: { framework: 'nestjs' },
         });
         counts.providers++;
+      } else if (imported === 'Module' && ts.isCallExpression(expr) && expr.arguments[0] && ts.isObjectLiteralExpression(expr.arguments[0])) {
+        for (const prop of expr.arguments[0].properties) {
+          if (!ts.isPropertyAssignment(prop) || !ts.isArrayLiteralExpression(prop.initializer)) continue;
+          const key = prop.name.getText(sf).replace(/^['"]|['"]$/g, '');
+          if (key === 'controllers' || key === 'providers') {
+            for (const el of prop.initializer.elements) {
+              const target = ts.isIdentifier(el) ? resolveSymbolNode(el) : null;
+              if (target && classNode) {
+                builder.addEdge({
+                  source: classNode.id,
+                  target: target.id,
+                  label: key === 'controllers' ? 'routes' : 'injects',
+                  provenance: 'RESOLVED',
+                  detector: 'backend',
+                  file,
+                  line: lineOf(sf, el),
+                  metadata: { framework: 'nestjs', moduleKey: key },
+                });
+              }
+            }
+          }
+        }
       }
     }
 
-    // Constructor dependency injection: `constructor(private readonly usersService: UsersService)`
+    // Constructor dependency injection
     for (const member of st.members) {
       if (!ts.isConstructorDeclaration(member)) continue;
       for (const param of member.parameters) {
@@ -784,30 +993,33 @@ function detectWebSockets(sf, file, builder, counts) {
 function detectGraphQL(sf, file, builder, counts) {
   const hasGql = /@apollo|graphql|type-graphql|@nestjs\/graphql/i.test(sf.text);
   if (!hasGql) return;
-  for (const m of sf.text.matchAll(/@(Query|Mutation|Subscription)\s*\(\s*(?:[^,)]*,\s*\{\s*name\s*:\s*['"`]([^'"`]+)['"`])?/g)) {
-    const kind = m[1].toLowerCase();
-    const opName = m[2] ?? kind;
-    const line = sf.text.slice(0, m.index).split('\n').length;
-    const id = `graphql:${file}:${kind}:${opName}:${line}`;
-    builder.addNode({
-      id,
-      name: `${m[1]} ${opName}`,
-      type: 'graphql_operation',
-      file,
-      line,
-      endLine: line,
-      metadata: { operationType: kind },
-    });
-    builder.addEdge({
-      source: `file:${file}`,
-      target: id,
-      label: 'exposes',
-      provenance: 'EXTRACTED',
-      detector: 'backend',
-      file,
-      line,
-    });
-    counts.graphqlOperations++;
+  for (const st of sf.statements) {
+    if (!ts.isClassDeclaration(st)) continue;
+    for (const member of st.members) {
+      if (!ts.isMethodDeclaration(member) || !member.name) continue;
+      const decorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) ?? [] : [];
+      for (const dec of decorators) {
+        const expr = dec.expression;
+        const callee = ts.isCallExpression(expr) ? expr.expression : expr;
+        const name = ts.isIdentifier(callee) ? callee.text : null;
+        if (name === 'Query' || name === 'Mutation' || name === 'Subscription') {
+          const opName = member.name.getText(sf);
+          const line = lineOf(sf, member);
+          const id = `graphql:${file}:${name.toLowerCase()}:${opName}:${line}`;
+          builder.addNode({
+            id,
+            name: `${name} ${opName}`,
+            type: 'graphql_operation',
+            file,
+            line,
+            endLine: line,
+            metadata: { operationType: name.toLowerCase() },
+          });
+          builder.addEdge({ source: `file:${file}`, target: id, label: 'exposes', provenance: 'EXTRACTED', detector: 'backend', file, line });
+          counts.graphqlOperations++;
+        }
+      }
+    }
   }
 }
 
@@ -816,217 +1028,441 @@ function resolveLocalJsFile(fromFile, specifier, input) {
   const candidates = [
     base,
     ...['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts'].map(ext => `${base}${ext}`),
-    ...['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'].map(ext => `${base}/index${ext}`),
+    ...['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'].map(ext => path.posix.join(base, `index${ext}`)),
   ];
-  return candidates.find(c => Object.hasOwn(input, c)) ?? null;
+  return candidates.map(clean).find(c => Object.hasOwn(input, c)) ?? null;
 }
 
 /**
- * Python backend endpoint detection:
- *   - FastAPI: `@app.get("/path")`, `@router.post("/path")`, `APIRouter(prefix=...)`, `include_router(...)`
- *   - Flask: `@app.route("/path", methods=["GET","POST"])`, `Blueprint(..., url_prefix=...)`
- *   - Django / DRF: `urlpatterns = [path('route/', view), re_path(...), include('app.urls')]`
+ * Python backend detection powered by AST-extracted `graph._pythonMeta`:
+ *   - FastAPI: cross-file APIRouter + include_router prefixes, Depends(), response_model
+ *   - Flask: cross-file Blueprint + register_blueprint prefixes, add_url_rule, before_request/errorhandler
+ *   - Django & DRF: urlpatterns (path/re_path/url/include), namespaces, CBV .as_view(), DefaultRouter/SimpleRouter ViewSets
  */
-function detectPythonBackend(input, builder, counts) {
-  const routerPrefixes = new Map(); // file -> Map<varName, prefix>
-  const includedPrefixes = new Map(); // targetModuleHint -> prefix
+function detectPythonBackend(input, graph, builder, counts) {
+  const metaByFile = graph._pythonMeta ?? {};
+  const pyFiles = Object.keys(metaByFile).sort();
+  if (!pyFiles.length) return;
 
-  for (const [file, source] of Object.entries(input)) {
-    if (!file.endsWith('.py')) continue;
+  // Build global symbol resolution helpers from AST metadata
+  const importsByFile = new Map(); // file -> Map<localName, { targetFile, symbolName }>
+  const fnIndex = new Map(); // file -> Map<name, fnMeta>
+  const clsIndex = new Map(); // file -> Map<name, clsMeta>
 
-    // Detect framework imports in this file
-    const hasFastAPI = /\b(fastapi|APIRouter|FastAPI)\b/.test(source);
-    const hasFlask = /\b(flask|Flask|Blueprint)\b/.test(source);
-    const hasDjango = /\b(django\.urls|urlpatterns)\b/.test(source);
-    if (!hasFastAPI && !hasFlask && !hasDjango) continue;
+  for (const file of pyFiles) {
+    const m = metaByFile[file];
+    const fnMap = new Map();
+    for (const fn of m.functions ?? []) fnMap.set(fn.name, fn);
+    fnIndex.set(file, fnMap);
 
-    const lines = source.split('\n');
-    const filePrefixes = new Map();
-    routerPrefixes.set(file, filePrefixes);
+    const clsMap = new Map();
+    for (const cls of m.classes ?? []) clsMap.set(cls.name, cls);
+    clsIndex.set(file, clsMap);
 
-    // 1. Router / Blueprint prefixes
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const routerMatch = line.match(/^\s*(\w+)\s*=\s*(?:fastapi\.)?APIRouter\s*\(([^)]*)\)/);
-      if (routerMatch) {
-        const prefixMatch = routerMatch[2].match(/prefix\s*=\s*['"]([^'"]*)['"]/);
-        const prefix = normalizeRoutePath(prefixMatch?.[1] ?? '');
-        filePrefixes.set(routerMatch[1], prefix);
-        const id = `router:${file}:${routerMatch[1]}`;
-        builder.addNode({
-          id,
-          name: `${routerMatch[1]} (APIRouter)`,
-          type: 'router',
-          file,
-          line: i + 1,
-          endLine: i + 1,
-          metadata: { framework: 'fastapi', prefix },
-        });
-        builder.addEdge({ source: `file:${file}`, target: id, label: 'contains', provenance: 'EXTRACTED', detector: 'backend', file, line: i + 1 });
-        counts.routers++;
-      }
-
-      const bpMatch = line.match(/^\s*(\w+)\s*=\s*(?:flask\.)?Blueprint\s*\(([^)]*)\)/);
-      if (bpMatch) {
-        const prefixMatch = bpMatch[2].match(/url_prefix\s*=\s*['"]([^'"]*)['"]/);
-        const prefix = normalizeRoutePath(prefixMatch?.[1] ?? '');
-        filePrefixes.set(bpMatch[1], prefix);
-        const id = `router:${file}:${bpMatch[1]}`;
-        builder.addNode({
-          id,
-          name: `${bpMatch[1]} (Blueprint)`,
-          type: 'router',
-          file,
-          line: i + 1,
-          endLine: i + 1,
-          metadata: { framework: 'flask', prefix },
-        });
-        builder.addEdge({ source: `file:${file}`, target: id, label: 'contains', provenance: 'EXTRACTED', detector: 'backend', file, line: i + 1 });
-        counts.routers++;
-      }
-
-      const includeMatch = line.match(/\.include_router\s*\(\s*(\w+)(?:\s*,\s*prefix\s*=\s*['"]([^'"]*)['"])?/);
-      if (includeMatch && includeMatch[2]) {
-        includedPrefixes.set(includeMatch[1], normalizeRoutePath(includeMatch[2]));
+    const impMap = new Map();
+    for (const imp of m.imports ?? []) {
+      if (imp.kind === 'import') {
+        for (const n of imp.names ?? []) {
+          if (imp.resolvedFile) impMap.set(n.asname ?? n.name.split('.')[0], { targetFile: imp.resolvedFile, symbolName: '*' });
+        }
+      } else if (imp.kind === 'from') {
+        for (const n of imp.names ?? []) {
+          const tf = n.resolvedFile ?? imp.resolvedFile;
+          if (tf) impMap.set(n.asname ?? n.name, { targetFile: tf, symbolName: n.resolvedFile ? '*' : n.name });
+        }
       }
     }
+    importsByFile.set(file, impMap);
+  }
 
-    // 2. FastAPI & Flask decorated endpoints -> REAL route nodes with method + path + handler!
-    if (hasFastAPI || hasFlask) {
-      const pendingDecorators = [];
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        const decMatch = line.match(/^\s*@(\w+)\.(get|post|put|delete|patch|options|head|route|api_route)\s*\(\s*['"]([^'"]*)['"](.*)$/);
-        if (decMatch) {
-          pendingDecorators.push({
-            receiver: decMatch[1],
-            methodWord: decMatch[2].toLowerCase(),
-            rawPath: decMatch[3],
-            rest: decMatch[4] ?? '',
-            line: i + 1,
+  // Resolve a dotted Python symbol like `views.user_detail`, `UserView.as_view`, or `home`
+  const resolvePySymbol = (fromFile, expr) => {
+    if (!expr || typeof expr !== 'string') return null;
+    const cleanExpr = expr.replace(/\.as_view$/, '');
+    const parts = cleanExpr.split('.');
+    const head = parts[0];
+
+    // Local function or class in same file
+    if (parts.length === 1) {
+      const fn = fnIndex.get(fromFile)?.get(head);
+      if (fn) return { file: fromFile, nodeId: fn.id, kind: 'function', meta: fn };
+      const cls = clsIndex.get(fromFile)?.get(head);
+      if (cls) return { file: fromFile, nodeId: cls.id, kind: 'class', meta: cls };
+    }
+
+    // Imported symbol or module
+    const imp = importsByFile.get(fromFile)?.get(head);
+    if (imp) {
+      if (imp.symbolName === '*' && parts.length >= 2) {
+        const sym = parts[1];
+        const fn = fnIndex.get(imp.targetFile)?.get(sym);
+        if (fn) return { file: imp.targetFile, nodeId: fn.id, kind: 'function', meta: fn };
+        const cls = clsIndex.get(imp.targetFile)?.get(sym);
+        if (cls) return { file: imp.targetFile, nodeId: cls.id, kind: 'class', meta: cls };
+      } else if (parts.length === 1) {
+        const fn = fnIndex.get(imp.targetFile)?.get(imp.symbolName);
+        if (fn) return { file: imp.targetFile, nodeId: fn.id, kind: 'function', meta: fn };
+        const cls = clsIndex.get(imp.targetFile)?.get(imp.symbolName);
+        if (cls) return { file: imp.targetFile, nodeId: cls.id, kind: 'class', meta: cls };
+      }
+    }
+    return null;
+  };
+
+  // Track router/blueprint definitions: key `${file}\0${varName}` -> { file, varName, framework, ownPrefix, mountPrefixes: Set, deps: [] }
+  const routers = new Map();
+  const drfRouters = new Map(); // `${file}\0${varName}` -> [{ prefix, viewSetExpr, line }]
+
+  for (const file of pyFiles) {
+    const m = metaByFile[file];
+    for (const assign of m.assignments ?? []) {
+      const callName = assign.callName ?? '';
+      if (callName === 'APIRouter' || callName.endsWith('.APIRouter')) {
+        const ownPrefix = typeof assign.kwargs?.prefix === 'string' ? normalizeRoutePath(assign.kwargs.prefix) : '';
+        routers.set(`${file}\0${assign.target}`, {
+          file, varName: assign.target, framework: 'fastapi', ownPrefix, mountPrefixes: new Set(),
+        });
+        const rId = `router:${file}:${assign.target}`;
+        builder.addNode({ id: rId, name: `${assign.target} (APIRouter)`, type: 'router', file, line: assign.line, metadata: { framework: 'fastapi', prefix: ownPrefix || '/' } });
+        builder.addEdge({ source: `file:${file}`, target: rId, label: 'contains', provenance: 'EXTRACTED', detector: 'backend', file, line: assign.line });
+        counts.routers++;
+      } else if (callName === 'Blueprint' || callName.endsWith('.Blueprint')) {
+        const ownPrefix = typeof assign.kwargs?.url_prefix === 'string' ? normalizeRoutePath(assign.kwargs.url_prefix) : '';
+        routers.set(`${file}\0${assign.target}`, {
+          file, varName: assign.target, framework: 'flask', ownPrefix, mountPrefixes: new Set(),
+        });
+        const rId = `router:${file}:${assign.target}`;
+        builder.addNode({ id: rId, name: `${assign.target} (Blueprint)`, type: 'router', file, line: assign.line, metadata: { framework: 'flask', prefix: ownPrefix || '/' } });
+        builder.addEdge({ source: `file:${file}`, target: rId, label: 'contains', provenance: 'EXTRACTED', detector: 'backend', file, line: assign.line });
+        counts.routers++;
+      } else if (/Router$/.test(callName)) {
+        drfRouters.set(`${file}\0${assign.target}`, []);
+      }
+    }
+  }
+
+  // Resolve cross-file include_router, register_blueprint, and DRF router.register calls
+  const resolveRouterTarget = (fromFile, expr) => {
+    if (!expr || typeof expr !== 'string') return null;
+    if (routers.has(`${fromFile}\0${expr}`)) return routers.get(`${fromFile}\0${expr}`);
+    const parts = expr.split('.');
+    const imp = importsByFile.get(fromFile)?.get(parts[0]);
+    if (!imp) return null;
+    const symName = imp.symbolName === '*' ? parts[1] : imp.symbolName;
+    if (symName && routers.has(`${imp.targetFile}\0${symName}`)) return routers.get(`${imp.targetFile}\0${symName}`);
+    return null;
+  };
+
+  for (const file of pyFiles) {
+    const m = metaByFile[file];
+    for (const call of m.calls ?? []) {
+      if ((call.method === 'include_router' || call.method === 'register_blueprint') && call.args?.[0]) {
+        const targetRouter = resolveRouterTarget(file, call.args[0]);
+        const mountPrefix = call.method === 'include_router'
+          ? (typeof call.kwargs?.prefix === 'string' ? normalizeRoutePath(call.kwargs.prefix) : '')
+          : (typeof call.kwargs?.url_prefix === 'string' ? normalizeRoutePath(call.kwargs.url_prefix) : '');
+        if (targetRouter) {
+          targetRouter.mountPrefixes.add(mountPrefix);
+          builder.addEdge({
+            source: `file:${file}`,
+            target: `router:${targetRouter.file}:${targetRouter.varName}`,
+            label: 'mounts',
+            provenance: 'RESOLVED',
+            detector: 'backend',
+            file,
+            line: call.line,
+            metadata: { prefix: mountPrefix || '/', framework: targetRouter.framework },
           });
+        }
+      } else if (call.method === 'register' && call.receiver && drfRouters.has(`${file}\0${call.receiver}`) && call.args?.length >= 2) {
+        drfRouters.get(`${file}\0${call.receiver}`).push({
+          prefix: typeof call.args[0] === 'string' ? call.args[0] : '',
+          viewSetExpr: call.args[1],
+          line: call.line,
+        });
+      }
+    }
+  }
+
+  // FastAPI & Flask decorated functions (AST-backed, gated by web framework evidence!)
+  const WEB_PY_MODULES = new Set([
+    'fastapi', 'flask', 'starlette', 'quart', 'sanic', 'litestar', 'apiflask', 'bottle',
+  ]);
+  for (const file of pyFiles) {
+    const m = metaByFile[file];
+    const hasWebFrameworkImport = (m.imports ?? []).some(imp => {
+      const top = String(imp.module ?? '').split('.')[0].toLowerCase();
+      return WEB_PY_MODULES.has(top);
+    });
+    const hasWebAssignment = (m.assignments ?? []).some(a =>
+      /^(?:FastAPI|APIRouter|Flask|Blueprint|Starlette|Quart|Sanic)$/i.test(String(a.callName ?? '').split('.').at(-1)));
+
+    for (const fn of m.functions ?? []) {
+      for (const dec of fn.decorators ?? []) {
+        const parts = (dec.name ?? '').split('.');
+        if (parts.length < 2) continue;
+        const receiver = parts[0];
+        const decMethod = parts.at(-1).toLowerCase();
+        const routerInfo = routers.get(`${file}\0${receiver}`);
+        const hasFramework = hasWebFrameworkImport || hasWebAssignment || Boolean(routerInfo);
+        if (!hasFramework) continue;
+
+        // Flask hooks/errorhandlers
+        if (decMethod === 'before_request' || decMethod === 'after_request' || decMethod === 'errorhandler') {
+          const mwId = fn.id;
+          builder.addEdge({
+            source: mwId,
+            target: `file:${file}`,
+            label: 'intercepts',
+            provenance: 'EXTRACTED',
+            detector: 'backend',
+            file,
+            line: fn.line,
+            metadata: { framework: 'flask', hook: decMethod },
+          });
+          counts.middleware++;
           continue;
         }
-        const defMatch = line.match(/^\s*(?:async\s+)?def\s+(\w+)\s*\(/);
-        if (defMatch && pendingDecorators.length) {
-          const funcName = defMatch[1];
-          const funcLine = i + 1;
-          // Find the matching function node from Python AST
-          const handlerNode = builder.nodesInFile(file).find(n =>
-            n.type === 'function' && n.name === funcName && n.line === funcLine);
-          for (const dec of pendingDecorators) {
-            const prefix = filePrefixes.get(dec.receiver) ?? includedPrefixes.get(dec.receiver) ?? '';
-            const fullPath = joinRoutePaths(prefix, dec.rawPath);
-            let methods = ['GET'];
-            if (dec.methodWord === 'route' || dec.methodWord === 'api_route') {
-              const mm = dec.rest.match(/methods\s*=\s*\[([^\]]+)\]/);
-              if (mm) {
-                methods = [...mm[1].matchAll(/['"]([A-Za-z]+)['"]/g)].map(x => x[1].toUpperCase());
-              }
-            } else {
-              methods = [dec.methodWord.toUpperCase()];
-            }
-            const framework = hasFastAPI && dec.methodWord !== 'route' ? 'fastapi' : (hasFlask ? 'flask' : 'fastapi');
-            for (const method of methods) {
-              const routeId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
-              builder.addNode({
-                id: routeId,
-                name: `${method} ${fullPath}`,
-                type: 'route',
-                file,
-                line: dec.line,
-                endLine: handlerNode?.endLine ?? funcLine,
-                method,
-                path: fullPath,
-                metadata: {
-                  framework,
-                  params: extractRouteParams(fullPath),
-                  handler: funcName,
-                },
-              });
-              builder.addEdge({
-                source: `file:${file}`,
-                target: routeId,
-                label: 'routes',
-                provenance: 'EXTRACTED',
-                detector: 'backend',
-                file,
-                line: dec.line,
-              });
-              if (handlerNode) {
-                builder.addEdge({
-                  source: routeId,
-                  target: handlerNode.id,
-                  label: 'handles',
-                  provenance: 'RESOLVED',
-                  detector: 'backend',
-                  file,
-                  line: funcLine,
-                });
-              }
-              counts.endpoints++;
-            }
+
+        if (!['get', 'post', 'put', 'delete', 'patch', 'options', 'head', 'route', 'api_route'].includes(decMethod)) continue;
+        const rawPath = typeof dec.args?.[0] === 'string' ? dec.args[0] : null;
+        if (rawPath === null) continue;
+
+        let methods = ['GET'];
+        if (decMethod === 'route' || decMethod === 'api_route') {
+          if (Array.isArray(dec.kwargs?.methods)) {
+            methods = dec.kwargs.methods.filter(x => typeof x === 'string').map(x => x.toUpperCase());
           }
-          pendingDecorators.length = 0;
-        } else if (line.trim() && !line.trim().startsWith('@') && !line.trim().startsWith('#')) {
-          pendingDecorators.length = 0;
+        } else {
+          methods = [decMethod.toUpperCase()];
+        }
+
+        const basePrefixes = routerInfo
+          ? (routerInfo.mountPrefixes.size
+            ? [...routerInfo.mountPrefixes].map(mp => joinRoutePaths(mp, routerInfo.ownPrefix))
+            : [routerInfo.ownPrefix])
+          : [''];
+
+        const framework = routerInfo?.framework ?? (decMethod === 'route' ? 'flask' : 'fastapi');
+        for (const basePrefix of basePrefixes) {
+          const fullPath = joinRoutePaths(basePrefix, rawPath);
+          for (const method of methods) {
+            const routeId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
+            builder.addNode({
+              id: routeId,
+              name: `${method} ${fullPath}`,
+              type: 'route',
+              file,
+              line: fn.line,
+              endLine: fn.endLine ?? fn.line,
+              method,
+              path: fullPath,
+              metadata: { framework, params: extractRouteParams(fullPath), handler: fn.name },
+            });
+            builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: fn.line });
+            builder.addEdge({ source: routeId, target: fn.id, label: 'handles', provenance: 'RESOLVED', detector: 'backend', file, line: fn.line });
+            counts.endpoints++;
+          }
+        }
+      }
+
+      // FastAPI Depends(...) injection on function calls inside signature defaults
+      for (const call of m.calls ?? []) {
+        if (call.scopeId === fn.id && (call.method === 'Depends' || call.method.endsWith('.Depends')) && call.args?.[0]) {
+          const dep = resolvePySymbol(file, call.args[0]);
+          if (dep) {
+            builder.addEdge({
+              source: fn.id,
+              target: dep.nodeId,
+              label: 'injects',
+              provenance: 'RESOLVED',
+              detector: 'backend',
+              file,
+              line: call.line,
+              metadata: { framework: 'fastapi' },
+            });
+          }
         }
       }
     }
 
-    // 3. Django urlpatterns
-    if (hasDjango && /urlpatterns\s*=/.test(source)) {
-      for (const m of source.matchAll(/\b(?:path|re_path)\s*\(\s*r?['"]([^'"]*)['"]\s*,\s*([^,)]+)/g)) {
-        const rawPath = m[1].replace(/^\^/, '').replace(/\$$/, '');
-        const target = m[2].trim();
-        const line = source.slice(0, m.index).split('\n').length;
-        const fullPath = normalizeRoutePath(rawPath);
-        if (target.startsWith('include(')) {
-          const incMatch = target.match(/include\(\s*['"]([^'"]+)['"]/);
-          if (incMatch) {
-            const targetFile = incMatch[1].replace(/\./g, '/') + '.py';
-            if (Object.hasOwn(input, targetFile)) {
-              builder.addEdge({
-                source: `file:${file}`,
-                target: `file:${targetFile}`,
-                label: 'mounts',
-                provenance: 'RESOLVED',
-                detector: 'backend',
-                file,
-                line,
-                metadata: { prefix: fullPath, framework: 'django' },
-              });
-            }
-          }
+    // Flask add_url_rule('/path', view_func=handler, methods=['GET'])
+    for (const call of m.calls ?? []) {
+      if (call.method === 'add_url_rule' && typeof call.args?.[0] === 'string') {
+        const fullPath = normalizeRoutePath(call.args[0]);
+        const viewExpr = call.kwargs?.view_func ?? call.args?.[2];
+        const methods = Array.isArray(call.kwargs?.methods)
+          ? call.kwargs.methods.filter(x => typeof x === 'string').map(x => x.toUpperCase())
+          : ['GET'];
+        const target = typeof viewExpr === 'string' ? resolvePySymbol(file, viewExpr) : null;
+        for (const method of methods) {
+          const routeId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
+          builder.addNode({
+            id: routeId,
+            name: `${method} ${fullPath}`,
+            type: 'route',
+            file,
+            line: call.line,
+            method,
+            path: fullPath,
+            metadata: { framework: 'flask', params: extractRouteParams(fullPath) },
+          });
+          builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: call.line });
+          if (target) builder.addEdge({ source: routeId, target: target.nodeId, label: 'handles', provenance: 'RESOLVED', detector: 'backend', file, line: call.line });
+          counts.endpoints++;
+        }
+      }
+    }
+  }
+
+  // Django urlpatterns & recursive include() resolution
+  const urlPatternsByFile = new Map();
+  for (const file of pyFiles) {
+    const m = metaByFile[file];
+    const patterns = [];
+    for (const assign of m.assignments ?? []) {
+      if (assign.target === 'urlpatterns' && Array.isArray(assign.patterns)) {
+        patterns.push(...assign.patterns);
+      }
+    }
+    if (patterns.length) urlPatternsByFile.set(file, patterns);
+  }
+
+  const resolveDjangoUrlFile = (moduleStr) => {
+    if (!moduleStr || typeof moduleStr !== 'string') return null;
+    const modPath = moduleStr.replace(/\./g, '/');
+    return [`${modPath}.py`, `${modPath}/__init__.py`].find(c => Object.hasOwn(input, c)) ?? null;
+  };
+
+  const emitDrfViewSetRoutes = (file, prefix, reg) => {
+    const fullBase = joinRoutePaths(prefix, reg.prefix);
+    const resolved = resolvePySymbol(file, reg.viewSetExpr);
+    const drfCrud = [
+      ['GET', fullBase, 'list'],
+      ['POST', fullBase, 'create'],
+      ['GET', joinRoutePaths(fullBase, '{pk}'), 'retrieve'],
+      ['PUT', joinRoutePaths(fullBase, '{pk}'), 'update'],
+      ['PATCH', joinRoutePaths(fullBase, '{pk}'), 'partial_update'],
+      ['DELETE', joinRoutePaths(fullBase, '{pk}'), 'destroy'],
+    ];
+    for (const [method, routePath, actionName] of drfCrud) {
+      const routeId = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
+      builder.addNode({
+        id: routeId,
+        name: `${method} ${routePath}`,
+        type: 'route',
+        file,
+        line: reg.line,
+        method,
+        path: routePath,
+        metadata: { framework: 'drf', action: actionName, params: extractRouteParams(routePath) },
+      });
+      builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: reg.line });
+      if (resolved) {
+        const methodEntry = resolved.meta?.methods?.find(mt => mt.name === actionName);
+        const handlerId = methodEntry?.id ?? resolved.nodeId;
+        builder.addEdge({ source: routeId, target: handlerId, label: 'handles', provenance: 'RESOLVED', detector: 'backend', file, line: reg.line });
+      }
+      counts.endpoints++;
+    }
+  };
+
+  const walkDjangoUrls = (file, prefix, visitedFiles) => {
+    if (visitedFiles.has(file)) return;
+    visitedFiles.add(file);
+    const patterns = urlPatternsByFile.get(file) ?? [];
+    for (const pat of patterns) {
+      const rawRoute = typeof pat.route === 'string'
+        ? pat.route.replace(/^\^/, '').replace(/\$$/, '')
+        : '';
+      const fullPath = joinRoutePaths(prefix, rawRoute);
+
+      if (pat.include) {
+        const targetFile = resolveDjangoUrlFile(pat.include);
+        if (targetFile) {
+          builder.addEdge({
+            source: `file:${file}`,
+            target: `file:${targetFile}`,
+            label: 'mounts',
+            provenance: 'RESOLVED',
+            detector: 'backend',
+            file,
+            line: pat.line,
+            metadata: { prefix: fullPath, namespace: pat.namespace ?? null, framework: 'django' },
+          });
+          walkDjangoUrls(targetFile, fullPath, visitedFiles);
+        }
+        continue;
+      }
+
+      // `include(router.urls)`
+      if (pat.view && pat.view.endsWith('.urls')) {
+        const routerName = pat.view.slice(0, -'.urls'.length);
+        const regs = drfRouters.get(`${file}\0${routerName}`);
+        if (regs) {
+          for (const reg of regs) emitDrfViewSetRoutes(file, fullPath, reg);
           continue;
         }
-        const routeId = `route:${file}:ALL:${encodeURIComponent(fullPath)}`;
-        builder.addNode({
-          id: routeId,
-          name: `ALL ${fullPath}`,
-          type: 'route',
-          file,
-          line,
-          endLine: line,
-          method: 'ALL',
-          path: fullPath,
-          metadata: {
-            framework: 'django',
-            params: extractRouteParams(fullPath),
-            view: target,
-          },
-        });
+      }
+
+      const routeId = `route:${file}:ALL:${encodeURIComponent(fullPath)}`;
+      builder.addNode({
+        id: routeId,
+        name: `ALL ${fullPath}`,
+        type: 'route',
+        file,
+        line: pat.line,
+        method: 'ALL',
+        path: fullPath,
+        metadata: { framework: 'django', urlName: pat.name ?? null, params: extractRouteParams(fullPath) },
+      });
+      builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: pat.line });
+      counts.endpoints++;
+
+      const resolved = pat.view ? resolvePySymbol(file, pat.view) : null;
+      if (resolved) {
         builder.addEdge({
-          source: `file:${file}`,
-          target: routeId,
-          label: 'routes',
-          provenance: 'EXTRACTED',
+          source: routeId,
+          target: resolved.nodeId,
+          label: 'handles',
+          provenance: 'RESOLVED',
           detector: 'backend',
           file,
-          line,
+          line: pat.line,
+          metadata: { viewClass: pat.viewClass ?? null },
         });
-        counts.endpoints++;
+      } else if (pat.view) {
+        builder.addUnresolved({
+          kind: 'django-view',
+          file,
+          line: pat.line,
+          source: routeId,
+          view: pat.view,
+        });
       }
+    }
+    visitedFiles.delete(file);
+  };
+
+  // Start traversal from top-level urls.py files (files not included by another file)
+  const includedFiles = new Set();
+  for (const patterns of urlPatternsByFile.values()) {
+    for (const pat of patterns) {
+      if (pat.include) {
+        const tf = resolveDjangoUrlFile(pat.include);
+        if (tf) includedFiles.add(tf);
+      }
+    }
+  }
+  const rootUrlFiles = [...urlPatternsByFile.keys()].filter(f => !includedFiles.has(f));
+  for (const rootFile of rootUrlFiles.length ? rootUrlFiles : [...urlPatternsByFile.keys()]) {
+    walkDjangoUrls(rootFile, '', new Set());
+  }
+  // Also emit standalone DRF routers if not mounted via `include(router.urls)`
+  for (const [key, regs] of drfRouters.entries()) {
+    const [file] = key.split('\0');
+    if (!urlPatternsByFile.has(file)) {
+      for (const reg of regs) emitDrfViewSetRoutes(file, '', reg);
     }
   }
 }

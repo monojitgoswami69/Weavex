@@ -362,7 +362,8 @@ export function detectDatabase(files, graph, builder, options = {}) {
   // Registries for cross-referencing models, tables, and foreign keys
   const prismaModels = new Map(); // Name -> { modelId, tableId, tableName, file }
   const prismaPendingRelations = [];
-  const drizzleVarsByFile = new Map(); // file -> Map(varName -> { tableId, tableName })
+  const drizzleVarsByFile = new Map(); // file -> Map(varName -> { tableId, tableName, declSymbol, columns: Set })
+  const drizzleByDeclSymbol = new Map(); // ts.Symbol -> { tableId, tableName, columns: Set }
   const drizzlePendingRelations = [];
   const ormModels = new Map(); // Name -> { modelId, targetId, targetName, kind: 'table'|'collection', file }
   const ormModelsLower = new Map(); // lower -> entry
@@ -1176,8 +1177,15 @@ export function detectDatabase(files, graph, builder, options = {}) {
             line,
             method: `drizzle_${node.expression.text}`,
           });
+          const colSet = new Set();
           if (varDecl) {
-            drizzleMap.set(varDecl, { tableId: table.id, tableName: table.name });
+            const entry = { tableId: table.id, tableName: table.name, columns: colSet };
+            drizzleMap.set(varDecl, entry);
+            const checker = program?.getTypeChecker?.();
+            if (checker && ts.isVariableDeclaration(node.parent)) {
+              const sym = checker.getSymbolAtLocation(node.parent.name);
+              if (sym) drizzleByDeclSymbol.set(sym, entry);
+            }
           }
           registerOrmModel(modelName, {
             modelId,
@@ -1195,6 +1203,7 @@ export function detectDatabase(files, graph, builder, options = {}) {
               if (!ts.isPropertyAssignment(prop) || colCount >= MAX_COLUMNS) continue;
               const colName = getPropertyNameText(prop.name);
               if (!colName) continue;
+              colSet.add(colName);
               const colLine = getLine(prop);
               ensureColumn(table.id, table.name, colName, file, colLine, { orm: 'drizzle' });
               colCount += 1;
@@ -1436,12 +1445,46 @@ export function detectDatabase(files, graph, builder, options = {}) {
   }
 
   // Pass 2 over TS/JS: operations (Prisma, Supabase, Drizzle, ORM models, raw SQL, Redis, S3/GCS)
+  const checker = program?.getTypeChecker?.();
+  const resolveDrizzleTable = (identNode, fileDrizzleMap) => {
+    if (!identNode || !ts.isIdentifier(identNode)) return null;
+    if (checker) {
+      let sym = checker.getSymbolAtLocation(identNode);
+      if (sym && (sym.flags & ts.SymbolFlags.Alias)) {
+        try { sym = checker.getAliasedSymbol(sym); } catch {}
+      }
+      if (sym && drizzleByDeclSymbol.has(sym)) return drizzleByDeclSymbol.get(sym);
+    }
+    return fileDrizzleMap?.get(identNode.text) ?? uniqueDrizzleVars.get(identNode.text) ?? null;
+  };
+
   for (const { file, sf } of tsFiles) {
     const meta = fileMeta.get(file);
     const drizzleMap = drizzleVarsByFile.get(file);
     const getLine = (node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 
     const scanOps = (node) => {
+      // Drizzle column access: `certificates.mailStatus` (only when `certificates` resolves to a Drizzle table!)
+      if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+        const resolved = resolveDrizzleTable(node.expression, drizzleMap);
+        const colName = node.name.text;
+        if (resolved && resolved.columns?.has(colName)) {
+          const line = getLine(node);
+          const colId = `column:${resolved.tableName}:${colName}`;
+          if (builder.hasNode(colId)) {
+            emitEdge({
+              source: findScope(file, line),
+              target: colId,
+              label: 'reads_from',
+              provenance: PROVENANCE.RESOLVED,
+              file,
+              line,
+              method: 'drizzle_column_ref',
+              detail: `${resolved.tableName}.${colName}`,
+            });
+          }
+        }
+      }
       // 1. Prisma: prisma.<model>.<op>() and prisma.$queryRaw / $executeRaw
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
         const propAccess = node.expression;
@@ -1568,51 +1611,75 @@ export function detectDatabase(files, graph, builder, options = {}) {
           }
         }
 
-        // Drizzle: db.select().from(table)
+        // Drizzle: db.select().from(table) / tx.select().from(table)
         if (methodName === 'from' && node.arguments.length >= 1 && ts.isIdentifier(node.arguments[0]) &&
           ts.isCallExpression(obj) && ts.isPropertyAccessExpression(obj.expression) &&
-          obj.expression.name.text === 'select' && ts.isIdentifier(obj.expression.expression)) {
-          const recv = obj.expression.expression.text;
-          if (meta.hasDrizzle || meta.drizzleVars.has(recv) || recv === 'db') {
-            const tableVar = node.arguments[0].text;
-            const resolved = drizzleMap?.get(tableVar) ?? uniqueDrizzleVars.get(tableVar);
-            if (resolved) {
-              const line = getLine(node);
-              emitEdge({
-                source: findScope(file, line),
-                target: resolved.tableId,
-                label: 'reads_from',
-                provenance: PROVENANCE.RESOLVED,
-                file,
-                line,
-                method: 'drizzle_select',
-                detail: `${recv}.select().from(${tableVar})`,
-              });
-              stats.operations += 1;
-            }
+          (obj.expression.name.text === 'select' || obj.expression.name.text === 'selectDistinct')) {
+          const resolved = resolveDrizzleTable(node.arguments[0], drizzleMap);
+          if (resolved) {
+            const line = getLine(node);
+            const recv = obj.expression.expression.getText(sf);
+            emitEdge({
+              source: findScope(file, line),
+              target: resolved.tableId,
+              label: 'reads_from',
+              provenance: PROVENANCE.RESOLVED,
+              file,
+              line,
+              method: 'drizzle_select',
+              detail: `${recv}.select().from(${resolved.tableName})`,
+            });
+            stats.operations += 1;
           }
         }
 
-        // Drizzle: db.insert(table) / db.update(table) / db.delete(table)
+        // Drizzle: db.insert(table) / db.update(table) / db.delete(table) + .set({ col })
         if ((methodName === 'insert' || methodName === 'update' || methodName === 'delete') &&
-          ts.isIdentifier(obj) && node.arguments.length >= 1 && ts.isIdentifier(node.arguments[0])) {
-          if (meta.hasDrizzle || meta.drizzleVars.has(obj.text) || obj.text === 'db') {
-            const tableVar = node.arguments[0].text;
-            const resolved = drizzleMap?.get(tableVar) ?? uniqueDrizzleVars.get(tableVar);
-            if (resolved) {
-              const line = getLine(node);
-              const edgeLabel = methodName === 'delete' ? 'deletes_from' : 'writes_to';
-              emitEdge({
-                source: findScope(file, line),
-                target: resolved.tableId,
-                label: edgeLabel,
-                provenance: PROVENANCE.RESOLVED,
-                file,
-                line,
-                method: `drizzle_${methodName}`,
-                detail: `${obj.text}.${methodName}(${tableVar})`,
-              });
-              stats.operations += 1;
+          node.arguments.length >= 1 && ts.isIdentifier(node.arguments[0])) {
+          const resolved = resolveDrizzleTable(node.arguments[0], drizzleMap);
+          if (resolved) {
+            const line = getLine(node);
+            const edgeLabel = methodName === 'delete' ? 'deletes_from' : 'writes_to';
+            const scope = findScope(file, line);
+            emitEdge({
+              source: scope,
+              target: resolved.tableId,
+              label: edgeLabel,
+              provenance: PROVENANCE.RESOLVED,
+              file,
+              line,
+              method: `drizzle_${methodName}`,
+              detail: `${obj.getText(sf)}.${methodName}(${resolved.tableName})`,
+            });
+            stats.operations += 1;
+
+            // Check chained `.set({ colName: ... })` or `.values({ colName: ... })` on parent CallExpression
+            let chain = node.parent;
+            while (chain && (ts.isPropertyAccessExpression(chain) || ts.isCallExpression(chain))) {
+              if (ts.isCallExpression(chain) && ts.isPropertyAccessExpression(chain.expression) &&
+                (chain.expression.name.text === 'set' || chain.expression.name.text === 'values') &&
+                chain.arguments[0] && ts.isObjectLiteralExpression(chain.arguments[0])) {
+                for (const prop of chain.arguments[0].properties) {
+                  const k = ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)
+                    ? getPropertyNameText(prop.name) : null;
+                  if (k && resolved.columns?.has(k)) {
+                    const colId = `column:${resolved.tableName}:${k}`;
+                    if (builder.hasNode(colId)) {
+                      emitEdge({
+                        source: scope,
+                        target: colId,
+                        label: edgeLabel,
+                        provenance: PROVENANCE.RESOLVED,
+                        file,
+                        line: getLine(prop),
+                        method: `drizzle_${methodName}_column`,
+                        detail: `${resolved.tableName}.${k}`,
+                      });
+                    }
+                  }
+                }
+              }
+              chain = chain.parent;
             }
           }
         }
