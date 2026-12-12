@@ -11,5 +11,8 @@
   },
   "scripts": {
     "test": "node --test"
+  },
+  "dependencies": {
+    "typescript": "5.9.3"
   }
 }
