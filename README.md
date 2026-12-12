@@ -98,7 +98,7 @@ npm test                 # Full test suite
 npm run test:accuracy    # Framework, HTTP tracing, DB, and P0 privacy/enrichment regression tests
 npm run test:incremental # Incremental parity, symbol-level diffing, and SSE delta tests
 npm run test:integration # CLI and embedded server tests
-npm run benchmark        # Synthetic precision/recall + optional --repo /path/to/repo
+npm run benchmark        # Synthetic expected/forbidden edge checks + optional --repo /path/to/repo
 npm run verify:package   # Clean isolated npm pack + tarball install verification
 ```
 

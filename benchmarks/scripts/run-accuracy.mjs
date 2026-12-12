@@ -31,15 +31,15 @@ const falsePos = [];
 for (const [s, l, t] of expected.forbiddenEdges) {
   if (edgeSet.has(`${s}\0${l}\0${t}`)) { fp++; falsePos.push([s, l, t]); }
 }
-const precision = tp + fp > 0 ? tp / (tp + fp) : 1;
+// Unlisted predictions have no ground-truth label and cannot establish precision.
 const recall = tp + fn > 0 ? tp / (tp + fn) : 1;
 
-console.log('=== Synthetic Precision & Recall Benchmark ===');
+console.log('=== Synthetic expected and forbidden edge checks ===');
 console.log(JSON.stringify({
-  precision: Number(precision.toFixed(4)),
-  recall: Number(recall.toFixed(4)),
+  forbiddenChecks: expected.forbiddenEdges.length,
+  expectedEdgeRecall: Number(recall.toFixed(4)),
   truePositives: tp,
-  falsePositives: fp,
+  forbiddenHits: fp,
   falseNegatives: fn,
   missed,
   falsePos,

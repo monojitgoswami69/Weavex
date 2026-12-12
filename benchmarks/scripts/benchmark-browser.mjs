@@ -115,13 +115,9 @@ async function benchmarkGraph(label, graph, captureShots = false) {
     store.save('WORKTREE', graph);
     if (captureShots) {
       // Save a slightly smaller revision snapshot so Diff / Historical UI can be tested too
-      const prevGraph = {
-        ...graph,
-        nodes: graph.nodes.slice(0, Math.max(5, graph.nodes.length - 3)),
-        edges: graph.edges.filter(e =>
-          graph.nodes.slice(0, Math.max(5, graph.nodes.length - 3)).some(n => n.id === e.source) &&
-          graph.nodes.slice(0, Math.max(5, graph.nodes.length - 3)).some(n => n.id === e.target)),
-      };
+      const nodes = graph.nodes.slice(0, Math.max(5, graph.nodes.length - 3));
+      const ids = new Set(nodes.map(n => n.id));
+      const prevGraph = { ...graph, nodes, edges: graph.edges.filter(e => ids.has(e.source) && ids.has(e.target)) };
       store.save('a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2', prevGraph);
     }
 
@@ -137,9 +133,12 @@ async function benchmarkGraph(label, graph, captureShots = false) {
     const canvasMs = Math.round(performance.now() - tStart);
 
     // Wait for worker layout & Sigma draw to finish ("showing X/Y nodes")
-    await page.waitForFunction(() => document.body.innerText.includes('showing '), { timeout: 25000 });
+    const painted = () => page.evaluate(() => new Promise(done =>
+      requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    await page.waitForFunction(() => /showing [1-9]/.test(document.body.innerText), null, { timeout: 25000 });
+    await painted();
     const readyMs = Math.round(performance.now() - tStart);
-    await page.waitForTimeout(300);
+
 
     // Measure GPU/renderer info
     const gpuInfo = await page.evaluate(() => {
@@ -157,18 +156,36 @@ async function benchmarkGraph(label, graph, captureShots = false) {
       await page.screenshot({ path: path.join(screenshotDir, `${label}-modules-dark.png`) });
     }
 
-    // Measure Pan & Zoom frame responsiveness
-    const tPan = performance.now();
-    await page.mouse.move(700, 450);
-    await page.mouse.down();
-    await page.mouse.move(540, 360, { steps: 8 });
-    await page.mouse.up();
-    const panMs = Math.round(performance.now() - tPan);
-
-    const tZoom = performance.now();
-    await page.mouse.wheel(0, -350);
-    await page.waitForTimeout(120);
-    const zoomMs = Math.round(performance.now() - tZoom);
+    // Measure browser frame intervals separately from Playwright wall time.
+    const sampleFrames = async (action) => {
+      await page.evaluate(() => new Promise(ready => {
+        window.frameTimes = [];
+        const tick = time => {
+          window.frameTimes.push(time);
+          window.frameHandle = requestAnimationFrame(tick);
+          ready();
+        };
+        requestAnimationFrame(tick);
+      }));
+      await action();
+      await painted();
+      return page.evaluate(() => {
+        cancelAnimationFrame(window.frameHandle);
+        const ts = window.frameTimes;
+        const intervals = ts.slice(1).map((t, i) => t - ts[i]).sort((a,b) => a - b);
+        return { samples: intervals.length, p95Ms: intervals[Math.ceil(intervals.length * .95) - 1],
+          longestMs: intervals.at(-1), over50Ms: intervals.filter(ms => ms > 50).length };
+      });
+    };
+    const panFrames = await sampleFrames(async () => {
+      await page.mouse.move(700, 450);
+      await page.mouse.down();
+      await page.mouse.move(540, 360, { steps: 12 });
+      await page.mouse.up();
+    });
+    const zoomFrames = await sampleFrames(async () => {
+      for (let i = 0; i < 6; i++) await page.mouse.wheel(0, -60);
+    });
 
     // Measure Search latency
     const tSearch = performance.now();
@@ -198,7 +215,7 @@ async function benchmarkGraph(label, graph, captureShots = false) {
       if (await brBtn.count()) {
         const tImp = performance.now();
         await brBtn.click();
-        await page.waitForTimeout(450);
+        await painted();
         impactMs = Math.round(performance.now() - tImp);
         if (captureShots) {
           await page.screenshot({ path: path.join(screenshotDir, `${label}-impact.png`) });
@@ -224,11 +241,11 @@ async function benchmarkGraph(label, graph, captureShots = false) {
       edges: graph.edges.length,
       canvasMs,
       readyMs,
-      panMs,
-      zoomMs,
+      panFrames,
+      zoomFrames,
       searchMs,
       selectMs,
-      impactMs,
+      impactClickMs: impactMs,
       heapMB,
       errors: errors.length,
       errorSamples: errors.slice(0, 3),
