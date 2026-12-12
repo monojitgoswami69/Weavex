@@ -154,16 +154,19 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
   // uniquely assigned project functions so those calls still reach the body.
   const assignedFunctionTargets = new Map();
   const commonJsModuleByBinding = new Map();
+  const commonJsExportByBinding = new Map();
+  const exportedFunctionsByFile = new Map();
+  const exportAliasesByFile = new Map();
+  const moduleExportsExpression = (node) => ts.isPropertyAccessExpression(node) &&
+    ts.isIdentifier(node.expression) && node.expression.text === 'module' && node.name.text === 'exports';
   const localFileForSpecifier = (fromFile, specifier) => {
     if (!specifier.startsWith('.')) return null;
+    const resolved = ts.resolveModuleName(specifier, fromFile, options, host).resolvedModule?.resolvedFileName;
+    if (resolved && virtualFiles.has(normalize(resolved))) return clean(path.relative(cwd, resolved));
     const base = path.resolve(path.dirname(fromFile), specifier);
     const candidates = [base];
-    for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']) {
-      candidates.push(`${base}${ext}`);
-    }
-    for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']) {
-      candidates.push(path.join(base, `index${ext}`));
-    }
+    for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']) candidates.push(`${base}${ext}`);
+    for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']) candidates.push(path.join(base, `index${ext}`));
     // NodeNext JavaScript sources commonly import the emitted .js path while
     // the in-memory project contains its TypeScript source counterpart.
     if (/\.js$/.test(base)) {
@@ -172,9 +175,53 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     }
     return candidates.map((candidate) => clean(path.relative(cwd, candidate))).find((candidate) => Object.hasOwn(input, candidate)) ?? null;
   };
-  for (const sf of program.getSourceFiles()) {
-    if (!input[clean(path.relative(cwd, sf.fileName))]) continue;
-    const scanAssignments = (node) => {
+  const moduleFiles = [...program.getSourceFiles()].filter((sf) => Object.hasOwn(input, clean(path.relative(cwd, sf.fileName))));
+  const aliasContains = (node, aliases) => {
+    if (moduleExportsExpression(node)) return true;
+    if (ts.isIdentifier(node)) return node.text === 'exports' || aliases.has(checker.getSymbolAtLocation(node));
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      return aliasContains(node.left, aliases) || aliasContains(node.right, aliases);
+    }
+    if (ts.isParenthesizedExpression(node)) return aliasContains(node.expression, aliases);
+    return false;
+  };
+  for (const sf of moduleFiles) {
+    const aliases = new Set();
+    const declarations = [];
+    const collect = (node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) declarations.push(node);
+      ts.forEachChild(node, collect);
+    };
+    collect(sf);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const declaration of declarations) {
+        const symbol = checker.getSymbolAtLocation(declaration.name);
+        if (symbol && !aliases.has(symbol) && aliasContains(declaration.initializer, aliases)) {
+          aliases.add(symbol);
+          changed = true;
+        }
+      }
+    }
+    exportAliasesByFile.set(sf.fileName, aliases);
+  }
+  const addExport = (file, name, target) => {
+    if (!target) return;
+    const byName = exportedFunctionsByFile.get(file) ?? new Map();
+    const targets = byName.get(name) ?? new Set();
+    targets.add(target);
+    byName.set(name, targets);
+    exportedFunctionsByFile.set(file, byName);
+  };
+  const exportObject = (node, aliases) => {
+    if (moduleExportsExpression(node)) return true;
+    if (ts.isIdentifier(node)) return node.text === 'exports' || aliases.has(checker.getSymbolAtLocation(node));
+    return false;
+  };
+  for (const sf of moduleFiles) {
+    const aliases = exportAliasesByFile.get(sf.fileName) ?? new Set();
+    const scan = (node) => {
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
         ts.isCallExpression(node.initializer) && ts.isIdentifier(node.initializer.expression) &&
         node.initializer.expression.text === 'require' && node.initializer.arguments.length === 1 &&
@@ -183,19 +230,38 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
         const targetFile = localFileForSpecifier(sf.fileName, node.initializer.arguments[0].text);
         if (binding && targetFile) commonJsModuleByBinding.set(binding, targetFile);
       }
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-        (ts.isFunctionExpression(node.right) || ts.isArrowFunction(node.right))) {
-        const symbol = checker.getSymbolAtLocation(node.left);
-        const target = nodeForDeclaration(node.right);
-        if (symbol && target) {
-          const targets = assignedFunctionTargets.get(symbol) ?? new Set();
-          targets.add(target);
-          assignedFunctionTargets.set(symbol, targets);
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
+        ts.isPropertyAccessExpression(node.initializer) && ts.isCallExpression(node.initializer.expression) &&
+        ts.isIdentifier(node.initializer.expression.expression) && node.initializer.expression.expression.text === 'require' &&
+        node.initializer.expression.arguments.length === 1 && ts.isStringLiteral(node.initializer.expression.arguments[0])) {
+        const binding = checker.getSymbolAtLocation(node.name);
+        const targetFile = localFileForSpecifier(sf.fileName, node.initializer.expression.arguments[0].text);
+        if (binding && targetFile) commonJsExportByBinding.set(binding, { file: targetFile, name: node.initializer.name.text });
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const target = (ts.isFunctionExpression(node.right) || ts.isArrowFunction(node.right))
+          ? nodeForDeclaration(node.right)
+          : ts.isIdentifier(node.right)
+            ? nodeForDeclaration(checker.getSymbolAtLocation(node.right)?.valueDeclaration)
+            : null;
+        if ((ts.isFunctionExpression(node.right) || ts.isArrowFunction(node.right))) {
+          const symbol = checker.getSymbolAtLocation(node.left);
+          if (symbol && target) {
+            const targets = assignedFunctionTargets.get(symbol) ?? new Set();
+            targets.add(target);
+            assignedFunctionTargets.set(symbol, targets);
+          }
+        }
+        if (moduleExportsExpression(node.left)) addExport(sf.fileName, 'default', target);
+        if (ts.isPropertyAccessExpression(node.left)) {
+          const owner = node.left.expression;
+          const isExported = exportObject(owner, aliases);
+          if (isExported) addExport(sf.fileName, node.left.name.text, target);
         }
       }
-      ts.forEachChild(node, scanAssignments);
+      ts.forEachChild(node, scan);
     };
-    scanAssignments(sf);
+    scan(sf);
   }
   const resolveTarget = (node) => {
     let decl = null;
@@ -228,24 +294,23 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
       if (targets?.size === 1) return targets.values().next().value;
       let bindingNode = null;
       let exportName = null;
-      let propertyExport = false;
-      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) bindingNode = node.expression;
+      else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
         bindingNode = node.expression.expression;
         exportName = node.expression.name.text;
-        propertyExport = true;
-      } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
-        bindingNode = node.expression;
-        exportName = node.expression.text;
-      }
-      if (bindingNode && exportName) {
+      } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) bindingNode = node.expression;
+      if (bindingNode) {
         const binding = checker.getSymbolAtLocation(bindingNode);
+        const directExport = binding && commonJsExportByBinding.get(binding);
+        if (directExport && ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+          const targets = exportedFunctionsByFile.get(absolute(directExport.file))?.get(directExport.name);
+          if (targets?.size === 1) return targets.values().next().value;
+        }
         const targetFile = binding && commonJsModuleByBinding.get(binding);
         if (targetFile) {
-          const candidates = graph.nodes.filter((candidate) => candidate.file === targetFile &&
-            candidate.name === exportName && (propertyExport
-              ? candidate.id.endsWith(`.${exportName}`)
-              : candidate.id.endsWith(`:${exportName}`)));
-          if (candidates.length === 1) return candidates[0];
+          exportName ??= 'default';
+          const targets = exportedFunctionsByFile.get(absolute(targetFile))?.get(exportName);
+          if (targets?.size === 1) return targets.values().next().value;
         }
       }
     }

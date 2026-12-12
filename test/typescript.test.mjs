@@ -104,9 +104,24 @@ test('nearest config controls alias imports and calls across config-only edits',
 
 test('resolves a CommonJS constructor import to its local declaration', async () => {
   const files = {
-    'express/lib/application.js': `var View = require('./view');\nexport function render() { return new View('index'); }`,
-    'express/lib/view.js': `export function View(name) { this.name = name; }`,
+    'express/lib/application.js': `var View = require('./view');\nfunction render() { return new View('index'); } module.exports = render;`,
+    'express/lib/view.js': `function View(name) { this.name = name; } module.exports = View;`,
   };
   const graph = resolveTypeScript(files, await structural(files));
   assert.ok(hasEdge(graph, 'function:express/lib/application.js:render', 'function:express/lib/view.js:View'));
+});
+
+
+test('does not resolve private CommonJS members or same-named constructors as exports', async () => {
+  const files = {
+    'lib/private.js': `var hidden = {}; hidden.render = function render() {}; function View() {} module.exports = {};`,
+    'lib/caller.js': `var mod = require('./private');
+function call() { mod.render(); }
+function make() { return new mod.View(); }`,
+  };
+  const graph = resolveTypeScript(files, await structural(files));
+  assert.ok(!callEdges(graph).some((edge) => edge.target === 'function:lib/private.js:hidden.render'));
+  assert.ok(!callEdges(graph).some((edge) => edge.target === 'function:lib/private.js:View'));
+  assert.ok(graph.unresolved.some((entry) => entry.callee === 'mod.render'));
+  assert.ok(graph.unresolved.some((entry) => entry.callee === 'mod.View'));
 });
