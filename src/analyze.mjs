@@ -15,6 +15,7 @@ function verify(graph) {
   }
   const unique = new Map();
   for (const edge of graph.edges) {
+    if (edge.label === 'imports' && edge.source === edge.target) continue;
     if (!ids.has(edge.source) || !ids.has(edge.target)) {
       graph.diagnostics.push({ message: 'Dropped edge with missing endpoint', edge });
       continue;
@@ -32,7 +33,13 @@ function verify(graph) {
 }
 
 export async function analyze(files, previous, onStructure) {
-  const graph = await structural(files, previous);
+  const configs = Object.create(null);
+  const sources = Object.create(null);
+  for (const [file, text] of Object.entries(files)) {
+    if (/(^|\/)[jt]sconfig\.json$/.test(file)) configs[file] = text;
+    else sources[file] = text;
+  }
+  const graph = await structural(sources, previous);
   graph.phase = 'structural';
   graph.unresolved = [];
   if (onStructure) {
@@ -41,12 +48,12 @@ export async function analyze(files, previous, onStructure) {
   }
   const js = Object.create(null);
   const py = Object.create(null);
-  for (const [file, text] of Object.entries(files)) {
+  for (const [file, text] of Object.entries(sources)) {
     if (/\.py$/i.test(file)) py[file] = text;
     else js[file] = text;
   }
   if (Object.keys(js).length) {
-    resolveTypeScript(js, graph, previous);
+    resolveTypeScript(js, graph, previous, configs);
     addFrameworks(js, graph);
   }
   if (Object.keys(py).length) {
@@ -65,4 +72,4 @@ export async function analyze(files, previous, onStructure) {
   return verify(graph);
 }
 
-analyze.pipelineVersion = 2;
+analyze.pipelineVersion = 3;

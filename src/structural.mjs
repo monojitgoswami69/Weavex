@@ -131,7 +131,7 @@ export async function structural(files, previous) {
   };
   for (const file of paths) for (const imp of facts[file]?.imports ?? []) {
     const target = resolve(file, imp.specifier, imp.python);
-    if (target) edges.push({ source: fileIds.get(file), target: fileIds.get(target), label: 'imports', provenance: 'EXTRACTED' });
+    if (target && target !== file) edges.push({ source: fileIds.get(file), target: fileIds.get(target), label: 'imports', provenance: 'EXTRACTED' });
   }
 
   const uniqueEdges = [...new Map(edges.map((edge) => [JSON.stringify(edge), edge])).values()];

@@ -38,6 +38,13 @@ for p in paths:
     class_names = []
     class_methods = {}
     scoped_symbols = {}
+    declaration_ids = {}
+    declaration_counts = {}
+    def declaration_id(kind, qualified):
+        base = f'{kind}:{p}:{qualified}'
+        count = declaration_counts.get(base, 0)
+        declaration_counts[base] = count + 1
+        return base if count == 0 else f'{base}#{count + 1}'
     scope_tables = {'': root_tables[p]}
     table_stack = [root_tables[p]]
     def child_table(node):
@@ -46,7 +53,8 @@ for p in paths:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             name = node.name
             q = '.'.join(scope + [name])
-            ident = f'function:{p}:{q}'
+            ident = declaration_id('function', q)
+            declaration_ids[id(node)] = ident
             nodes.append({'id': ident, 'name': name, 'type': 'function', 'file': p, 'line': node.lineno, 'endLine': getattr(node, 'end_lineno', node.lineno)})
             scoped_symbols.setdefault('.'.join(scope), {}).setdefault(name, []).append(ident)
             if not scope: local.setdefault(name, []).append(ident)
@@ -62,7 +70,8 @@ for p in paths:
         if isinstance(node, ast.ClassDef):
             name = node.name
             q = '.'.join(scope + [name])
-            ident = f'class:{p}:{q}'
+            ident = declaration_id('class', q)
+            declaration_ids[id(node)] = ident
             nodes.append({'id': ident, 'name': name, 'type': 'class', 'file': p, 'line': node.lineno, 'endLine': getattr(node, 'end_lineno', node.lineno)})
             scoped_symbols.setdefault('.'.join(scope), {}).setdefault(name, []).append(ident)
             if not scope: local.setdefault(name, []).append(ident)
@@ -76,21 +85,29 @@ for p in paths:
             return
         for child in ast.iter_child_nodes(node): visit(child)
     visit(tree)
-    by_file[p] = {'tree': tree, 'symbols': local, 'methods': class_methods, 'scopedSymbols': scoped_symbols, 'scopeTables': scope_tables, 'table': root_tables[p]}
+    by_file[p] = {'tree': tree, 'symbols': local, 'methods': class_methods, 'scopedSymbols': scoped_symbols, 'scopeTables': scope_tables, 'declarationIds': declaration_ids, 'table': root_tables[p]}
 
 # Resolve imports against the supplied Python source tree.
 def module_name(p): return p[:-3].replace('/', '.') if p.endswith('.py') else p.replace('/', '.')
+def module_candidates(mod):
+    if not mod: return []
+    base = mod.replace('.', '/')
+    return [cand for cand in (base + '.py', base + '/__init__.py') if cand in by_file]
 def resolve_module(p, mod, level=0):
     if level:
+        # Imports inside __init__.py are relative to that package; imports in
+        # ordinary modules are relative to their containing package.
         parts = p.split('/')[:-1]
-        # Python relative import level 1 is this package; level 2 its parent.
-        package = parts if parts and parts[-1] != '' else parts
-        package = package[:max(0, len(package) - level + 1)]
+        package = parts[:max(0, len(parts) - level + 1)]
         mod = '.'.join([x for x in package if x] + ([mod] if mod else []))
-    if not mod: return None
-    base = mod.replace('.', '/')
-    for cand in (base + '.py', base + '/__init__.py'):
-        if cand in by_file: return cand
+    candidates = module_candidates(mod)
+    return candidates[0] if candidates else None
+def resolve_import_member(target, name):
+    # A from-package import binds a real child module when one exists.
+    if not target or not target.endswith('/__init__.py'): return None
+    package = target[:-len('/__init__.py')]
+    for candidate in (package + '/' + name + '.py', package + '/' + name + '/__init__.py'):
+        if candidate in by_file: return candidate
     return None
 
 file_ids = {p: 'file:' + p for p in paths}
@@ -110,9 +127,15 @@ for p in paths:
         elif isinstance(n, ast.ImportFrom):
             target = resolve_module(p, n.module or '', n.level)
             if target:
-                edges.append({'source': file_ids[p], 'target': file_ids[target], 'label': 'imports', 'provenance': 'RESOLVED'})
+                imported_modules = []
                 for a in n.names:
-                    if a.name != '*': imports[a.asname or a.name] = (target, a.name)
+                    member_module = resolve_import_member(target, a.name) if a.name != '*' else None
+                    if member_module:
+                        imported_modules.append(member_module)
+                        imports[a.asname or a.name] = (member_module, '*')
+                    elif a.name != '*': imports[a.asname or a.name] = (target, a.name)
+                for imported_target in dict.fromkeys(imported_modules or [target]):
+                    edges.append({'source': file_ids[p], 'target': file_ids[imported_target], 'label': 'imports', 'provenance': 'RESOLVED'})
             else: unresolved.append({'file': p, 'line': n.lineno, 'kind': 'import', 'name': '.' * n.level + (n.module or '')})
     imports_by_file[p] = imports
 
@@ -121,7 +144,7 @@ for p in paths:
     data = by_file[p]
     if not data or not isinstance(data, dict): continue
     tree, symbols, methods = data['tree'], data['symbols'], data['methods']
-    scope = []; class_stack=[]; table_stack=[data['table']]
+    scope = []; class_stack=[]; owner_stack=[file_ids[p]]; table_stack=[data['table']]
     def expr_path(n):
         if isinstance(n, ast.Name): return [n.id]
         if isinstance(n, ast.Attribute):
@@ -131,27 +154,27 @@ for p in paths:
     def walk(n):
         if isinstance(n, ast.ClassDef):
             table = next((child for child in table_stack[-1].get_children() if child.get_name() == n.name and child.get_lineno() == n.lineno), None)
-            class_stack.append(n.name); scope.append(n.name)
+            class_stack.append(n.name); scope.append(n.name); owner_stack.append(data['declarationIds'].get(id(n), f'class:{p}:'+'.'.join(scope)))
             if table: table_stack.append(table)
             for ch in n.body: walk(ch)
             if table: table_stack.pop()
-            scope.pop(); class_stack.pop(); return
+            scope.pop(); class_stack.pop(); owner_stack.pop(); return
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
             table = next((child for child in table_stack[-1].get_children() if child.get_name() == n.name and child.get_lineno() == n.lineno), None)
-            scope.append(n.name)
+            scope.append(n.name); owner_stack.append(data['declarationIds'].get(id(n), f'function:{p}:'+('.'.join(scope))))
             if table: table_stack.append(table)
             for dec in n.decorator_list:
                 dpath = expr_path(dec.func if isinstance(dec, ast.Call) else dec) or []
                 if dpath and dpath[-1] in ('get','post','put','delete','patch','route','api_route'):
-                    calls.append({'route': True, 'file': p, 'from': f'function:{p}:'+'.'.join(scope), 'line': n.lineno})
-                    edges.append({'source': file_ids[p], 'target': f'function:{p}:'+'.'.join(scope), 'label': 'routes', 'provenance': 'EXTRACTED'})
+                    calls.append({'route': True, 'file': p, 'from': owner_stack[-1], 'line': n.lineno})
+                    edges.append({'source': file_ids[p], 'target': owner_stack[-1], 'label': 'routes', 'provenance': 'EXTRACTED'})
             for ch in n.body: walk(ch)
             if table: table_stack.pop()
-            scope.pop(); return
+            scope.pop(); owner_stack.pop(); return
         if isinstance(n, ast.Call):
             callee = expr_path(n.func)
             if callee:
-                owner = f'function:{p}:'+('.'.join(scope) if scope else '') if scope else file_ids[p]
+                owner = owner_stack[-1]
                 symbol = None
                 try:
                     entry = table_stack[-1].lookup(callee[0])
@@ -204,18 +227,18 @@ for c in calls:
         unresolved.append({'file': p, 'line': c['line'], 'kind': 'call', 'name': '.'.join(callee), 'from': c['from']})
 
 # symtable validates module-level symbol tables and helps keep syntax failures explicit.
-result={'nodes':nodes,'edges':edges,'unresolved':unresolved,'diagnostics':diagnostics,'pyrightQueries':[c for c in calls if not c.get('route') and len(c.get('callee',[])) > 1]}
+result={'nodes':nodes,'edges':edges,'unresolved':unresolved,'diagnostics':diagnostics,'pyrightQueries':[c for c in calls if not c.get('route') and len(c.get('callee',[])) > 1][:120]}
 print(json.dumps(result))
 `;
 
 const timeout = (ms, message) => new Promise((_, reject) => { const timer = setTimeout(() => reject(new Error(message)), ms); timer.unref?.(); });
 
-function runPythonBinary(executable, files, ms = 4000) {
+function runPythonBinary(executable, files, ms = 25000) {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, ['-I', '-c', PYTHON_HELPER], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PATH: process.env.PATH ?? '/usr/bin:/bin' } });
     let stdout = '', stderr = '', finished = false;
     const timer = setTimeout(() => { finished = true; child.kill('SIGKILL'); reject(new Error('Python AST analysis timed out')); }, ms);
-    child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; if (stdout.length > 8_000_000) child.kill('SIGKILL'); });
+    child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; if (stdout.length > 64_000_000) { finished = true; child.kill('SIGKILL'); reject(new Error('Python AST analysis output exceeded 64 MB')); } });
     child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; if (stderr.length > 100_000) child.kill('SIGKILL'); });
     child.on('error', (e) => { if (!finished) { finished = true; clearTimeout(timer); reject(e); } });
     child.stdin.on('error', (e) => { if (!finished && e.code !== 'EPIPE') { finished = true; clearTimeout(timer); child.kill('SIGKILL'); reject(e); } });
@@ -229,7 +252,7 @@ function runPythonBinary(executable, files, ms = 4000) {
   });
 }
 
-async function runPython(files, ms = 4000) {
+async function runPython(files, ms = 25000) {
   try { return await runPythonBinary('python3', files, ms); }
   catch (error) {
     if (error?.code !== 'ENOENT') throw error;
@@ -266,7 +289,7 @@ function lspReader(child) {
   };
 }
 
-async function resolveWithPyright(files, facts, overallMs = 4500) {
+async function resolveWithPyright(files, facts, overallMs = 12000) {
   const langserver = PYRIGHT_LANGSERVER;
   const root = await mkdtemp(path.join(tmpdir(), 'weavex-python-'));
   let child;
@@ -294,11 +317,10 @@ async function resolveWithPyright(files, facts, overallMs = 4500) {
     const results = await Promise.all(queries.map(async (q) => {
       const uri = uriByPath.get(q.file); if (!uri) return null;
       try {
-        return { q, locations: await rpc.request('textDocument/definition', { textDocument: { uri }, position: { line: q.line - 1, character: q.character } }, Math.max(350, Math.floor(overallMs / Math.max(1, queries.length)))) };
+        return { q, locations: await rpc.request('textDocument/definition', { textDocument: { uri }, position: { line: q.line - 1, character: q.character } }, Math.max(2000, Math.min(3000, Math.floor(overallMs / Math.max(1, queries.length))))) };
       } catch (error) { return { q, error }; }
     }));
     const lookupFailures = results.filter((result) => result?.error);
-    if (lookupFailures.length) throw new Error(lookupFailures.some((result) => /timed out/i.test(result.error.message)) ? 'Pyright definition lookup timed out' : 'Pyright definition lookup failed');
     const nodeByFileLine = new Map(facts.nodes.filter((n) => n.type !== 'file').map((n) => [`${n.file}:${n.line}`, n.id]));
     const out = [];
     for (const r of results) {
@@ -312,7 +334,7 @@ async function resolveWithPyright(files, facts, overallMs = 4500) {
         if (target && target !== r.q.from) out.push({ source: r.q.from, target, label: 'calls', provenance: 'RESOLVED' });
       }
     }
-    return out;
+    return { edges: out, failedQueries: lookupFailures.length };
   } finally {
     child?.kill('SIGTERM');
     await rm(root, { recursive: true, force: true });
@@ -334,13 +356,18 @@ export async function analyzePython(files) {
   let semanticEdges = [];
   const diagnostics = [...facts.diagnostics];
   if (facts.pyrightQueries?.length && PYRIGHT_LANGSERVER) {
-    try { semanticEdges = await Promise.race([resolveWithPyright(input, facts), timeout(5000, 'Pyright timed out')]); }
-    catch (error) { diagnostics.push({ message: `Pyright semantic fallback: ${error.message}` }); }
+    try {
+      const pyright = await Promise.race([resolveWithPyright(input, facts), timeout(13000, 'Pyright timed out')]);
+      semanticEdges = pyright.edges;
+      if (pyright.failedQueries) diagnostics.push({ message: `Pyright skipped ${pyright.failedQueries} definition queries after lookup timeouts or errors` });
+    } catch (error) { diagnostics.push({ message: `Pyright semantic fallback: ${error.message}` }); }
   }
   const edges = new Map();
   for (const edge of [...facts.edges, ...semanticEdges]) edges.set(`${edge.source}\0${edge.target}\0${edge.label}`, edge);
-  const unresolved = facts.unresolved.filter((u) => {
-    return ![...edges.values()].some((e) => e.label === 'calls' && e.source === u.from && facts.nodes.find((n) => n.id === e.target)?.name === u.name?.split('.').at(-1));
-  });
+  const nodeById = new Map(facts.nodes.map((node) => [node.id, node]));
+  const resolvedCalls = new Set([...edges.values()]
+    .filter((edge) => edge.label === 'calls')
+    .map((edge) => `${edge.source}\0${nodeById.get(edge.target)?.name ?? ''}`));
+  const unresolved = facts.unresolved.filter((entry) => !resolvedCalls.has(`${entry.from}\0${entry.name?.split('.').at(-1) ?? ''}`));
   return { nodes: facts.nodes, edges: [...edges.values()], unresolved, diagnostics };
 }

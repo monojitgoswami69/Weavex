@@ -52,7 +52,7 @@ function isSource(relPath) {
   if (parts.some((part) => SKIP_DIRS.has(part) || part.startsWith('.weavex'))) return false;
   const base = parts.at(-1);
   if (GENERATED_NAMES.test(base)) return false;
-  return SOURCE_EXTENSIONS.has(path.posix.extname(base).toLowerCase());
+  return base === 'tsconfig.json' || base === 'jsconfig.json' || SOURCE_EXTENSIONS.has(path.posix.extname(base).toLowerCase());
 }
 
 function candidates(root) {
