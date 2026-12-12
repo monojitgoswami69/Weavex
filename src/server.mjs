@@ -1637,7 +1637,7 @@ export async function startServer({
         });
         res.write(`event: connected\ndata: ${JSON.stringify({ root: absRoot, version: graphVersion, sync: syncStatus })}\n\n`);
         clients.add(res);
-        req.on('close', () => clients.delete(res));
+        res.once('close', () => clients.delete(res));
         return;
       }
 

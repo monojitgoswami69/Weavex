@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import Graph from 'graphology';
 import Sigma from 'sigma';
+import { drawDiscNodeHover } from 'sigma/rendering';
 import type { DiffResponse, ImpactResult, LodLevel, WeavexEdge, WeavexNode, ThemeMode } from './types';
 import { GROUP_COLORS, colorForNode, edgeColor, groupForNode, sizeForNode } from './palette';
 import type { BundledEdge, ClusterHalo, WorkerViewResult } from './graph.worker';
@@ -185,6 +186,9 @@ export default function GraphView({
     graphRef.current = graph;
 
     const sigma = new Sigma(graph, container, {
+      // Sigma paints hover labels on a white background in both themes.
+      defaultDrawNodeHover: (ctx, data, settings) =>
+        drawDiscNodeHover(ctx, data, { ...settings, labelColor: { color: '#0f172a' } }),
       renderLabels: true,
       renderEdgeLabels: false,
       allowInvalidContainer: true,
@@ -363,10 +367,9 @@ export default function GraphView({
     sigma.on('clickNode', ({ node }) => {
       if (didDrag) return;
       if (node.startsWith('cluster:') && onExpandCluster) {
-        const parts = node.split(':');
-        if (parts[2] && parts[2] !== 'core' && parts[2] !== 'external_packages' && parts[2] !== 'env_vars') {
-          onExpandCluster(parts[2]);
-        }
+        onExpandCluster(node);
+        onSelectNode(null);
+        return;
       }
       onSelectNode(node);
     });

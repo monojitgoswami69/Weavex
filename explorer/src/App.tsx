@@ -29,6 +29,7 @@ function applyGraphDelta(prev: GraphResponse, delta: GraphDeltaPayload): GraphRe
     nodes: [...nodeMap.values()],
     edges: [...edgeMap.values()],
     stats: delta.stats ?? prev.stats,
+    fileCount: delta.stats?.fileCount ?? prev.fileCount,
     unresolvedCount: delta.unresolvedCount ?? prev.unresolvedCount,
   };
 }
@@ -46,7 +47,7 @@ export default function App() {
   const [syncState, setSyncState] = useState<'connected' | 'updating' | 'offline'>('offline');
 
   const [lod, setLod] = useState<LodLevel>('architecture');
-  const [autoLodPicked, setAutoLodPicked] = useState(false);
+  const autoLodPicked = useRef(false);
   const [expandedClusters, setExpandedClusters] = useState<string[]>([]);
   const [viewStats, setViewStats] = useState<{ visibleNodes: number; visibleEdges: number } | null>(null);
 
@@ -80,7 +81,12 @@ export default function App() {
 
   const graphRef = useRef<GraphResponse | null>(null);
   const activeRevisionRef = useRef(activeRevision);
-  graphRef.current = graph;
+  // Publish synchronously so consecutive SSE events see the same version as React.
+  const requestId = useRef(0);
+  const publish = (next: GraphResponse) => {
+    graphRef.current = next;
+    setGraph(next);
+  };
   activeRevisionRef.current = activeRevision;
 
   const graphApiRef = useRef<{
@@ -94,21 +100,26 @@ export default function App() {
   }, [theme]);
 
   const loadGraph = async (rev: string) => {
+    const id = ++requestId.current;
+    const startingGraph = graphRef.current;
     setLoading(true);
     setError(null);
     try {
       const resp = await fetch(`/api/graph?revision=${encodeURIComponent(rev)}`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data: GraphResponse = await resp.json();
-      setGraph(data);
-      if (!autoLodPicked) {
+      if (id !== requestId.current || activeRevisionRef.current !== rev) return;
+      const current = graphRef.current;
+      if (current !== startingGraph && current?.revision === rev && (current.version ?? 0) >= (data.version ?? 0)) return;
+      publish(data);
+      if (!autoLodPicked.current) {
         setLod(data.nodes.length > 2500 ? 'architecture' : 'modules');
-        setAutoLodPicked(true);
+        autoLodPicked.current = true;
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load graph');
+      if (id === requestId.current) setError(e instanceof Error ? e.message : 'Failed to load graph');
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   };
 
@@ -135,16 +146,20 @@ export default function App() {
       try {
         const payload = JSON.parse((ev as MessageEvent).data);
         const cur = graphRef.current;
-        if (activeRevisionRef.current === 'WORKTREE' && cur?.version && payload.version && payload.version > cur.version) {
-          const resp = await fetch(`/api/graph?revision=WORKTREE&sinceVersion=${cur.version}`);
-          if (resp.ok) {
-            const patch = await resp.json();
-            if (patch.mode === 'delta') {
-              setGraph(g => (g ? applyGraphDelta(g, patch) : g));
-            } else {
-              setGraph(patch);
-            }
-          }
+        if (activeRevisionRef.current !== 'WORKTREE' || cur?.revision !== 'WORKTREE') return;
+        if (payload.version < (cur.version ?? 0)) {
+          // A restarted local server may have reset its sequence.
+          await loadGraph('WORKTREE');
+        } else if (payload.version > (cur.version ?? 0)) {
+          const generation = requestId.current;
+          const resp = await fetch(`/api/graph?revision=WORKTREE&sinceVersion=${cur.version ?? 0}`);
+          if (!resp.ok) throw new Error('Could not recover graph');
+          const patch = await resp.json();
+          if (generation !== requestId.current || graphRef.current !== cur ||
+              activeRevisionRef.current !== 'WORKTREE' || patch.version <= (cur.version ?? 0)) return;
+          if (patch.mode !== 'delta') publish(patch);
+          else if (patch.baseVersion === cur.version) publish(applyGraphDelta(cur, patch));
+          else await loadGraph('WORKTREE');
         }
       } catch {}
     });
@@ -152,7 +167,7 @@ export default function App() {
     es.addEventListener('graph-status', (ev) => {
       try {
         const payload = JSON.parse((ev as MessageEvent).data);
-        if (payload.phase === 'structural') setSyncState('updating');
+        setSyncState(payload.phase === 'structural' ? 'updating' : 'connected');
       } catch {}
     });
 
@@ -162,17 +177,14 @@ export default function App() {
         setSyncState('connected');
         // Never overwrite an active historical revision view!
         if (activeRevisionRef.current !== 'WORKTREE') return;
-        setGraph(prev => {
-          if (!prev) return prev;
-          // Out-of-order / stale protection
-          if (prev.version && delta.version <= prev.version) return prev;
-          if (prev.version && delta.baseVersion !== prev.version) {
-            // Missed intermediate version — recover via full snapshot
-            loadGraph('WORKTREE');
-            return prev;
-          }
-          return applyGraphDelta(prev, delta);
-        });
+        const prev = graphRef.current;
+        if (!prev || prev.revision !== 'WORKTREE') return;
+        if (delta.version <= (prev.version ?? 0)) return;
+        if (delta.baseVersion !== prev.version) {
+          void loadGraph('WORKTREE');
+          return;
+        }
+        publish(applyGraphDelta(prev, delta));
         loadRevisions();
       } catch {}
     });
@@ -184,7 +196,7 @@ export default function App() {
         setSyncState(payload.phase === 'structural' ? 'updating' : 'connected');
         if (activeRevisionRef.current === 'WORKTREE' && payload.phase !== 'structural') {
           const curVer = graphRef.current?.version;
-          if (!curVer || (payload.version && payload.version > curVer)) {
+          if (graphRef.current?.revision === 'WORKTREE' && (!curVer || payload.version > curVer)) {
             loadGraph('WORKTREE');
             loadRevisions();
           }

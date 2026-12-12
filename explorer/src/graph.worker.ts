@@ -101,7 +101,7 @@ function buildHierarchicalGraph(
     };
 
     for (const node of rawNodes) {
-      if (node.id === selectedId || (node.file && expandedClusters.has(topRegionForFile(node.file)))) {
+      if (node.id === selectedId) {
         repOf.set(node.id, node.id);
         aggNodes.set(node.id, { ...node, _members: new Set([node.id]) });
         continue;
@@ -133,6 +133,12 @@ function buildHierarchicalGraph(
         aggName = `${g} core`;
       }
 
+      // Match the exact visible aggregate, including layer and overview region.
+      if (expandedClusters.has(aggId)) {
+        repOf.set(node.id, node.id);
+        aggNodes.set(node.id, { ...node, _members: new Set([node.id]) });
+        continue;
+      }
       repOf.set(node.id, aggId);
       let bucket = aggNodes.get(aggId);
       if (!bucket) {
