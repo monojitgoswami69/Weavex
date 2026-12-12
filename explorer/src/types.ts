@@ -9,6 +9,12 @@ export interface EvidenceItem {
   detail?: string;
 }
 
+/** Execution context of a file (CONTRACT §3). Missing means "unknown — treat as production". */
+export interface NodeContext {
+  category: string;
+  runtime?: string;
+}
+
 export interface WeavexNode {
   id: string;
   name: string;
@@ -104,6 +110,11 @@ export interface ImpactResult {
   isTest: boolean;
   path: string[];
   relations: Array<{ from: string; to: string; label: string; provenance: string; evidence?: EvidenceItem | null }>;
+  // Added by the Phase 9 server change (CONTRACT §5). Older servers omit them:
+  // missing `context` means production and missing `application` means unknown owner.
+  context?: NodeContext | null;
+  application?: string | null;
+  crossService?: boolean;
 }
 
 export interface NodeDetailResponse {
@@ -146,3 +157,9 @@ export interface AssistantResponse {
 
 export type ThemeMode = 'dark' | 'light';
 export type LodLevel = 'overview' | 'architecture' | 'modules' | 'symbols' | 'all';
+
+/** What node fill colour encodes. Zone glow always encodes the service regardless of this mode. */
+export type ColorMode = 'type' | 'service' | 'subsystem' | 'impact';
+
+/** Blast-radius scope: `production` excludes test, fixture, mock, script, build, CI, migration and config code. */
+export type ImpactScope = 'production' | 'all';

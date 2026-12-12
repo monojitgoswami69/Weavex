@@ -1,81 +1,388 @@
 import { useEffect, useMemo, useRef } from 'react';
-import Graph from 'graphology';
-import Sigma from 'sigma';
-import { drawDiscNodeHover } from 'sigma/rendering';
-import type { DiffResponse, ImpactResult, LodLevel, WeavexEdge, WeavexNode, ThemeMode } from './types';
-import { GROUP_COLORS, colorForNode, edgeColor, groupForNode, sizeForNode } from './palette';
-import type { BundledEdge, ClusterHalo, WorkerViewResult } from './graph.worker';
+import type {
+  ColorMode,
+  DiffResponse,
+  ImpactResult,
+  LodLevel,
+  WeavexEdge,
+  WeavexNode,
+  ThemeMode,
+} from './types';
+import {
+  GROUP_COLORS,
+  SHAPE_INDEX,
+  contextGroupOf,
+  edgeColor,
+  impactStyle,
+  oklchHex,
+  serviceColors,
+} from './palette';
+import {
+  EDGE_FLAG_AGGREGATE,
+  EDGE_FLAG_STRUCTURAL,
+  NODE_FLAG_ANCHOR,
+  NODE_FLAG_HUB,
+  NODE_FLAG_NON_PRODUCTION,
+  NODE_FLAG_SELECTED,
+  NODE_FLAG_SHARED,
+  type ImpactHit,
+  type MembersResponse,
+  type PairEdgesResponse,
+  type RegionView,
+  type ServiceDetailResponse,
+  type ServiceInfo,
+  type SharedResourcesResponse,
+  type ViewResult,
+  type WorkerResponse,
+} from './protocol';
+import { PACKAGES_REGION, SHARED_REGION, STRUCTURE_REGION } from './services';
+
+export interface GraphStatsPayload {
+  visibleNodes: number;
+  visibleEdges: number;
+  representedNodes: number;
+  representedEdges: number;
+  rawNodes: number;
+  rawEdges: number;
+  layoutMs: number;
+  viewMs: number;
+  seq: number;
+}
+
+export interface ExplorerWorkerApi {
+  fit: () => void;
+  zoomIn: () => void;
+  zoomOut: () => void;
+  focusNode: (id: string) => void;
+  focusRegion: (regionId: string) => void;
+  resetPositions: () => void;
+  requestMembers: (source: string, target: string, limit?: number) => Promise<MembersResponse>;
+  requestServiceDetail: (service: string) => Promise<ServiceDetailResponse>;
+  requestSharedResources: (service: string | null, limit?: number) => Promise<SharedResourcesResponse>;
+  requestPairEdges: (a: string, b: string, limit?: number) => Promise<PairEdgesResponse>;
+}
 
 interface GraphViewProps {
   nodes: WeavexNode[];
   edges: WeavexEdge[];
+  deltaSignal: number; // increments when GraphDeltaPayload updated nodes/edges incrementally
+  lastDelta: {
+    addedNodes: WeavexNode[];
+    updatedNodes: WeavexNode[];
+    removedNodeIds: string[];
+    addedEdges: WeavexEdge[];
+    removedEdges: Array<{ source: string; target: string; label: string }>;
+  } | null;
   theme: ThemeMode;
   lod: LodLevel;
+  colorMode: ColorMode;
   enabledGroups: Set<string>;
   enabledEdgeLabels: Set<string> | null;
   selectedId: string | null;
+  selectedEdge: { source: string; target: string } | null;
   focusMode: boolean;
+  isolatedService: string | null;
+  collapsedServices: string[];
+  hiddenServices: string[];
   impactResults: ImpactResult[] | null;
   diff: DiffResponse | null;
   highlightIds: string[];
   highlightPath: string[];
   expandedClusters: string[];
   onSelectNode: (id: string | null) => void;
-  onExpandCluster?: (clusterId: string) => void;
-  onViewStats?: (stats: { visibleNodes: number; visibleEdges: number }) => void;
-  onReady?: (api: {
-    fit: () => void;
-    zoomIn: () => void;
-    zoomOut: () => void;
-    focusNode: (id: string) => void;
-    resetPositions: () => void;
-  }) => void;
+  onSelectEdge: (edge: { source: string; target: string; count: number; labels: string[] } | null) => void;
+  onExpandCluster: (clusterId: string) => void;
+  onServicesUpdate?: (services: ServiceInfo[], regions: RegionView[]) => void;
+  onViewStats?: (stats: GraphStatsPayload) => void;
+  onReady?: (api: ExplorerWorkerApi) => void;
 }
 
-export default function GraphView({
-  nodes,
-  edges,
-  theme,
-  lod,
-  enabledGroups,
-  enabledEdgeLabels,
-  selectedId,
-  focusMode,
-  impactResults,
-  diff,
-  highlightIds,
-  highlightPath,
-  expandedClusters,
-  onSelectNode,
-  onExpandCluster,
-  onViewStats,
-  onReady,
-}: GraphViewProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const haloRef = useRef<HTMLCanvasElement>(null);
-  const sigmaRef = useRef<Sigma | null>(null);
-  const graphRef = useRef<Graph | null>(null);
-  const workerRef = useRef<Worker | null>(null);
-  const requestSeqRef = useRef(0);
-  const positionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
-  const clustersRef = useRef<ClusterHalo[]>([]);
-  const hoveredRef = useRef<string | null>(null);
-  const activeNeighborsRef = useRef<Set<string>>(new Set());
+// --- Color Utilities ----------------------------------------------------------------------------
 
-  // Constant-time O(1) lookup structures for reducers
+function hexToRgb01(hex: string): [number, number, number] {
+  const h = hex.startsWith('#') ? hex.slice(1) : hex;
+  const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
+  const n = parseInt(full.slice(0, 6), 16);
+  if (Number.isNaN(n)) return [0.38, 0.65, 0.98];
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function rgbArrayFromHex(hex: string): [number, number, number] {
+  const [r, g, b] = hexToRgb01(hex);
+  return [r, g, b];
+}
+
+const SHARED_NODE_COLOR: Record<ThemeMode, string> = {
+  dark: '#2dd4bf',
+  light: '#0d9488',
+};
+
+const IMPACT_SURFACE_COLORS: Record<ThemeMode, Record<number, string>> = {
+  dark: {
+    0: '#38bdf8', // service-internal
+    1: '#34d399', // touches shared resource
+    2: '#f472b6', // cross-service caller/callee
+    3: '#fb923c', // both shared + cross-service
+    4: '#a78bfa', // test / fixture / mock
+    5: '#94a3b8', // script / build / config
+    6: '#64748b', // structure / docs
+  },
+  light: {
+    0: '#0284c7',
+    1: '#059669',
+    2: '#db2777',
+    3: '#ea580c',
+    4: '#7c3aed',
+    5: '#64748b',
+    6: '#94a3b8',
+  },
+};
+
+function subsystemColor(sectionIdx: number, theme: ThemeMode): string {
+  const hue = ((sectionIdx * 137.508) % 360 + 360) % 360;
+  return theme === 'dark' ? oklchHex(0.75, 0.13, hue) : oklchHex(0.55, 0.16, hue);
+}
+
+// --- WebGL2 Shaders -----------------------------------------------------------------------------
+
+const EDGE_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_quad; // (x in [0,1] along segment, y in [-1,1] normal)
+layout(location = 1) in vec2 a_p0;
+layout(location = 2) in vec2 a_p1;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in float a_widthPx;
+
+uniform vec2 u_resolution;
+uniform vec2 u_cam;
+uniform float u_scale;
+
+out vec4 v_color;
+out float v_edgeDist;
+
+void main() {
+  vec2 s0 = (a_p0 - u_cam) * u_scale + u_resolution * 0.5;
+  vec2 s1 = (a_p1 - u_cam) * u_scale + u_resolution * 0.5;
+  vec2 delta = s1 - s0;
+  float len = length(delta);
+  vec2 dir = len > 0.001 ? delta / len : vec2(1.0, 0.0);
+  vec2 norm = vec2(-dir.y, dir.x);
+  float halfW = max(0.75, a_widthPx) * 0.5 + 0.75; // +0.75px AA feather
+  vec2 screenPos = s0 + dir * (a_quad.x * len) + norm * (a_quad.y * halfW);
+  vec2 ndc = (screenPos / u_resolution) * 2.0 - 1.0;
+  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+  v_color = a_color;
+  v_edgeDist = a_quad.y;
+}`;
+
+const EDGE_FS = `#version 300 es
+precision mediump float;
+in vec4 v_color;
+in float v_edgeDist;
+out vec4 outColor;
+void main() {
+  float alpha = 1.0 - smoothstep(0.55, 1.0, abs(v_edgeDist));
+  outColor = vec4(v_color.rgb, v_color.a * alpha);
+}`;
+
+const NODE_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_corner; // [-1..1]
+layout(location = 1) in vec2 a_pos;
+layout(location = 2) in float a_radiusPx;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in float a_shape;
+layout(location = 5) in float a_ring; // 0 none, 1 hub/shared, 2 highlighted, 3 selected
+
+uniform vec2 u_resolution;
+uniform vec2 u_cam;
+uniform float u_scale;
+
+out vec2 v_uv;
+out vec4 v_color;
+out float v_shape;
+out float v_ring;
+out float v_pxRadius;
+
+void main() {
+  vec2 screenCenter = (a_pos - u_cam) * u_scale + u_resolution * 0.5;
+  float pad = a_ring > 0.5 ? 4.0 : 2.0;
+  float extent = a_radiusPx + pad;
+  vec2 screenPos = screenCenter + a_corner * extent;
+  vec2 ndc = (screenPos / u_resolution) * 2.0 - 1.0;
+  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+  v_uv = a_corner * (extent / max(1.0, a_radiusPx));
+  v_color = a_color;
+  v_shape = a_shape;
+  v_ring = a_ring;
+  v_pxRadius = a_radiusPx;
+}`;
+
+const NODE_FS = `#version 300 es
+precision mediump float;
+in vec2 v_uv;
+in vec4 v_color;
+in float v_shape;
+in float v_ring;
+in float v_pxRadius;
+out vec4 outColor;
+
+// SDF shapes in normalized space (radius ~ 1.0)
+float sdPolygon(vec2 p, float sides, float r) {
+  float a = atan(p.x, p.y) + 3.14159265;
+  float seg = 6.2831853 / sides;
+  float d = cos(floor(0.5 + a / seg) * seg - a) * length(p);
+  return d - r;
+}
+
+float sdNode(vec2 p, int shape) {
+  if (shape == 1) { // square
+    vec2 d = abs(p) - vec2(0.84);
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+  }
+  if (shape == 2) { // diamond
+    return (abs(p.x) + abs(p.y)) * 0.7071 - 0.76;
+  }
+  if (shape == 3) { // hexagon
+    return sdPolygon(p, 6.0, 0.88);
+  }
+  if (shape == 4) { // triangle
+    return sdPolygon(vec2(p.x, p.y + 0.12), 3.0, 0.65);
+  }
+  if (shape == 5) { // pentagon
+    return sdPolygon(p, 5.0, 0.88);
+  }
+  if (shape == 6) { // ring
+    return abs(length(p) - 0.74) - 0.24;
+  }
+  if (shape == 7) { // wedge / rounded pill
+    vec2 d = abs(p) - vec2(0.95, 0.56);
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+  }
+  if (shape == 8) { // octagon
+    return sdPolygon(p, 8.0, 0.90);
+  }
+  return length(p) - 0.92; // circle
+}
+
+void main() {
+  int shp = int(v_shape + 0.5);
+  float d = sdNode(v_uv, shp);
+  float aa = max(0.06, 1.5 / max(2.0, v_pxRadius));
+  float fillAlpha = 1.0 - smoothstep(-aa, aa, d);
+
+  if (v_ring > 0.5) {
+    float ringDist = abs(length(v_uv) - 1.24) - (v_ring > 2.5 ? 0.16 : 0.10);
+    float ringAlpha = (1.0 - smoothstep(-aa, aa, ringDist)) * (v_ring > 2.5 ? 0.95 : 0.68);
+    vec3 ringCol = v_ring > 2.5 ? vec3(1.0, 0.98, 0.92) : mix(v_color.rgb, vec3(1.0), 0.45);
+    vec3 col = mix(ringCol, v_color.rgb, fillAlpha);
+    float outA = max(fillAlpha * v_color.a, ringAlpha);
+    if (outA < 0.01) discard;
+    outColor = vec4(col, outA);
+    return;
+  }
+
+  float a = fillAlpha * v_color.a;
+  if (a < 0.01) discard;
+  outColor = vec4(v_color.rgb, a);
+}`;
+
+function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram | null {
+  const compile = (type: number, src: string) => {
+    const sh = gl.createShader(type);
+    if (!sh) return null;
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.error('Shader error:', gl.getShaderInfoLog(sh));
+      gl.deleteShader(sh);
+      return null;
+    }
+    return sh;
+  };
+  const vs = compile(gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+  if (!vs || !fs) return null;
+  const prog = gl.createProgram()!;
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    console.error('Program link error:', gl.getProgramInfoLog(prog));
+    gl.deleteProgram(prog);
+    return null;
+  }
+  return prog;
+}
+
+// --- Component ----------------------------------------------------------------------------------
+
+export default function GraphView(props: GraphViewProps) {
+  const {
+    nodes,
+    edges,
+    deltaSignal,
+    lastDelta,
+    theme,
+    lod,
+    colorMode,
+    enabledGroups,
+    enabledEdgeLabels,
+    selectedId,
+    selectedEdge,
+    focusMode,
+    isolatedService,
+    collapsedServices,
+    hiddenServices,
+    impactResults,
+    diff,
+    highlightIds,
+    highlightPath,
+    expandedClusters,
+    onSelectNode,
+    onSelectEdge,
+    onExpandCluster,
+    onServicesUpdate,
+    onViewStats,
+    onReady,
+  } = props;
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const zoneCanvasRef = useRef<HTMLCanvasElement>(null);
+  const glCanvasRef = useRef<HTMLCanvasElement>(null);
+  const labelCanvasRef = useRef<HTMLCanvasElement>(null);
+
+  const workerRef = useRef<Worker | null>(null);
+  const viewRef = useRef<ViewResult | null>(null);
+  const viewSeqRef = useRef(0);
+  const completedSeqRef = useRef(0);
+  const uploadedSeqRef = useRef(0);
+  const renderedSeqRef = useRef(0);
+  const querySeqRef = useRef(1);
+  const pendingQueriesRef = useRef(new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>());
+
+  // Persistent node drag position overrides in world coordinates
+  const dragOverridesRef = useRef(new Map<string, { x: number; y: number }>());
+
+  // Camera state (never triggers React renders on pan/zoom!)
+  const camRef = useRef({ x: 0, y: 0, scale: 1, initialized: false });
+  const hoveredIdxRef = useRef<number>(-1);
+  const hoveredEdgeIdxRef = useRef<number>(-1);
+
+  // Derived O(1) lookup structures for styling
   const impactMap = useMemo(() => {
     const m = new Map<string, ImpactResult>();
-    if (impactResults) {
-      for (const r of impactResults) m.set(r.id, r);
-    }
+    if (impactResults) for (const r of impactResults) m.set(r.id, r);
     return m;
   }, [impactResults]);
 
   const diffSets = useMemo(() => {
     if (!diff) return null;
     return {
-      added: new Set(diff.addedNodes.map(n => n.id)),
-      changed: new Set(diff.changedNodes.map(c => c.id)),
+      added: new Set(diff.addedNodes.map((n) => n.id)),
+      changed: new Set(diff.changedNodes.map((c) => c.id)),
     };
   }, [diff]);
 
@@ -93,9 +400,11 @@ export default function GraphView({
   const stateRef = useRef({
     theme,
     lod,
+    colorMode,
     enabledGroups,
     enabledEdgeLabels,
     selectedId,
+    selectedEdge,
     focusMode,
     impactMap,
     diffSets,
@@ -103,13 +412,14 @@ export default function GraphView({
     pathEdgeSet,
     hasImpact: Boolean(impactResults),
   });
-
   stateRef.current = {
     theme,
     lod,
+    colorMode,
     enabledGroups,
     enabledEdgeLabels,
     selectedId,
+    selectedEdge,
     focusMode,
     impactMap,
     diffSets,
@@ -118,434 +428,1138 @@ export default function GraphView({
     hasImpact: Boolean(impactResults),
   };
 
-  const recomputeNeighbors = (activeId: string | null) => {
-    const graph = graphRef.current;
-    const next = new Set<string>();
-    if (activeId && graph && graph.hasNode(activeId)) {
-      next.add(activeId);
-      for (const n of graph.neighbors(activeId)) next.add(n);
-    }
-    activeNeighborsRef.current = next;
+  // Callbacks stored in refs to avoid reinitializing WebGL context
+  const callbacksRef = useRef({ onSelectNode, onSelectEdge, onExpandCluster, onServicesUpdate, onViewStats });
+  callbacksRef.current = { onSelectNode, onSelectEdge, onExpandCluster, onServicesUpdate, onViewStats };
+
+  // GPU + picking state refs
+  const glStateRef = useRef<{
+    gl: WebGL2RenderingContext;
+    nodeProg: WebGLProgram;
+    edgeProg: WebGLProgram;
+    nodeVao: WebGLVertexArrayObject;
+    edgeVao: WebGLVertexArrayObject;
+    nodePosBuf: WebGLBuffer;
+    nodeRadiusBuf: WebGLBuffer;
+    nodeColorBuf: WebGLBuffer;
+    nodeShapeBuf: WebGLBuffer;
+    nodeRingBuf: WebGLBuffer;
+    edgeP0Buf: WebGLBuffer;
+    edgeP1Buf: WebGLBuffer;
+    edgeColorBuf: WebGLBuffer;
+    edgeWidthBuf: WebGLBuffer;
+  } | null>(null);
+
+  // CPU arrays mirroring current rendered buffer
+  const renderDataRef = useRef<{
+    nodeCount: number;
+    edgeCount: number;
+    nodeRadiiWorld: Float32Array;
+    nodeVisible: Uint8Array;
+    neighborMask: Uint8Array;
+    pickGrid: Map<number, number[]>;
+    pickCell: number;
+    nodeIndexById: Map<string, number>;
+    nodePositions: Float32Array;
+    edgeColors: Float32Array;
+    edgeWidths: Float32Array;
+    edgeVisible: Uint8Array;
+  } | null>(null);
+
+  const rafPendingRef = useRef<number | null>(null);
+  const paintNeededRef = useRef(true);
+
+  const publishBenchmarkTelemetry = (frameMs = 0) => {
+    const view = viewRef.current;
+    const rd = renderDataRef.current;
+    (window as any).__weavexBenchmark = {
+      requestedGeneration: viewSeqRef.current,
+      completedGeneration: completedSeqRef.current,
+      uploadedGeneration: uploadedSeqRef.current,
+      renderedGeneration: renderedSeqRef.current,
+      activeLod: stateRef.current.lod,
+      colorMode: stateRef.current.colorMode,
+      sourceNodeCount: view?.stats.rawNodes ?? 0,
+      sourceEdgeCount: view?.stats.rawEdges ?? 0,
+      representedNodeCount: view ? view.nodes.count : 0,
+      representedEdgeCount: view?.stats.drawnEdges ?? 0,
+      renderedNodeCount: rd?.nodeCount ?? 0,
+      renderedEdgeCount: rd?.edgeCount ?? 0,
+      regionCount: view?.regions.length ?? 0,
+      workerViewMs: view?.stats.viewMs ?? 0,
+      workerLayoutMs: view?.stats.layoutMs ?? 0,
+      lastFrameMs: frameMs,
+      camera: { x: camRef.current.x, y: camRef.current.y, scale: camRef.current.scale },
+    };
   };
 
-  // Draw subtle borderless cluster halos synced to Sigma's camera transform
-  const drawHalos = () => {
-    const canvas = haloRef.current;
-    const sigma = sigmaRef.current;
-    if (!canvas || !sigma) return;
-    const rect = canvas.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(1, Math.floor(rect.width * dpr));
-    const h = Math.max(1, Math.floor(rect.height * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, rect.width, rect.height);
+  // --- Attribute Baking (only runs when view, selection, hover, filter, theme, or colorMode changes) ---
+  const rebuildGpuAttributes = () => {
+    const view = viewRef.current;
+    const glState = glStateRef.current;
+    if (!view || !glState) return;
 
-    const { enabledGroups: groups, theme: currentTheme, focusMode: isFocus } = stateRef.current;
-    if (isFocus) return;
+    const st = stateRef.current;
+    const { gl } = glState;
+    const V = view.nodes.count;
+    const E = view.edges.count;
 
-    const cameraRatio = sigma.getCamera().ratio;
-    for (const cluster of clustersRef.current) {
-      if (cluster.count < 2 || !groups.has(cluster.group)) continue;
-      const vp = sigma.graphToViewport({ x: cluster.x, y: cluster.y });
-      const edgeVp = sigma.graphToViewport({ x: cluster.x + cluster.radius, y: cluster.y });
-      const r = Math.max(20, Math.abs(edgeVp.x - vp.x));
-      if (vp.x + r < 0 || vp.x - r > rect.width || vp.y + r < 0 || vp.y - r > rect.height) continue;
-
-      const info = GROUP_COLORS[cluster.group] ?? GROUP_COLORS.structure;
-      const grad = ctx.createRadialGradient(vp.x, vp.y, r * 0.08, vp.x, vp.y, r);
-      const baseAlpha = currentTheme === 'dark' ? 0.11 : 0.08;
-      grad.addColorStop(0, info.glow.replace(/[\d.]+\)$/, `${baseAlpha})`));
-      grad.addColorStop(0.65, info.glow.replace(/[\d.]+\)$/, `${baseAlpha * 0.4})`));
-      grad.addColorStop(1, info.glow.replace(/[\d.]+\)$/, '0)'));
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(vp.x, vp.y, r, 0, Math.PI * 2);
-      ctx.fill();
-
-      if (cameraRatio > 0.25 && r > 42 && r < 460) {
-        ctx.font = '600 10.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = currentTheme === 'dark' ? 'rgba(226, 232, 240, 0.34)' : 'rgba(15, 23, 42, 0.34)';
-        ctx.fillText(cluster.label, vp.x, vp.y - r * 0.68);
+    // Preserve dragged coordinates seamlessly
+    const pos = view.nodes.positions;
+    const nodeIndexById = new Map<string, number>();
+    for (let i = 0; i < V; i++) {
+      const id = view.nodes.ids[i];
+      nodeIndexById.set(id, i);
+      const ov = dragOverridesRef.current.get(id);
+      if (ov) {
+        pos[i * 2] = ov.x;
+        pos[i * 2 + 1] = ov.y;
       }
     }
-  };
 
-  // Initialize Sigma + Graphology + Web Worker ONCE
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-
-    const graph = new Graph({ multi: false, allowSelfLoops: false, type: 'directed' });
-    graphRef.current = graph;
-
-    const sigma = new Sigma(graph, container, {
-      // Sigma paints hover labels on a white background in both themes.
-      defaultDrawNodeHover: (ctx, data, settings) =>
-        drawDiscNodeHover(ctx, data, { ...settings, labelColor: { color: '#0f172a' } }),
-      renderLabels: true,
-      renderEdgeLabels: false,
-      allowInvalidContainer: true,
-      labelDensity: 0.12,
-      labelGridCellSize: 130,
-      labelRenderedSizeThreshold: 4.5,
-      labelColor: { color: stateRef.current.theme === 'dark' ? '#e2e8f0' : '#0f172a' },
-      labelFont: '-apple-system, BlinkMacSystemFont, "Inter", sans-serif',
-      labelSize: 11.5,
-      zIndex: true,
-      defaultEdgeType: 'line',
-      nodeReducer: (id, data) => {
-        const res = { ...data };
-        const st = stateRef.current;
-        if (!st.enabledGroups.has(data.nodeGroup)) {
-          res.hidden = true;
-          return res;
-        }
-
-        // Diff overlay (O(1) Set lookup)
-        if (st.diffSets) {
-          if (st.diffSets.added.has(id)) {
-            res.color = '#10b981';
-            res.size = data.size * 1.3;
-            res.zIndex = 2;
-          } else if (st.diffSets.changed.has(id)) {
-            res.color = '#f59e0b';
-            res.size = data.size * 1.2;
-            res.zIndex = 2;
-          } else {
-            res.color = st.theme === 'dark' ? '#243044' : '#cbd5e1';
-            res.label = '';
-          }
-          return res;
-        }
-
-        // Assistant highlight overlay
-        if (st.highlightSet.size > 0 && st.highlightSet.has(id)) {
-          res.color = '#38bdf8';
-          res.size = data.size * 1.35;
-          res.highlighted = true;
-          res.forceLabel = true;
-          res.zIndex = 3;
-          return res;
-        }
-
-        // Impact blast radius overlay (O(1) Map lookup)
-        if (st.hasImpact && st.selectedId) {
-          if (id === st.selectedId) {
-            res.color = '#ef4444';
-            res.size = data.size * 1.5;
-            res.highlighted = true;
-            res.forceLabel = true;
-            res.zIndex = 3;
-            return res;
-          }
-          const hit = st.impactMap.get(id);
-          if (hit) {
-            res.color = hit.hops === 1 ? '#f97316' : hit.hops === 2 ? '#f59e0b' : '#eab308';
-            res.size = data.size * 1.22;
-            res.forceLabel = hit.hops <= 2;
-            res.zIndex = 2;
-            return res;
-          }
-          res.color = st.theme === 'dark' ? '#1e293b' : '#cbd5e1';
-          res.label = '';
-          return res;
-        }
-
-        // Selection / focus / hover highlighting (O(1) Set lookup)
-        const activeId = st.selectedId ?? hoveredRef.current;
-        if (activeId && activeNeighborsRef.current.size > 0) {
-          const isNeighbor = activeNeighborsRef.current.has(id);
-          if (st.focusMode && !isNeighbor) {
-            res.hidden = true;
-            return res;
-          }
-          if (!isNeighbor) {
-            res.color = st.theme === 'dark' ? '#243044' : '#cbd5e1';
-            res.label = '';
-          } else if (id === activeId) {
-            res.highlighted = true;
-            res.forceLabel = true;
-            res.size = data.size * 1.35;
-            res.zIndex = 3;
-          } else {
-            res.zIndex = 2;
-          }
-        }
-        return res;
-      },
-      edgeReducer: (edge, data) => {
-        const res = { ...data };
-        const st = stateRef.current;
-        if (st.enabledEdgeLabels) {
-          const labels: string[] = data.labels ?? [data.edgeLabel];
-          if (!labels.some(l => st.enabledEdgeLabels!.has(l))) {
-            res.hidden = true;
-            return res;
-          }
-        }
-
-        const [src, tgt] = graph.extremities(edge);
-        if (st.pathEdgeSet.size > 0 && st.pathEdgeSet.has(`${src}\0${tgt}`)) {
-          res.color = '#38bdf8';
-          res.size = 2.0;
-          res.zIndex = 3;
-          return res;
-        }
-
-        // In impact mode, highlight edges connecting impacted nodes and subdue unrelated background
-        if (st.hasImpact && st.selectedId) {
-          const sHit = src === st.selectedId || st.impactMap.has(src);
-          const tHit = tgt === st.selectedId || st.impactMap.has(tgt);
-          if (sHit && tHit) {
-            res.color = '#f97316';
-            res.size = 1.6;
-            res.zIndex = 2;
-          } else if (graph.size > 1500) {
-            res.hidden = true;
-          } else {
-            res.color = st.theme === 'dark' ? '#131a26' : '#e2e8f0';
-          }
-          return res;
-        }
-
-        const activeId = st.selectedId ?? hoveredRef.current;
-        if (activeId && activeNeighborsRef.current.size > 0) {
-          if (src === activeId || tgt === activeId) {
-            res.color = st.theme === 'dark' ? '#38bdf8' : '#0284c7';
-            res.size = 1.5;
-            res.zIndex = 2;
-          } else if (st.focusMode || graph.size > 2000) {
-            res.hidden = true;
-          } else {
-            res.color = st.theme === 'dark' ? '#131a26' : '#e2e8f0';
-          }
-        }
-        return res;
-      },
-    });
-    sigmaRef.current = sigma;
-
-    // Node dragging (connected edges follow in real time; position preserved!)
-    let draggedNode: string | null = null;
-    let isDragging = false;
-    let didDrag = false;
-
-    sigma.on('downNode', (e) => {
-      isDragging = true;
-      didDrag = false;
-      draggedNode = e.node;
-      sigma.getCamera().disable();
-    });
-
-    sigma.getMouseCaptor().on('mousemovebody', (e) => {
-      if (!isDragging || !draggedNode) return;
-      didDrag = true;
-      const pos = sigma.viewportToGraph(e);
-      graph.setNodeAttribute(draggedNode, 'x', pos.x);
-      graph.setNodeAttribute(draggedNode, 'y', pos.y);
-      positionsRef.current.set(draggedNode, { x: pos.x, y: pos.y });
-      e.preventSigmaDefault();
-      e.original.preventDefault();
-      e.original.stopPropagation();
-    });
-
-    sigma.getMouseCaptor().on('mouseup', () => {
-      if (isDragging) {
-        isDragging = false;
-        draggedNode = null;
-        sigma.getCamera().enable();
+    const activeId = st.selectedId ?? (hoveredIdxRef.current >= 0 && hoveredIdxRef.current < V ? view.nodes.ids[hoveredIdxRef.current] : null);
+    const activeIdx = activeId ? (nodeIndexById.get(activeId) ?? -1) : -1;
+    const neighborMask = new Uint8Array(V);
+    if (activeIdx >= 0) {
+      neighborMask[activeIdx] = 2;
+      for (let i = 0; i < E; i++) {
+        const s = view.edges.source[i];
+        const t = view.edges.target[i];
+        if (s === activeIdx) neighborMask[t] = 1;
+        else if (t === activeIdx) neighborMask[s] = 1;
       }
-    });
+    }
 
-    sigma.on('clickNode', ({ node }) => {
-      if (didDrag) return;
-      if (node.startsWith('cluster:') && onExpandCluster) {
-        onExpandCluster(node);
-        onSelectNode(null);
-        return;
-      }
-      onSelectNode(node);
-    });
+    const nodeVisible = new Uint8Array(V);
+    const nodeRadiiPx = new Float32Array(V);
+    const nodeRadiiWorld = new Float32Array(V);
+    const nodeColors = new Float32Array(V * 4);
+    const nodeShapes = new Float32Array(V);
+    const nodeRings = new Float32Array(V);
 
-    sigma.on('clickStage', () => {
-      if (!didDrag) onSelectNode(null);
-    });
+    const scale = camRef.current.scale;
+    const minPxRadius = st.lod === 'all' ? 3.0 : V > 2000 ? 3.4 : 4.2;
+    const maxPxRadius = st.lod === 'overview' ? 24 : 18;
 
-    sigma.on('enterNode', ({ node }) => {
-      hoveredRef.current = node;
-      if (!stateRef.current.selectedId) recomputeNeighbors(node);
-      container.style.cursor = 'pointer';
-      sigma.refresh();
-    });
+    for (let i = 0; i < V; i++) {
+      const id = view.nodes.ids[i];
+      const grp = view.groups[view.nodes.group[i]] ?? 'structure';
+      const typeName = view.types[view.nodes.type[i]] ?? 'file';
+      const regIdx = view.nodes.region[i];
+      const reg = regIdx >= 0 ? view.regions[regIdx] : null;
+      const flags = view.nodes.flags[i];
+      const isHub = (flags & NODE_FLAG_HUB) !== 0;
+      const isAnchor = (flags & NODE_FLAG_ANCHOR) !== 0;
+      const isShared = (flags & NODE_FLAG_SHARED) !== 0;
+      const members = view.nodes.members[i];
+      const deg = view.nodes.degree[i];
 
-    sigma.on('leaveNode', () => {
-      hoveredRef.current = null;
-      recomputeNeighbors(stateRef.current.selectedId);
-      container.style.cursor = 'grab';
-      sigma.refresh();
-    });
+      let hidden = !st.enabledGroups.has(grp);
+      if (st.focusMode && activeIdx >= 0 && neighborMask[i] === 0) hidden = true;
+      nodeVisible[i] = hidden ? 0 : 1;
 
-    sigma.on('afterRender', drawHalos);
-    const onResize = () => drawHalos();
-    window.addEventListener('resize', onResize);
+      // Crisp zoom-responsive screen radius (ensuring no node becomes invisible while preventing giant blobs)
+      let baseW = 4.0;
+      if (isHub) baseW = 7.5 + Math.min(9, Math.sqrt(Math.max(1, members)) * 0.45);
+      else if (typeName === 'application' || typeName === 'service') baseW = 9.5;
+      else if (typeName === 'database' || typeName === 'cache' || typeName === 'queue' || typeName === 'external_api' || typeName === 'ai_model') baseW = 7.0;
+      else if (typeName === 'route' || typeName === 'endpoint' || typeName === 'table' || typeName === 'collection' || typeName === 'page') baseW = 5.0;
+      else if (typeName === 'file' || typeName === 'component' || typeName === 'controller' || typeName === 'router') baseW = 4.4;
+      else baseW = 3.2;
+      baseW += Math.min(3.5, Math.sqrt(deg) * 0.35);
 
-    // Create dedicated Web Worker for layout + hierarchical LOD aggregation
-    const worker = new Worker(new URL('./graph.worker.ts', import.meta.url), { type: 'module' });
-    workerRef.current = worker;
-    worker.onmessage = (ev: MessageEvent<WorkerViewResult>) => {
-      const msg = ev.data;
-      if (msg.requestId !== requestSeqRef.current) return;
+      const zoomFactor = Math.pow(Math.max(0.25, Math.min(4.0, scale)), 0.38);
+      const pxRad = hidden ? 0 : Math.max(minPxRadius, Math.min(maxPxRadius, baseW * zoomFactor));
+      nodeRadiiPx[i] = pxRad;
+      nodeRadiiWorld[i] = pxRad / Math.max(0.01, scale);
 
-      const currentGraph = graphRef.current;
-      const currentSigma = sigmaRef.current;
-      if (!currentGraph || !currentSigma) return;
+      nodeShapes[i] = isHub ? SHAPE_INDEX.hexagon : (SHAPE_INDEX[typeName === 'application' || typeName === 'service' ? 'hexagon' : (GROUP_COLORS[grp] ? (grp === 'frontend' ? 'diamond' : grp === 'backend' ? 'hexagon' : grp === 'data' ? 'octagon' : grp === 'async' ? 'triangle' : grp === 'infra' ? 'pentagon' : grp === 'testing' ? 'ring' : grp === 'structure' ? 'square' : 'circle') : 'circle')] ?? 0);
 
-      const nextPos = new Map(msg.positions);
-      positionsRef.current = nextPos;
-      clustersRef.current = msg.clusters;
-
-      const currentTheme = stateRef.current.theme;
-      const degree = new Map<string, number>();
-      for (const e of msg.edges) {
-        degree.set(e.source, (degree.get(e.source) ?? 0) + e.count);
-        degree.set(e.target, (degree.get(e.target) ?? 0) + e.count);
+      // Node fill color from active ColorMode + active overlays
+      let hex = GROUP_COLORS[grp]?.[st.theme] ?? '#60a5fa';
+      if (st.colorMode === 'service') {
+        if (isShared || reg?.id === SHARED_REGION) {
+          hex = SHARED_NODE_COLOR[st.theme];
+        } else if (reg && reg.hue >= 0) {
+          hex = serviceColors(reg.hue, st.theme).accent;
+        }
+      } else if (st.colorMode === 'subsystem') {
+        hex = subsystemColor(view.nodes.section[i] >= 0 ? view.nodes.section[i] : regIdx, st.theme);
+      } else if (st.colorMode === 'impact') {
+        hex = IMPACT_SURFACE_COLORS[st.theme][view.nodes.impactClass[i]] ?? hex;
       }
 
-      // Incremental Graphology reconciliation (keeps camera + unchanged nodes smooth!)
-      const nextNodeIds = new Set(msg.nodes.map(n => n.id));
-      for (const oldId of currentGraph.nodes()) {
-        if (!nextNodeIds.has(oldId)) currentGraph.dropNode(oldId);
-      }
-      const visibleCount = msg.nodes.length;
-      for (const node of msg.nodes) {
-        const pos = nextPos.get(node.id) ?? { x: 0, y: 0 };
-        const attrs = {
-          x: pos.x,
-          y: pos.y,
-          size: sizeForNode(node, degree.get(node.id) ?? 0, visibleCount),
-          label: node.name || node.id,
-          color: colorForNode(node, currentTheme),
-          nodeType: node.type,
-          nodeGroup: groupForNode(node),
-        };
-        if (currentGraph.hasNode(node.id)) {
-          currentGraph.mergeNodeAttributes(node.id, attrs);
+      let alpha = 0.96;
+      let ring = isShared || isHub || isAnchor ? 1 : 0;
+
+      if (st.diffSets) {
+        if (st.diffSets.added.has(id)) {
+          hex = '#10b981'; ring = 2; nodeRadiiPx[i] *= 1.28;
+        } else if (st.diffSets.changed.has(id)) {
+          hex = '#f59e0b'; ring = 2; nodeRadiiPx[i] *= 1.18;
         } else {
-          currentGraph.addNode(node.id, attrs);
+          hex = st.theme === 'dark' ? '#1e293b' : '#cbd5e1'; alpha = 0.35; ring = 0;
+        }
+      } else if (st.highlightSet.size > 0) {
+        if (st.highlightSet.has(id)) {
+          hex = '#38bdf8'; ring = 3; nodeRadiiPx[i] *= 1.3;
+        } else {
+          alpha = 0.25;
+        }
+      } else if (st.hasImpact && st.selectedId) {
+        const hops = view.nodes.impactHops[i];
+        if (id === st.selectedId) {
+          hex = impactStyle('selected', st.theme).color; ring = 3; nodeRadiiPx[i] *= 1.45;
+        } else if (hops < 255) {
+          const cat = view.nodes.impactCategory[i];
+          const tier = cat === 1 ? 'test' : cat === 2 ? 'support' : hops <= 1 ? 'direct' : hops <= 2 ? 'near' : 'far';
+          hex = impactStyle(tier, st.theme).color;
+          ring = 2;
+          nodeRadiiPx[i] *= 1.22;
+        } else {
+          hex = st.theme === 'dark' ? '#1e293b' : '#cbd5e1';
+          alpha = 0.22;
+          ring = 0;
+        }
+      } else if (activeIdx >= 0) {
+        if (i === activeIdx) {
+          ring = 3; nodeRadiiPx[i] *= 1.35;
+        } else if (neighborMask[i] > 0) {
+          ring = 2; nodeRadiiPx[i] *= 1.12;
+        } else {
+          alpha = 0.22;
+          ring = 0;
         }
       }
 
-      currentGraph.clearEdges();
-      const totalEdges = msg.edges.length;
-      for (const e of msg.edges as BundledEdge[]) {
-        if (!currentGraph.hasNode(e.source) || !currentGraph.hasNode(e.target)) continue;
-        currentGraph.addEdge(e.source, e.target, {
-          label: e.count > 1 ? `${e.labels.slice(0, 2).join(', ')} (${e.count})` : e.primaryLabel,
-          edgeLabel: e.primaryLabel,
-          labels: e.labels,
-          count: e.count,
-          color: edgeColor(e.primaryLabel, currentTheme, totalEdges),
-          size: e.isAggregate
-            ? Math.min(2.2, 0.5 + Math.log2(e.count + 1) * 0.32)
-            : (e.primaryLabel === 'contains' || e.primaryLabel === 'belongs_to' ? 0.45 : 0.75),
-        });
+      if ((flags & NODE_FLAG_NON_PRODUCTION) !== 0 && !st.hasImpact && activeIdx < 0) {
+        alpha *= 0.72;
       }
 
-      recomputeNeighbors(stateRef.current.selectedId ?? hoveredRef.current);
-      onViewStats?.({ visibleNodes: msg.nodes.length, visibleEdges: msg.edges.length });
-      currentSigma.refresh();
-      drawHalos();
+      const [r, g, b] = rgbArrayFromHex(hex);
+      nodeColors[i * 4] = r;
+      nodeColors[i * 4 + 1] = g;
+      nodeColors[i * 4 + 2] = b;
+      nodeColors[i * 4 + 3] = hidden ? 0 : alpha;
+      nodeRings[i] = hidden ? 0 : ring;
+    }
+
+    // Build edge attributes
+    const edgeP0 = new Float32Array(E * 2);
+    const edgeP1 = new Float32Array(E * 2);
+    const edgeColors = new Float32Array(E * 4);
+    const edgeWidths = new Float32Array(E);
+    const edgeVisible = new Uint8Array(E);
+
+    const hoveredEdge = hoveredEdgeIdxRef.current;
+    const selEdge = st.selectedEdge;
+
+    for (let i = 0; i < E; i++) {
+      const s = view.edges.source[i];
+      const t = view.edges.target[i];
+      edgeP0[i * 2] = pos[s * 2];
+      edgeP0[i * 2 + 1] = pos[s * 2 + 1];
+      edgeP1[i * 2] = pos[t * 2];
+      edgeP1[i * 2 + 1] = pos[t * 2 + 1];
+
+      let visible = nodeVisible[s] === 1 && nodeVisible[t] === 1;
+      if (visible && st.enabledEdgeLabels) {
+        const ptr0 = view.edges.labelPtr[i];
+        const ptr1 = view.edges.labelPtr[i + 1];
+        let anyMatch = false;
+        for (let k = ptr0; k < ptr1; k++) {
+          if (st.enabledEdgeLabels.has(view.labels[view.edges.labelIndex[k]])) {
+            anyMatch = true;
+            break;
+          }
+        }
+        if (!anyMatch) visible = false;
+      }
+
+      edgeVisible[i] = visible ? 1 : 0;
+      const primaryLbl = view.labels[view.edges.primary[i]] ?? 'calls';
+      const cnt = view.edges.total[i];
+      const eFlags = view.edges.flags[i];
+      const isAgg = (eFlags & EDGE_FLAG_AGGREGATE) !== 0;
+      const isStruct = (eFlags & EDGE_FLAG_STRUCTURAL) !== 0;
+
+      let hex = edgeColor(primaryLbl, st.theme, E);
+      let width = isAgg ? Math.min(3.2, 1.1 + Math.log2(cnt + 1) * 0.42) : (isStruct ? 0.85 : 1.15);
+      let alpha = E > 4000 ? (isStruct ? 0.28 : 0.48) : (isAgg ? 0.78 : 0.68);
+
+      const sId = view.nodes.ids[s];
+      const tId = view.nodes.ids[t];
+      const isSelEdge = (selEdge && selEdge.source === sId && selEdge.target === tId) || i === hoveredEdge;
+
+      if (isSelEdge) {
+        hex = '#38bdf8'; width = Math.max(2.6, width * 1.6); alpha = 0.96;
+      } else if (st.pathEdgeSet.size > 0 && st.pathEdgeSet.has(`${sId}\0${tId}`)) {
+        hex = '#38bdf8'; width = 2.6; alpha = 0.96;
+      } else if (st.hasImpact && st.selectedId) {
+        if (view.edges.impact[i] > 0 || view.nodes.impactHops[s] < 255 && view.nodes.impactHops[t] < 255) {
+          hex = '#f97316'; width = Math.max(1.8, width); alpha = 0.88;
+        } else {
+          alpha = E > 2500 ? 0.0 : 0.08;
+        }
+      } else if (activeIdx >= 0) {
+        if (s === activeIdx || t === activeIdx) {
+          hex = st.theme === 'dark' ? '#38bdf8' : '#0284c7';
+          width = Math.max(1.8, width * 1.25);
+          alpha = 0.92;
+        } else {
+          alpha = st.focusMode || E > 2500 ? 0.0 : 0.1;
+        }
+      }
+
+      if (!visible || alpha <= 0.005) {
+        edgeVisible[i] = 0;
+        alpha = 0;
+      }
+
+      const [r, g, b] = rgbArrayFromHex(hex);
+      edgeColors[i * 4] = r;
+      edgeColors[i * 4 + 1] = g;
+      edgeColors[i * 4 + 2] = b;
+      edgeColors[i * 4 + 3] = alpha;
+      edgeWidths[i] = width;
+    }
+
+    // Spatial uniform grid for O(1) hover & click picking
+    const pickCell = Math.max(24, (view.bounds.maxX - view.bounds.minX) / 80);
+    const pickGrid = new Map<number, number[]>();
+    for (let i = 0; i < V; i++) {
+      if (!nodeVisible[i]) continue;
+      const cx = Math.floor(pos[i * 2] / pickCell);
+      const cy = Math.floor(pos[i * 2 + 1] / pickCell);
+      const key = (cx + 32768) * 65536 + (cy + 32768);
+      let list = pickGrid.get(key);
+      if (!list) pickGrid.set(key, list = []);
+      list.push(i);
+    }
+
+    // Upload buffers directly to WebGL2 (contiguous TypedArrays)
+    const upload = (buf: WebGLBuffer, data: Float32Array) => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    };
+    upload(glState.nodePosBuf, pos);
+    upload(glState.nodeRadiusBuf, nodeRadiiPx);
+    upload(glState.nodeColorBuf, nodeColors);
+    upload(glState.nodeShapeBuf, nodeShapes);
+    upload(glState.nodeRingBuf, nodeRings);
+
+    upload(glState.edgeP0Buf, edgeP0);
+    upload(glState.edgeP1Buf, edgeP1);
+    upload(glState.edgeColorBuf, edgeColors);
+    upload(glState.edgeWidthBuf, edgeWidths);
+
+    renderDataRef.current = {
+      nodeCount: V,
+      edgeCount: E,
+      nodeRadiiWorld,
+      nodeVisible,
+      neighborMask,
+      pickGrid,
+      pickCell,
+      nodeIndexById,
+      nodePositions: pos,
+      edgeColors,
+      edgeWidths,
+      edgeVisible,
     };
 
+    uploadedSeqRef.current = completedSeqRef.current;
+    paintNeededRef.current = true;
+    schedulePaint();
+  };
+
+  // --- Frame Painting (Zones -> WebGL2 Edges & Nodes -> Collision-Free Labels) ---
+  const paintFrame = () => {
+    rafPendingRef.current = null;
+    const t0 = performance.now();
+    const glState = glStateRef.current;
+    const view = viewRef.current;
+    const rd = renderDataRef.current;
+    const stage = stageRef.current;
+    if (!glState || !view || !rd || !stage) return;
+
+    const rect = stage.getBoundingClientRect();
+    const w = Math.max(1, Math.floor(rect.width));
+    const h = Math.max(1, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cam = camRef.current;
+    const st = stateRef.current;
+
+    // 1. Paint soft, borderless organic service territory contours (Layer 1)
+    const zoneCanvas = zoneCanvasRef.current;
+    if (zoneCanvas) {
+      if (zoneCanvas.width !== Math.floor(w * dpr) || zoneCanvas.height !== Math.floor(h * dpr)) {
+        zoneCanvas.width = Math.floor(w * dpr);
+        zoneCanvas.height = Math.floor(h * dpr);
+      }
+      const zctx = zoneCanvas.getContext('2d');
+      if (zctx) {
+        zctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        zctx.clearRect(0, 0, w, h);
+
+        if (!st.focusMode) {
+          zctx.save();
+          zctx.translate(w * 0.5, h * 0.5);
+          zctx.scale(cam.scale, cam.scale);
+          zctx.translate(-cam.x, -cam.y);
+
+          const isDark = st.theme === 'dark';
+          for (const reg of view.regions) {
+            if (reg.hidden || reg.visibleNodes === 0 || reg.kind === 'packages' || reg.kind === 'structure') continue;
+            // Viewport cull at region level
+            const sx0 = (reg.minX - cam.x) * cam.scale + w * 0.5;
+            const sx1 = (reg.maxX - cam.x) * cam.scale + w * 0.5;
+            const sy0 = (reg.minY - cam.y) * cam.scale + h * 0.5;
+            const sy1 = (reg.maxY - cam.y) * cam.scale + h * 0.5;
+            if (sx1 < 0 || sx0 > w || sy1 < 0 || sy0 > h) continue;
+
+            const hueHex = reg.hue >= 0 ? serviceColors(reg.hue, st.theme).accent : (isDark ? '#64748b' : '#94a3b8');
+            const [r, g, b] = hexToRgb01(hueHex).map((x) => Math.round(x * 255));
+            const baseOpacity = reg.selected || reg.isolated ? (isDark ? 0.12 : 0.14) : (isDark ? 0.055 : 0.065);
+
+            for (const lvl of reg.levels) {
+              zctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${(baseOpacity * lvl.alpha).toFixed(4)})`;
+              for (const loop of lvl.loops) {
+                if (loop.length < 6) continue;
+                zctx.beginPath();
+                zctx.moveTo(reg.x + loop[0], reg.y + loop[1]);
+                for (let k = 2; k < loop.length; k += 2) {
+                  zctx.lineTo(reg.x + loop[k], reg.y + loop[k + 1]);
+                }
+                zctx.closePath();
+                zctx.fill();
+              }
+            }
+          }
+          zctx.restore();
+        }
+      }
+    }
+
+    // 2. Paint WebGL2 Edges & SDF Nodes cleanly in TWO instanced GPU draw calls (Layer 2 & 3)
+    const { gl, nodeProg, edgeProg, nodeVao, edgeVao } = glState;
+    const glCanvas = glCanvasRef.current!;
+    const pxW = Math.floor(w * dpr);
+    const pxH = Math.floor(h * dpr);
+    if (glCanvas.width !== pxW || glCanvas.height !== pxH) {
+      glCanvas.width = pxW;
+      glCanvas.height = pxH;
+    }
+    gl.viewport(0, 0, pxW, pxH);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    if (rd.edgeCount > 0) {
+      gl.useProgram(edgeProg);
+      gl.uniform2f(gl.getUniformLocation(edgeProg, 'u_resolution'), w, h);
+      gl.uniform2f(gl.getUniformLocation(edgeProg, 'u_cam'), cam.x, cam.y);
+      gl.uniform1f(gl.getUniformLocation(edgeProg, 'u_scale'), cam.scale);
+      gl.bindVertexArray(edgeVao);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, rd.edgeCount);
+    }
+
+    if (rd.nodeCount > 0) {
+      gl.useProgram(nodeProg);
+      gl.uniform2f(gl.getUniformLocation(nodeProg, 'u_resolution'), w, h);
+      gl.uniform2f(gl.getUniformLocation(nodeProg, 'u_cam'), cam.x, cam.y);
+      gl.uniform1f(gl.getUniformLocation(nodeProg, 'u_scale'), cam.scale);
+      gl.bindVertexArray(nodeVao);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, rd.nodeCount);
+    }
+
+    // 3. Collision-free Screen-Space Labels Canvas (Service headers + Key Node Labels)
+    const labelCanvas = labelCanvasRef.current;
+    if (labelCanvas) {
+      if (labelCanvas.width !== pxW || labelCanvas.height !== pxH) {
+        labelCanvas.width = pxW;
+        labelCanvas.height = pxH;
+      }
+      const lctx = labelCanvas.getContext('2d');
+      if (lctx) {
+        lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        lctx.clearRect(0, 0, w, h);
+
+        // Simple 24x24 screen-space collision grid
+        const cell = 24;
+        const cols = Math.ceil(w / cell) + 2;
+        const rows = Math.ceil(h / cell) + 2;
+        const occ = new Uint8Array(cols * rows);
+        const canPlace = (x0: number, y0: number, bw: number, bh: number): boolean => {
+          if (x0 < 8 || y0 < 56 || x0 + bw > w - 8 || y0 + bh > h - 48) return false;
+          const c0 = Math.max(0, Math.floor(x0 / cell));
+          const c1 = Math.min(cols - 1, Math.floor((x0 + bw) / cell));
+          const r0 = Math.max(0, Math.floor(y0 / cell));
+          const r1 = Math.min(rows - 1, Math.floor((y0 + bh) / cell));
+          for (let r = r0; r <= r1; r++) {
+            for (let c = c0; c <= c1; c++) if (occ[r * cols + c]) return false;
+          }
+          for (let r = r0; r <= r1; r++) {
+            for (let c = c0; c <= c1; c++) occ[r * cols + c] = 1;
+          }
+          return true;
+        };
+
+        const isDark = st.theme === 'dark';
+        const pillBg = isDark ? 'rgba(13, 19, 31, 0.86)' : 'rgba(255, 255, 255, 0.90)';
+        const textCol = isDark ? '#e2e8f0' : '#0f172a';
+        const mutedCol = isDark ? '#94a3b8' : '#64748b';
+
+        const drawPill = (sx: number, sy: number, text: string, accent: string | null, subtext?: string | null, force = false): void => {
+          lctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+          const tw = lctx.measureText(text).width;
+          let sw = 0;
+          if (subtext) {
+            lctx.font = '500 10px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+            sw = lctx.measureText(subtext).width;
+          }
+          const bw = Math.max(tw, sw) + (accent ? 22 : 14);
+          const bh = subtext ? 34 : 20;
+          const bx = sx - bw * 0.5;
+          const by = sy - bh * 0.5;
+          if (!force && !canPlace(bx, by, bw, bh)) return;
+          if (force) canPlace(bx, by, bw, bh); // reserve slot anyway
+
+          lctx.fillStyle = pillBg;
+          lctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.22)' : 'rgba(15, 23, 42, 0.14)';
+          lctx.lineWidth = 1;
+          lctx.beginPath();
+          lctx.roundRect(bx, by, bw, bh, 6);
+          lctx.fill();
+          lctx.stroke();
+
+          const textX = accent ? bx + 16 : bx + 7;
+          if (accent) {
+            lctx.fillStyle = accent;
+            lctx.beginPath();
+            lctx.arc(bx + 9, subtext ? by + 11 : by + bh * 0.5, 3.2, 0, Math.PI * 2);
+            lctx.fill();
+          }
+          lctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+          lctx.fillStyle = textCol;
+          lctx.textAlign = 'left';
+          lctx.textBaseline = 'middle';
+          lctx.fillText(text, textX, subtext ? by + 11 : by + bh * 0.5);
+          if (subtext) {
+            lctx.font = '500 10px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+            lctx.fillStyle = mutedCol;
+            lctx.fillText(subtext, textX, by + 25);
+          }
+        };
+
+        // Priority 1: Active hovered / selected node label
+        const hovered = hoveredIdxRef.current;
+        if (hovered >= 0 && hovered < rd.nodeCount && rd.nodeVisible[hovered]) {
+          const sx = (rd.nodePositions[hovered * 2] - cam.x) * cam.scale + w * 0.5;
+          const sy = (rd.nodePositions[hovered * 2 + 1] - cam.y) * cam.scale + h * 0.5 - 16;
+          drawPill(sx, sy, view.nodes.names[hovered], '#38bdf8', view.types[view.nodes.type[hovered]], true);
+        }
+        if (st.selectedId) {
+          const sIdx = rd.nodeIndexById.get(st.selectedId);
+          if (sIdx !== undefined && sIdx !== hovered && rd.nodeVisible[sIdx]) {
+            const sx = (rd.nodePositions[sIdx * 2] - cam.x) * cam.scale + w * 0.5;
+            const sy = (rd.nodePositions[sIdx * 2 + 1] - cam.y) * cam.scale + h * 0.5 - 18;
+            drawPill(sx, sy, view.nodes.names[sIdx], '#ef4444', view.types[view.nodes.type[sIdx]], true);
+          }
+        }
+
+        // Priority 2: Service territory headers (prioritizing selected / isolated / larger apps)
+        if (!st.focusMode) {
+          const orderedRegions = [...view.regions]
+            .filter((r) => !r.hidden && r.visibleNodes > 0 && r.kind === 'service')
+            .sort((a, b) => (b.selected ? 1 : 0) - (a.selected ? 1 : 0) || (b.isolated ? 1 : 0) - (a.isolated ? 1 : 0) || b.nodeCount - a.nodeCount);
+          for (const reg of orderedRegions) {
+            const sx = (reg.x - cam.x) * cam.scale + w * 0.5;
+            const sy = (reg.minY - cam.y) * cam.scale + h * 0.5 - 12;
+            const clampY = Math.max(68, Math.min(h - 68, sy < 68 ? (reg.y - cam.y) * cam.scale + h * 0.5 - Math.min(60, reg.radius * cam.scale * 0.72) : sy));
+            const accent = reg.hue >= 0 ? serviceColors(reg.hue, st.theme).accent : '#60a5fa';
+            const sub = `${reg.tech ? `${reg.tech} · ` : ''}${reg.nodeCount} nodes`;
+            drawPill(sx, clampY, reg.name.toUpperCase(), accent, sub, reg.selected || reg.isolated);
+          }
+        }
+
+        // Priority 3: Important hubs, impacted nodes, and visible labels inside current viewport
+        const labelCands: Array<{ idx: number; score: number }> = [];
+        const maxLabels = st.lod === 'overview' ? 80 : st.lod === 'architecture' ? 110 : 75;
+        for (let i = 0; i < rd.nodeCount; i++) {
+          if (!rd.nodeVisible[i]) continue;
+          const x = rd.nodePositions[i * 2];
+          const y = rd.nodePositions[i * 2 + 1];
+          const sx = (x - cam.x) * cam.scale + w * 0.5;
+          const sy = (y - cam.y) * cam.scale + h * 0.5;
+          if (sx < 16 || sx > w - 16 || sy < 56 || sy > h - 48) continue;
+          const flags = view.nodes.flags[i];
+          const isImpacted = st.hasImpact && view.nodes.impactHops[i] < 255;
+          const isHi = st.highlightSet.has(view.nodes.ids[i]);
+          if (st.hasImpact && !isImpacted && !isHi && view.nodes.ids[i] !== st.selectedId) continue;
+          const hasFocusHighlight = Boolean(st.selectedId) || (hovered >= 0 && hovered < rd.nodeCount);
+          if (!st.hasImpact && hasFocusHighlight && rd.neighborMask[i] === 0 && !isHi) continue;
+          const isHub = (flags & NODE_FLAG_HUB) !== 0;
+          const isAnchor = (flags & NODE_FLAG_ANCHOR) !== 0;
+          if (st.lod === 'all' && !isImpacted && !isHi && !isAnchor && view.nodes.degree[i] < 3 && cam.scale < 1.2) {
+            continue;
+          }
+          const score = (isHi ? 1e5 : 0) + (isImpacted ? 5e4 - view.nodes.impactHops[i] * 100 : 0) +
+            (isHub ? 2000 : 0) + (isAnchor ? 1000 : 0) + view.nodes.degree[i];
+          labelCands.push({ idx: i, score });
+        }
+        labelCands.sort((a, b) => b.score - a.score);
+
+        let drawnLabels = 0;
+        lctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+        lctx.textAlign = 'center';
+        lctx.textBaseline = 'top';
+        for (const cand of labelCands) {
+          if (drawnLabels >= maxLabels) break;
+          const idx = cand.idx;
+          const text = view.nodes.names[idx];
+          if (!text) continue;
+          const sx = (rd.nodePositions[idx * 2] - cam.x) * cam.scale + w * 0.5;
+          const sy = (rd.nodePositions[idx * 2 + 1] - cam.y) * cam.scale + h * 0.5 + 8;
+          const tw = Math.min(180, lctx.measureText(text).width) + 8;
+          if (!canPlace(sx - tw * 0.5, sy, tw, 16)) continue;
+          lctx.fillStyle = isDark ? 'rgba(11, 15, 23, 0.72)' : 'rgba(244, 246, 250, 0.78)';
+          lctx.fillRect(sx - tw * 0.5, sy - 1, tw, 15);
+          lctx.fillStyle = isDark ? '#cbd5e1' : '#1e293b';
+          lctx.fillText(text.length > 28 ? `${text.slice(0, 26)}…` : text, sx, sy);
+          drawnLabels++;
+        }
+      }
+    }
+
+    paintNeededRef.current = false;
+    renderedSeqRef.current = uploadedSeqRef.current;
+    publishBenchmarkTelemetry(Math.round((performance.now() - t0) * 100) / 100);
+  };
+
+  const schedulePaint = () => {
+    paintNeededRef.current = true;
+    if (rafPendingRef.current !== null) return;
+    rafPendingRef.current = requestAnimationFrame(paintFrame);
+  };
+
+  const fitBounds = (b: { minX: number; minY: number; maxX: number; maxY: number }) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const leftPad = rect.width > 960 ? 290 : 48;
+    const rightPad = rect.width > 960 ? 356 : 48;
+    const topPad = 76;
+    const bottomPad = 68;
+    const bw = Math.max(40, b.maxX - b.minX);
+    const bh = Math.max(40, b.maxY - b.minY);
+    const usableW = Math.max(200, rect.width - leftPad - rightPad);
+    const usableH = Math.max(200, rect.height - topPad - bottomPad);
+    const scale = Math.max(0.05, Math.min(2.2, Math.min(usableW / bw, usableH / bh) * 0.88));
+    // Shift camera slightly so graph center lands centered in the clear corridor between drawers
+    const clearCenterX = leftPad + usableW * 0.5;
+    const shiftWorldX = (rect.width * 0.5 - clearCenterX) / scale;
+    const clearCenterY = topPad + usableH * 0.5;
+    const shiftWorldY = (rect.height * 0.5 - clearCenterY) / scale;
+    camRef.current = {
+      x: (b.minX + b.maxX) * 0.5 + shiftWorldX,
+      y: (b.minY + b.maxY) * 0.5 + shiftWorldY,
+      scale,
+      initialized: true,
+    };
+    rebuildGpuAttributes();
+  };
+
+  // --- Dispatch Worker Requests -------------------------------------------------------------------
+
+  const dispatchViewRequest = (resetLayout = false) => {
+    const worker = workerRef.current;
+    if (!worker || nodes.length === 0) return;
+    const seq = ++viewSeqRef.current;
+    if (resetLayout) dragOverridesRef.current.clear();
+
+    const impactPayload = impactResults && selectedId
+      ? {
+          selected: selectedId,
+          hits: impactResults.map((r) => [
+            r.id,
+            r.hops,
+            r.isTest || r.context?.category === 'test' || r.context?.category === 'fixture' || r.context?.category === 'mock'
+              ? 1
+              : (r.context && r.context.category !== 'production' ? 2 : 0),
+          ] as ImpactHit),
+          pairs: impactResults.flatMap((r) => {
+            const out: string[] = [];
+            for (let k = 0; k + 1 < r.path.length; k++) out.push(r.path[k], r.path[k + 1]);
+            return out;
+          }),
+        }
+      : null;
+
+    worker.postMessage({
+      kind: 'view',
+      seq,
+      lod,
+      collapsed: collapsedServices,
+      hidden: hiddenServices,
+      isolated: isolatedService,
+      expanded: expandedClusters,
+      force: selectedId ? [selectedId] : [],
+      selected: selectedId,
+      impact: impactPayload,
+      resetLayout,
+    });
+    publishBenchmarkTelemetry();
+  };
+
+  // Initialize WebGL2 + Web Worker ONCE
+  useEffect(() => {
+    const glCanvas = glCanvasRef.current;
+    const stage = stageRef.current;
+    if (!glCanvas || !stage) return;
+
+    const gl = glCanvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true });
+    if (!gl) return;
+
+    const nodeProg = compileProgram(gl, NODE_VS, NODE_FS);
+    const edgeProg = compileProgram(gl, EDGE_VS, EDGE_FS);
+    if (!nodeProg || !edgeProg) return;
+
+    // Shared unit quad (-1..1 for nodes, 0..1 x -1..1 for edges)
+    const nodeCorner = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
+    const edgeQuad = new Float32Array([0, -1, 1, -1, 0, 1, 0, 1, 1, -1, 1, 1]);
+
+    const nodeVao = gl.createVertexArray()!;
+    gl.bindVertexArray(nodeVao);
+    const nqBuf = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, nqBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, nodeCorner, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    const makeInstBuf = (loc: number, comps: number) => {
+      const b = gl.createBuffer()!;
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, comps, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribDivisor(loc, 1);
+      return b;
+    };
+    const nodePosBuf = makeInstBuf(1, 2);
+    const nodeRadiusBuf = makeInstBuf(2, 1);
+    const nodeColorBuf = makeInstBuf(3, 4);
+    const nodeShapeBuf = makeInstBuf(4, 1);
+    const nodeRingBuf = makeInstBuf(5, 1);
+
+    const edgeVao = gl.createVertexArray()!;
+    gl.bindVertexArray(edgeVao);
+    const eqBuf = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, eqBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, edgeQuad, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    const edgeP0Buf = makeInstBuf(1, 2);
+    const edgeP1Buf = makeInstBuf(2, 2);
+    const edgeColorBuf = makeInstBuf(3, 4);
+    const edgeWidthBuf = makeInstBuf(4, 1);
+
+    glStateRef.current = {
+      gl, nodeProg, edgeProg, nodeVao, edgeVao,
+      nodePosBuf, nodeRadiusBuf, nodeColorBuf, nodeShapeBuf, nodeRingBuf,
+      edgeP0Buf, edgeP1Buf, edgeColorBuf, edgeWidthBuf,
+    };
+
+    // Start authoritative Web Worker
+    const worker = new Worker(new URL('./graph.worker.ts', import.meta.url), { type: 'module' });
+    workerRef.current = worker;
+
+    worker.onmessage = (ev: MessageEvent<WorkerResponse>) => {
+      const msg = ev.data;
+      if (msg.kind === 'error') {
+        const p = pendingQueriesRef.current.get(msg.seq);
+        if (p) { pendingQueriesRef.current.delete(msg.seq); p.reject(new Error(msg.message)); }
+        return;
+      }
+      if (msg.kind !== 'view') {
+        const p = pendingQueriesRef.current.get(msg.seq);
+        if (p) { pendingQueriesRef.current.delete(msg.seq); p.resolve(msg); }
+        return;
+      }
+
+      if (msg.seq < completedSeqRef.current) return;
+      completedSeqRef.current = msg.seq;
+      viewRef.current = msg;
+
+      if (!camRef.current.initialized) {
+        fitBounds(msg.bounds);
+      } else {
+        rebuildGpuAttributes();
+      }
+
+      callbacksRef.current.onServicesUpdate?.(msg.services, msg.regions);
+      callbacksRef.current.onViewStats?.({
+        visibleNodes: msg.nodes.count,
+        visibleEdges: msg.edges.count,
+        representedNodes: msg.stats.rawNodes,
+        representedEdges: msg.stats.drawnEdges,
+        rawNodes: msg.stats.rawNodes,
+        rawEdges: msg.stats.rawEdges,
+        layoutMs: msg.stats.layoutMs,
+        viewMs: msg.stats.viewMs,
+        seq: msg.seq,
+      });
+    };
+
+    // Expose Worker RPC + Camera API
+    const sendQuery = <T,>(payload: Record<string, unknown>): Promise<T> =>
+      new Promise((resolve, reject) => {
+        const seq = ++querySeqRef.current;
+        pendingQueriesRef.current.set(seq, { resolve, reject });
+        worker.postMessage({ ...payload, seq });
+      });
+
     onReady?.({
-      fit: () => sigma.getCamera().animatedReset({ duration: 280 }),
-      zoomIn: () => sigma.getCamera().animatedZoom({ duration: 180 }),
-      zoomOut: () => sigma.getCamera().animatedUnzoom({ duration: 180 }),
+      fit: () => { if (viewRef.current) fitBounds(viewRef.current.bounds); },
+      zoomIn: () => {
+        camRef.current.scale = Math.min(12, camRef.current.scale * 1.32);
+        rebuildGpuAttributes();
+      },
+      zoomOut: () => {
+        camRef.current.scale = Math.max(0.03, camRef.current.scale / 1.32);
+        rebuildGpuAttributes();
+      },
       focusNode: (id: string) => {
-        if (!graph.hasNode(id)) return;
-        const pos = sigma.getNodeDisplayData(id);
-        if (pos) sigma.getCamera().animate({ x: pos.x, y: pos.y, ratio: 0.28 }, { duration: 300 });
+        const rd = renderDataRef.current;
+        if (!rd) return;
+        const idx = rd.nodeIndexById.get(id);
+        if (idx === undefined) return;
+        camRef.current.x = rd.nodePositions[idx * 2];
+        camRef.current.y = rd.nodePositions[idx * 2 + 1];
+        camRef.current.scale = Math.max(0.95, camRef.current.scale);
+        rebuildGpuAttributes();
       },
-      resetPositions: () => {
-        positionsRef.current.clear();
-        requestSeqRef.current += 1;
-        worker.postMessage({
-          requestId: requestSeqRef.current,
-          nodes,
-          edges,
-          lod: stateRef.current.lod,
-          previousPositions: [],
-          expandedClusters,
-          selectedId: stateRef.current.selectedId,
-        });
-        sigma.getCamera().animatedReset({ duration: 280 });
+      focusRegion: (regionId: string) => {
+        const view = viewRef.current;
+        if (!view || !stageRef.current) return;
+        const reg = view.regions.find((r) => r.id === regionId);
+        if (!reg) return;
+        const rect = stageRef.current.getBoundingClientRect();
+        const bw = Math.max(80, reg.maxX - reg.minX);
+        const bh = Math.max(80, reg.maxY - reg.minY);
+        const scale = Math.max(0.15, Math.min(2.6, Math.min((rect.width - 140) / bw, (rect.height - 140) / bh) * 0.85));
+        camRef.current = { x: reg.x, y: reg.y, scale, initialized: true };
+        rebuildGpuAttributes();
       },
+      resetPositions: () => dispatchViewRequest(true),
+      requestMembers: (source, target, limit = 150) =>
+        sendQuery<MembersResponse>({ kind: 'members', source, target, offset: 0, limit }),
+      requestServiceDetail: (service) =>
+        sendQuery<ServiceDetailResponse>({ kind: 'serviceDetail', service }),
+      requestSharedResources: (service, limit = 80) =>
+        sendQuery<SharedResourcesResponse>({ kind: 'sharedResources', service, limit }),
+      requestPairEdges: (a, b, limit = 120) =>
+        sendQuery<PairEdgesResponse>({ kind: 'pairEdges', a, b, limit }),
     });
 
+    // --- Pointer Interaction (Pan, Zoom, Spatial Node/Edge Picking, Node Dragging) ---
+    const screenToWorld = (clientX: number, clientY: number) => {
+      const rect = stage.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const { x: cx, y: cy, scale } = camRef.current;
+      return {
+        x: (sx - rect.width * 0.5) / scale + cx,
+        y: (sy - rect.height * 0.5) / scale + cy,
+        sx,
+        sy,
+        rect,
+      };
+    };
+
+    const pickNodeAt = (wx: number, wy: number): number => {
+      const rd = renderDataRef.current;
+      if (!rd) return -1;
+      const cx = Math.floor(wx / rd.pickCell);
+      const cy = Math.floor(wy / rd.pickCell);
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      const hitPad = 4 / Math.max(0.05, camRef.current.scale);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const list = rd.pickGrid.get((cx + dx + 32768) * 65536 + (cy + dy + 32768));
+          if (!list) continue;
+          for (const i of list) {
+            const px = rd.nodePositions[i * 2];
+            const py = rd.nodePositions[i * 2 + 1];
+            const dist = Math.hypot(wx - px, wy - py);
+            const r = rd.nodeRadiiWorld[i] + hitPad;
+            if (dist <= r && dist < bestDist) {
+              bestDist = dist;
+              bestIdx = i;
+            }
+          }
+        }
+      }
+      return bestIdx;
+    };
+
+    const pickEdgeAt = (wx: number, wy: number): number => {
+      const view = viewRef.current;
+      const rd = renderDataRef.current;
+      if (!view || !rd || rd.edgeCount > 8000) return -1;
+      const tolWorld = 7 / Math.max(0.05, camRef.current.scale);
+      const tolSq = tolWorld * tolWorld;
+      let best = -1;
+      let bestD2 = tolSq;
+      for (let i = 0; i < rd.edgeCount; i++) {
+        if (!rd.edgeVisible[i]) continue;
+        const s = view.edges.source[i];
+        const t = view.edges.target[i];
+        const ax = rd.nodePositions[s * 2];
+        const ay = rd.nodePositions[s * 2 + 1];
+        const bx = rd.nodePositions[t * 2];
+        const by = rd.nodePositions[t * 2 + 1];
+        const vx = bx - ax;
+        const vy = by - ay;
+        const lenSq = vx * vx + vy * vy;
+        if (lenSq < 1e-6) continue;
+        const proj = Math.max(0, Math.min(1, ((wx - ax) * vx + (wy - ay) * vy) / lenSq));
+        const cx = ax + proj * vx;
+        const cy = ay + proj * vy;
+        const d2 = (wx - cx) * (wx - cx) + (wy - cy) * (wy - cy);
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          best = i;
+        }
+      }
+      return best;
+    };
+
+    let mode: 'idle' | 'pan' | 'drag-node' = 'idle';
+    let dragNodeIdx = -1;
+    let startClientX = 0;
+    let startClientY = 0;
+    let lastClientX = 0;
+    let lastClientY = 0;
+    let moved = false;
+    let hoverTimer: number | null = null;
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      const { x: wx, y: wy } = screenToWorld(e.clientX, e.clientY);
+      const hitNode = pickNodeAt(wx, wy);
+      startClientX = lastClientX = e.clientX;
+      startClientY = lastClientY = e.clientY;
+      moved = false;
+      if (hitNode >= 0) {
+        mode = 'drag-node';
+        dragNodeIdx = hitNode;
+        stage.style.cursor = 'grabbing';
+      } else {
+        mode = 'pan';
+        stage.style.cursor = 'grabbing';
+      }
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      if (mode === 'pan') {
+        const dx = e.clientX - lastClientX;
+        const dy = e.clientY - lastClientY;
+        lastClientX = e.clientX;
+        lastClientY = e.clientY;
+        if (Math.hypot(e.clientX - startClientX, e.clientY - startClientY) > 3) moved = true;
+        camRef.current.x -= dx / camRef.current.scale;
+        camRef.current.y -= dy / camRef.current.scale;
+        schedulePaint();
+        return;
+      }
+
+      if (mode === 'drag-node' && dragNodeIdx >= 0) {
+        if (Math.hypot(e.clientX - startClientX, e.clientY - startClientY) > 3) moved = true;
+        const { x: wx, y: wy } = screenToWorld(e.clientX, e.clientY);
+        const view = viewRef.current;
+        const rd = renderDataRef.current;
+        const glState = glStateRef.current;
+        if (view && rd && glState) {
+          const id = view.nodes.ids[dragNodeIdx];
+          dragOverridesRef.current.set(id, { x: wx, y: wy });
+          rd.nodePositions[dragNodeIdx * 2] = wx;
+          rd.nodePositions[dragNodeIdx * 2 + 1] = wy;
+
+          // Update VBOs in place in < 0.2ms so connected edges follow smoothly
+          const { gl } = glState;
+          gl.bindBuffer(gl.ARRAY_BUFFER, glState.nodePosBuf);
+          gl.bufferSubData(gl.ARRAY_BUFFER, dragNodeIdx * 8, new Float32Array([wx, wy]));
+
+          const ep0 = new Float32Array(rd.edgeCount * 2);
+          const ep1 = new Float32Array(rd.edgeCount * 2);
+          for (let i = 0; i < rd.edgeCount; i++) {
+            const s = view.edges.source[i];
+            const t = view.edges.target[i];
+            ep0[i * 2] = rd.nodePositions[s * 2];
+            ep0[i * 2 + 1] = rd.nodePositions[s * 2 + 1];
+            ep1[i * 2] = rd.nodePositions[t * 2];
+            ep1[i * 2 + 1] = rd.nodePositions[t * 2 + 1];
+          }
+          gl.bindBuffer(gl.ARRAY_BUFFER, glState.edgeP0Buf);
+          gl.bufferData(gl.ARRAY_BUFFER, ep0, gl.DYNAMIC_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, glState.edgeP1Buf);
+          gl.bufferData(gl.ARRAY_BUFFER, ep1, gl.DYNAMIC_DRAW);
+          schedulePaint();
+        }
+        return;
+      }
+
+      // Throttled lightweight CPU grid hover picking (never triggers during pan/drag!)
+      if (hoverTimer !== null) return;
+      hoverTimer = window.setTimeout(() => {
+        hoverTimer = null;
+        if (mode !== 'idle') return;
+        const { x: wx, y: wy } = screenToWorld(e.clientX, e.clientY);
+        const hitNode = pickNodeAt(wx, wy);
+        const hitEdge = hitNode >= 0 ? -1 : pickEdgeAt(wx, wy);
+        if (hitNode !== hoveredIdxRef.current || hitEdge !== hoveredEdgeIdxRef.current) {
+          hoveredIdxRef.current = hitNode;
+          hoveredEdgeIdxRef.current = hitEdge;
+          stage.style.cursor = hitNode >= 0 || hitEdge >= 0 ? 'pointer' : 'grab';
+          rebuildGpuAttributes();
+        }
+      }, 24);
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      const wasMode = mode;
+      const wasDragIdx = dragNodeIdx;
+      mode = 'idle';
+      dragNodeIdx = -1;
+      stage.style.cursor = hoveredIdxRef.current >= 0 ? 'pointer' : 'grab';
+
+      if (moved) {
+        if (wasMode === 'drag-node') rebuildGpuAttributes();
+        return;
+      }
+
+      if (wasMode === 'drag-node' && wasDragIdx >= 0 && viewRef.current) {
+        const view = viewRef.current;
+        const id = view.nodes.ids[wasDragIdx];
+        const kind = view.nodes.kind[wasDragIdx];
+        if (kind === 1 || kind === 2) { // SECTION / BLOCK aggregate -> expand
+          callbacksRef.current.onExpandCluster(id);
+          callbacksRef.current.onSelectNode(null);
+        } else {
+          callbacksRef.current.onSelectEdge(null);
+          callbacksRef.current.onSelectNode(id);
+        }
+        return;
+      }
+
+      // Click on stage or edge
+      const { x: wx, y: wy } = screenToWorld(e.clientX, e.clientY);
+      const hitEdge = pickEdgeAt(wx, wy);
+      if (hitEdge >= 0 && viewRef.current) {
+        const v = viewRef.current;
+        const src = v.nodes.ids[v.edges.source[hitEdge]];
+        const tgt = v.nodes.ids[v.edges.target[hitEdge]];
+        const cnt = v.edges.total[hitEdge];
+        const ptr0 = v.edges.labelPtr[hitEdge];
+        const ptr1 = v.edges.labelPtr[hitEdge + 1];
+        const lbls: string[] = [];
+        for (let k = ptr0; k < ptr1; k++) lbls.push(v.labels[v.edges.labelIndex[k]]);
+        callbacksRef.current.onSelectNode(null);
+        callbacksRef.current.onSelectEdge({ source: src, target: tgt, count: cnt, labels: lbls });
+        return;
+      }
+
+      callbacksRef.current.onSelectEdge(null);
+      callbacksRef.current.onSelectNode(null);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const { x: wx, y: wy, sx, sy, rect } = screenToWorld(e.clientX, e.clientY);
+      const factor = Math.exp(-e.deltaY * 0.0018);
+      const nextScale = Math.max(0.03, Math.min(12, camRef.current.scale * factor));
+      camRef.current.scale = nextScale;
+      camRef.current.x = wx - (sx - rect.width * 0.5) / nextScale;
+      camRef.current.y = wy - (sy - rect.height * 0.5) / nextScale;
+      schedulePaint();
+    };
+
+    stage.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    const onResize = () => schedulePaint();
+    window.addEventListener('resize', onResize);
+
     return () => {
+      if (rafPendingRef.current !== null) cancelAnimationFrame(rafPendingRef.current);
+      if (hoverTimer !== null) clearTimeout(hoverTimer);
+      stage.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      stage.removeEventListener('wheel', onWheel);
       window.removeEventListener('resize', onResize);
       worker.terminate();
       workerRef.current = null;
-      sigma.kill();
-      sigmaRef.current = null;
-      graphRef.current = null;
+      glStateRef.current = null;
     };
   }, []);
 
-  // Dispatch layout + aggregation to Web Worker whenever graph data / LOD / expanded clusters change
+  // Push full graph only when topology changes cleanly
   useEffect(() => {
     const worker = workerRef.current;
-    if (!worker) return;
-    const reqId = ++requestSeqRef.current;
-    worker.postMessage({
-      requestId: reqId,
-      nodes,
-      edges,
-      lod,
-      previousPositions: [...positionsRef.current.entries()],
-      expandedClusters,
-      selectedId,
-    });
-  }, [nodes, edges, lod, expandedClusters]);
+    if (!worker || nodes.length === 0) return;
+    camRef.current.initialized = false;
+    dragOverridesRef.current.clear();
+    worker.postMessage({ kind: 'graph', nodes, edges });
+    dispatchViewRequest(false);
+  }, [nodes.length === 0 ? 0 : 1, props.lastDelta === null ? deltaSignal : -1]);
 
-  // Fast theme recolor without recomputing layout!
+  // Fast incremental graph push when graph reference swaps WITHOUT delta (e.g. revision switch)
+  const prevGraphSigRef = useRef('');
   useEffect(() => {
-    const graph = graphRef.current;
-    const sigma = sigmaRef.current;
-    if (!graph || !sigma) return;
-    sigma.setSetting('labelColor', { color: theme === 'dark' ? '#e2e8f0' : '#0f172a' });
-    const nodeById = new Map(nodes.map(n => [n.id, n]));
-    for (const id of graph.nodes()) {
-      const n = nodeById.get(id);
-      if (n) graph.setNodeAttribute(id, 'color', colorForNode(n, theme));
+    const worker = workerRef.current;
+    if (!worker || nodes.length === 0) return;
+    const sig = `${nodes.length}:${edges.length}:${nodes[0]?.id ?? ''}:${nodes.at(-1)?.id ?? ''}`;
+    if (lastDelta && deltaSignal > 0) {
+      worker.postMessage({
+        kind: 'delta',
+        addedNodes: lastDelta.addedNodes,
+        updatedNodes: lastDelta.updatedNodes,
+        removedNodeIds: lastDelta.removedNodeIds,
+        addedEdges: lastDelta.addedEdges,
+        removedEdges: lastDelta.removedEdges,
+      });
+      dispatchViewRequest(false);
+      prevGraphSigRef.current = sig;
+      return;
     }
-    const edgeTotal = graph.size;
-    for (const eid of graph.edges()) {
-      const lbl = graph.getEdgeAttribute(eid, 'edgeLabel') || 'calls';
-      graph.setEdgeAttribute(eid, 'color', edgeColor(lbl, theme, edgeTotal));
+    if (sig !== prevGraphSigRef.current) {
+      prevGraphSigRef.current = sig;
+      camRef.current.initialized = false;
+      dragOverridesRef.current.clear();
+      worker.postMessage({ kind: 'graph', nodes, edges });
+      dispatchViewRequest(false);
     }
-    sigma.refresh();
-    drawHalos();
-  }, [theme]);
+  }, [nodes, edges, deltaSignal, lastDelta]);
 
-  // O(1) reducer refresh when selection, filters, impact, diff, or highlights change
+  // Re-query worker view when structural view parameters change (preserving camera unless reset!)
   useEffect(() => {
-    recomputeNeighbors(selectedId ?? hoveredRef.current);
-    sigmaRef.current?.refresh();
-    drawHalos();
-  }, [enabledGroups, enabledEdgeLabels, selectedId, focusMode, impactMap, diffSets, highlightSet, pathEdgeSet]);
+    dispatchViewRequest(false);
+  }, [lod, isolatedService, collapsedServices, hiddenServices, expandedClusters, impactResults]);
+
+  // Fast visual attribute re-bake ONLY (zero worker round-trip!) when theme/color/filters/selection change
+  useEffect(() => {
+    rebuildGpuAttributes();
+  }, [theme, colorMode, enabledGroups, enabledEdgeLabels, selectedId, selectedEdge, focusMode, diff, highlightIds, highlightPath]);
 
   return (
-    <div className="graph-stage">
-      <canvas ref={haloRef} className="halo-canvas" />
-      <div ref={containerRef} className="sigma-container" />
+    <div ref={stageRef} className="graph-stage" style={{ cursor: 'grab' }}>
+      <canvas ref={zoneCanvasRef} className="halo-canvas" />
+      <canvas ref={glCanvasRef} className="sigma-container sigma-nodes" />
+      <canvas ref={labelCanvasRef} className="halo-canvas" style={{ zIndex: 2 }} />
     </div>
   );
 }
