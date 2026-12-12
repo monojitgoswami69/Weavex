@@ -1,0 +1,15 @@
+{
+  "name": "weavex",
+  "version": "0.1.0",
+  "description": "Local code graph snapshots and revision history",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "weavex": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

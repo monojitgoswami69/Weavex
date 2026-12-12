@@ -1,0 +1,3 @@
+.weavex/
+node_modules/
+*.log
