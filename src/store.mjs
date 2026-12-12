@@ -1,7 +1,7 @@
 import { mkdirSync, existsSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { SANITIZER_VERSION, sanitizeGraph } from './sanitize.mjs';
+import { sanitizeGraph } from './sanitize.mjs';
 
 const STORE_DIRECTORY = '.weavex';
 const DATABASE_FILENAME = 'project.weavex';
@@ -73,9 +73,9 @@ function validateGraph(graph) {
   if (!graph.files || typeof graph.files !== 'object' || Array.isArray(graph.files)) {
     throw new TypeError('graph.files must be an object');
   }
-  if (graph.sanitizedVersion !== SANITIZER_VERSION) {
-    sanitizeGraph(graph);
-  }
+  // The version field is part of the untrusted snapshot. Always sanitize so a
+  // forged/current marker cannot bypass the boundary.
+  sanitizeGraph(graph);
   return JSON.stringify(graph);
 }
 
@@ -96,8 +96,18 @@ export function openStore(root) {
     if (closed) throw new Error('Weavex store is closed');
   };
 
+  // SQLite data_version tracks other connections. total_changes also covers
+  // competing work on this connection. Only compare stamps from this store.
+  const versionQuery = db.prepare('SELECT data_version, total_changes() AS local FROM pragma_data_version');
+  const changeStamp = () => {
+    ensureOpen();
+    const row = versionQuery.get();
+    return `${row.data_version}:${row.local}`;
+  };
+
   return {
-    save(revision, graph) {
+    changeStamp,
+    save(revision, graph, expectedStamp) {
       ensureOpen();
       validateRevision(revision);
       // Never allow an intermediate structural preview to overwrite a completed snapshot.
@@ -139,6 +149,10 @@ export function openStore(root) {
       const statsJson = graph.stats ? JSON.stringify(graph.stats) : null;
       db.exec('BEGIN IMMEDIATE');
       try {
+        if (expectedStamp !== undefined && expectedStamp !== changeStamp()) {
+          db.exec('ROLLBACK');
+          return false;
+        }
         db.prepare(`
           INSERT INTO snapshots (revision, graph_json)
           VALUES (?, ?)
@@ -172,10 +186,8 @@ export function openStore(root) {
       const row = db.prepare('SELECT graph_json FROM snapshots WHERE revision = ?').get(revision);
       if (!row) return null;
       const parsed = JSON.parse(row.graph_json);
-      // Safe non-destructive remediation for snapshots persisted prior to sanitizer v1.
-      if (parsed && parsed.sanitizedVersion !== SANITIZER_VERSION) {
-        sanitizeGraph(parsed);
-      }
+      // Stored JSON can predate this sanitizer or have a forged version marker.
+      if (parsed) sanitizeGraph(parsed);
       return parsed;
     },
 

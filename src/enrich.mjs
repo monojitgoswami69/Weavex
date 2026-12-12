@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { sanitizeString } from './sanitize.mjs';
+import { sanitizeGraph, sanitizeString, sanitizeValue } from './sanitize.mjs';
 
 const MAX_REQUESTS = 24;
 const CONCURRENCY = 3;
@@ -76,12 +76,18 @@ function buildRelevantEdgeMap(graph, nodes) {
  */
 export function retainSummaries(graph, previous) {
   if (!Array.isArray(graph?.nodes) || !Array.isArray(graph?.edges)) return graph;
+  sanitizeGraph(graph);
+  // Only previous summaries and identities participate in reuse. Avoid
+  // cloning the entire graph (including parser caches) for every edit.
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
-  const oldNodes = new Map((previous?.nodes ?? []).map((node) => [node.id, node]));
+  const oldNodes = new Map();
+  for (const node of previous?.nodes ?? []) {
+    if (typeof node.summary === 'string') oldNodes.set(sanitizeString(node.id), node);
+  }
   for (const node of graph.nodes) {
     if (node.type === 'file') continue;
     const old = oldNodes.get(node.id);
-    if (typeof node.summary !== 'string' && typeof old?.summary === 'string') node.summary = old.summary;
+    if (typeof node.summary !== 'string' && typeof old?.summary === 'string') node.summary = sanitizeString(old.summary);
     if (typeof node.summaryDigest !== 'string' && typeof old?.summaryDigest === 'string') node.summaryDigest = old.summaryDigest;
   }
   const outgoing = buildRelevantEdgeMap(graph, nodes);
@@ -184,7 +190,7 @@ async function requestSummary(node, graph, internalFacts, externalFacts, model, 
     max_tokens: 120,
     messages: [
       { role: 'system', content: 'Write one concise factual description of a code symbol from the supplied graph metadata. State behavior only when supported by the metadata or dependency summaries. Do not invent implementation details.' },
-      { role: 'user', content: cleanJson({ symbol: metadata, dependencies: externalFacts, cycleMembers: internalFacts }) },
+      { role: 'user', content: cleanJson(sanitizeValue({ symbol: metadata, dependencies: externalFacts, cycleMembers: internalFacts })) },
     ],
   };
   try {

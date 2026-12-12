@@ -21,7 +21,7 @@ export function createWorktreeAnalyzer({ store = null, enableEnrich = false, onE
     // Always retain valid cached summaries from the prior snapshot first
     // (or from the current store WORKTREE if `previous` was not provided).
     let baseline = previous;
-    if (!baseline?.nodes?.some(n => n.summary) && store) {
+    if (!baseline && store) {
       try {
         const persisted = store.load('WORKTREE');
         if (persisted?.nodes?.some(n => n.summary)) baseline = persisted;
@@ -30,15 +30,11 @@ export function createWorktreeAnalyzer({ store = null, enableEnrich = false, onE
       }
     }
 
-    if (baseline?.nodes?.some(node => node.summary)) {
+    if (!enableEnrich && baseline?.nodes?.some(node => node.summary)) {
       retainSummaries(graph, baseline);
     }
 
     if (enableEnrich) {
-      // Save static reconciled graph first (with retained summaries intact) before AI enrichment
-      if (store) {
-        try { store.save('WORKTREE', graph); } catch {}
-      }
       try {
         await enrich(graph, baseline);
         const count = graph.nodes.filter(node => node.summary).length;
@@ -52,5 +48,7 @@ export function createWorktreeAnalyzer({ store = null, enableEnrich = false, onE
     return graph;
   }
   analyzeWorktree.pipelineVersion = analyze.pipelineVersion;
+  // Explicit --enrich is an instruction to run the analyzer even for an unchanged tree.
+  analyzeWorktree.forceRefresh = enableEnrich;
   return analyzeWorktree;
 }

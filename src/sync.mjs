@@ -54,28 +54,47 @@ function loadPrevious(store, revision) {
  * Preserves persisted snapshots across process restarts when the worktree fingerprint
  * and pipeline version already match, preventing accidental enrichment loss.
  */
-export async function sync(root, store, analyze, onStructure) {
+export async function sync(root, store, analyze, onStructure, options = {}) {
   const absRoot = path.resolve(root);
-  const head = headRevision(absRoot);
-  const files = readEligibleWorktreeFiles(absRoot);
-  const key = fingerprintTree(head, files);
+  const forceRefresh = options.forceRefresh ?? (analyze.forceRefresh === true);
+  // A source edit can land while an expensive analysis/enrichment is running. Re-read
+  // the full source snapshot before committing and retry against the newer snapshot.
+  for (;;) {
+    const head = headRevision(absRoot);
+    const files = readEligibleWorktreeFiles(absRoot);
+    const key = fingerprintTree(head, files);
 
-  const prior = cached.get(absRoot);
-  if (prior?.key === key) return prior.graph;
+    const prior = cached.get(absRoot);
+    const stamp = store.changeStamp?.();
+    // Keep the compiler's in-memory facts for unchanged snapshots. Reload only
+    // when another writer has actually published since this process last read.
+    const fresh = stamp !== undefined && prior?.store === store && prior.stamp === stamp;
+    const persisted = fresh ? prior.graph : loadPrevious(store, 'WORKTREE');
+    const expectedVersion = analyze.pipelineVersion ?? null;
+    const versionMatches = graph => expectedVersion == null || graph?.pipelineVersion === expectedVersion;
+    const persistedMatches = persisted?.worktreeKey === key && versionMatches(persisted);
+    if (!forceRefresh && !persisted && stamp === undefined && prior?.store === store && prior.key === key && versionMatches(prior.graph)) {
+      return prior.graph;
+    }
+    if (!forceRefresh && persistedMatches) {
+      cached.set(absRoot, { key, graph: persisted, store, stamp });
+      return persisted;
+    }
 
-  const persisted = loadPrevious(store, 'WORKTREE');
-  const expectedVersion = analyze.pipelineVersion ?? null;
-  if (persisted && persisted.worktreeKey === key &&
-      (expectedVersion == null || persisted.pipelineVersion === expectedVersion)) {
-    cached.set(absRoot, { key, graph: persisted });
-    return persisted;
+    const previous = persisted ?? (prior?.store === store ? prior.graph : null);
+    const graph = await analyze(files, previous, onStructure);
+    // Never publish an analysis for a snapshot that ceased to be current while it ran.
+    const currentFiles = readEligibleWorktreeFiles(absRoot);
+    const currentKey = fingerprintTree(headRevision(absRoot), currentFiles);
+    if (currentKey !== key) continue;
+
+    graph.worktreeKey = key;
+    // A writer may have committed even after the filesystem check. Compare
+    // under SQLite's write lock and retry against the newer snapshot on conflict.
+    if (store.save('WORKTREE', graph, stamp) === false) continue;
+    cached.set(absRoot, { key, graph, store, stamp: store.changeStamp?.() });
+    return graph;
   }
-
-  const graph = await analyze(files, prior?.graph ?? persisted, onStructure);
-  graph.worktreeKey = key;
-  store.save('WORKTREE', graph);
-  cached.set(absRoot, { key, graph });
-  return graph;
 }
 
 /**
@@ -134,10 +153,10 @@ export async function watch(root, store, analyze, onUpdate) {
       pending = true;
       return;
     }
-    const before = cached.get(absRoot)?.key;
-    running = sync(absRoot, store, analyze, notify)
+    const before = cached.get(absRoot)?.graph;
+    running = sync(absRoot, store, analyze, notify, { forceRefresh: false })
       .then(graph => {
-        if (cached.get(absRoot)?.key !== before) notify(graph);
+        if (graph !== before) notify(graph);
       })
       .catch(error => console.error('weavex: refresh failed:', error.message))
       .finally(() => {

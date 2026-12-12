@@ -7,7 +7,7 @@
  * or forwarded to optional AI endpoints.
  */
 
-export const SANITIZER_VERSION = 1;
+export const SANITIZER_VERSION = 2;
 
 const SENSITIVE_KEY_RE = /^(?:key|api[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|secret|client[_-]?secret|password|passwd|pwd|pass|session|session[_-]?id|sid|jwt|sig|signature|x-api-key|credential|credentials|private[_-]?key|code|verifier|state|cookie|set-cookie|sas|x-amz-signature|x-amz-credential|x-amz-security-token)$/i;
 
@@ -28,6 +28,8 @@ const SECRET_VALUE_PATTERNS = [
   [/\b(sk_(?:live|test)_[A-Za-z0-9]{10,}|pk_(?:live|test)_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*)/g, '[REDACTED]'],
   // Query parameters anywhere in a raw string: ?token=abc or &api_key=xyz
   [/([?&][A-Za-z0-9_.-]{1,64})=([^&#\s"'`]+)/g, '$1=[REDACTED]'],
+  // Encoded route/query strings often appear in framework declarations and logs.
+  [/(%3[fF]|%26)([A-Za-z0-9_.-]{1,64})(%3[dD])((?:%[0-9a-fA-F]{2}|[^%&#\s"'`])+)/g, '$1$2$3[REDACTED]'],
 ];
 
 /**
@@ -137,11 +139,39 @@ export function sanitizeValue(value, keyName = '', depth = 0, seen = new WeakSet
 export function sanitizeGraph(graph) {
   if (!graph || typeof graph !== 'object') return graph;
 
+  // Some graph identifiers encode route paths. Sanitize those opaque IDs only
+  // when needed, and rewrite edge endpoints through the same mapping. Keep all
+  // ordinary IDs unchanged; add a local suffix only if redaction merges IDs.
+  const idMap = new Map();
+  const usedIds = new Set();
+  if (Array.isArray(graph.nodes)) {
+    for (const node of graph.nodes) {
+      if (!node || typeof node !== 'object' || typeof node.id !== 'string') continue;
+      const cleanId = sanitizeString(node.id);
+      let nextId = cleanId;
+      if (usedIds.has(nextId)) {
+        let suffix = 2;
+        while (usedIds.has(`${cleanId}~${suffix}`)) suffix++;
+        nextId = `${cleanId}~${suffix}`;
+      }
+      usedIds.add(nextId);
+      if (nextId !== node.id) idMap.set(node.id, nextId);
+      node.id = nextId;
+    }
+  }
+
   if (Array.isArray(graph.nodes)) {
     for (const node of graph.nodes) {
       if (!node || typeof node !== 'object') continue;
       if (node.type === 'external_api' && typeof node.name === 'string') {
         node.name = sanitizeUrl(node.name);
+      } else if (typeof node.name === 'string') {
+        node.name = sanitizeString(node.name);
+      }
+      // Paths and labels can contain route/query snippets. ID changes above are
+      // limited to strings the sanitizer actually changes and remapped in edges.
+      for (const key of ['path', 'className', 'method']) {
+        if (typeof node[key] === 'string') node[key] = sanitizeString(node[key]);
       }
       if (node.metadata) node.metadata = sanitizeValue(node.metadata, 'metadata');
       if (typeof node.summary === 'string') node.summary = sanitizeString(node.summary);
@@ -151,6 +181,8 @@ export function sanitizeGraph(graph) {
   if (Array.isArray(graph.edges)) {
     for (const edge of graph.edges) {
       if (!edge || typeof edge !== 'object') continue;
+      if (idMap.has(edge.source)) edge.source = idMap.get(edge.source);
+      if (idMap.has(edge.target)) edge.target = idMap.get(edge.target);
       if (edge.metadata) edge.metadata = sanitizeValue(edge.metadata, 'metadata');
       if (Array.isArray(edge.evidence)) {
         edge.evidence = edge.evidence.map(ev => sanitizeValue(ev, 'evidence'));
