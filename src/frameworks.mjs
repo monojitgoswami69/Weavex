@@ -1,0 +1,176 @@
+import path from 'node:path';
+import ts from 'typescript';
+import { programFor } from './typescript.mjs';
+
+const clean = (file) => String(file).replace(/\\/g, '/').replace(/^\.\//, '');
+const extensions = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
+const methods = new Map([
+  ['get', 'GET'], ['head', 'HEAD'], ['post', 'POST'], ['put', 'PUT'],
+  ['patch', 'PATCH'], ['delete', 'DELETE'], ['options', 'OPTIONS'],
+]);
+
+/** Add route and handler relationships for Express and Next.js App Router files. */
+export function addFrameworks(files, graph) {
+  if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) return graph;
+  const input = Object.fromEntries(Object.entries(files ?? {}).map(([file, source]) => [clean(file), String(source)]));
+  const program = programFor(graph);
+  if (!program) return graph;
+  const checker = program.getTypeChecker();
+  const functions = graph.nodes.filter((node) => node.type === 'function' && node.file);
+  const byLocation = new Map();
+  for (const node of functions) {
+    const key = `${clean(node.file)}\0${node.line}\0${node.name}`;
+    const entries = byLocation.get(key) ?? [];
+    entries.push(node);
+    byLocation.set(key, entries);
+  }
+  const graphFunction = (decl) => {
+    if (!decl) return null;
+    const sf = decl.getSourceFile?.();
+    if (!sf) return null;
+    const file = clean(path.relative(process.cwd(), sf.fileName));
+    if (!Object.hasOwn(input, file)) return null;
+    let name = decl.name && (ts.isIdentifier(decl.name) || ts.isStringLiteral(decl.name)) ? decl.name.text : null;
+    let startNode = decl;
+    if ((ts.isArrowFunction(decl) || ts.isFunctionExpression(decl)) && ts.isVariableDeclaration(decl.parent)) {
+      startNode = decl.parent;
+      if (ts.isIdentifier(decl.parent.name)) name = decl.parent.name.text;
+    }
+    if (!name) return null;
+    const line = sf.getLineAndCharacterOfPosition(startNode.getStart(sf)).line + 1;
+    const candidates = byLocation.get(`${file}\0${line}\0${name}`) ?? [];
+    if (decl.parent && ts.isClassLike(decl.parent)) {
+      const match = candidates.find((node) => node.className === decl.parent.name?.text);
+      if (match) return match;
+    }
+    return candidates[0] ?? null;
+  };
+  const symbolFunction = (expression) => {
+    if (!expression) return null;
+    let symbol = checker.getSymbolAtLocation(expression);
+    if (!symbol) return null;
+    if (symbol.flags & ts.SymbolFlags.Alias) {
+      try { symbol = checker.getAliasedSymbol(symbol); } catch { return null; }
+    }
+    const decl = symbol.valueDeclaration ?? symbol.declarations?.find((item) =>
+      ts.isFunctionDeclaration(item) || ts.isMethodDeclaration(item) || ts.isArrowFunction(item) || ts.isFunctionExpression(item));
+    return graphFunction(decl);
+  };
+  const routeRecords = new Map();
+  const addRoute = (file, method, routePath, sourceNode, handlers) => {
+    const targets = [...new Set(handlers.map(symbolFunction).filter(Boolean).map((node) => node.id))];
+    if (!targets.length) return;
+    const line = sourceNode.getSourceFile().getLineAndCharacterOfPosition(sourceNode.getStart()).line + 1;
+    const id = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
+    let record = routeRecords.get(id);
+    if (!record) {
+      const route = { id, name: `${method} ${routePath}`, type: 'route', file, line, endLine: line, method, path: routePath };
+      record = { route, edges: [{ source: `file:${file}`, target: id, label: 'routes', provenance: 'EXTRACTED' }], targets: new Set() };
+      routeRecords.set(id, record);
+    }
+    for (const target of targets) record.targets.add(target);
+  };
+
+  for (const [file] of Object.entries(input)) {
+    if (!extensions.has(path.posix.extname(file).toLowerCase()) || file.toLowerCase().endsWith('.py')) continue;
+    const sf = program.getSourceFile(path.resolve(process.cwd(), file));
+    if (!sf) continue;
+    const normalized = file.replace(/^\.\//, '');
+    const appMatch = normalized.match(/^(?:src\/)?app\/(.*)\/route\.(?:[cm]?[jt]sx?)$/i) ??
+      normalized.match(/^(?:src\/)?app\/route\.(?:[cm]?[jt]sx?)$/i);
+    if (appMatch) {
+      const rawSegments = (appMatch[1] ?? '').split('/').filter(Boolean);
+      const routePath = '/' + rawSegments.filter((part) => !/^\(.*\)$/.test(part) && !part.startsWith('@')).join('/');
+      for (const statement of sf.statements) {
+        if (!hasExportModifier(statement)) continue;
+        if (ts.isFunctionDeclaration(statement) && statement.name && methods.has(statement.name.text.toLowerCase())) {
+          const method = statement.name.text.toUpperCase();
+          if (methods.has(method.toLowerCase())) addRoute(file, method, routePath || '/', statement, [statement.name]);
+        } else if (ts.isVariableStatement(statement)) {
+          for (const declaration of statement.declarationList.declarations) {
+            if (!ts.isIdentifier(declaration.name) || !methods.has(declaration.name.text.toLowerCase())) continue;
+            if (!declaration.initializer || !(ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer))) continue;
+            const method = declaration.name.text.toUpperCase();
+            addRoute(file, method, routePath || '/', declaration, [declaration.name]);
+          }
+        }
+      }
+      continue;
+    }
+    const expressNames = new Set();
+    const routerNames = new Set();
+    for (const statement of sf.statements) {
+      if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === 'express') {
+        const clause = statement.importClause;
+        if (clause?.name) expressNames.add(clause.name.text);
+        const bindings = clause?.namedBindings;
+        if (bindings && ts.isNamespaceImport(bindings)) expressNames.add(bindings.name.text);
+        if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
+          if (binding.propertyName?.text === 'Router' || binding.name.text === 'Router') routerNames.add(binding.name.text);
+        }
+      }
+    }
+    const isExpressRequire = (expression) => ts.isCallExpression(expression) && ts.isIdentifier(expression.expression) &&
+      expression.expression.text === 'require' && expression.arguments.length === 1 &&
+      ts.isStringLiteral(expression.arguments[0]) && expression.arguments[0].text === 'express';
+    const isExpressFactory = (expression) => ts.isIdentifier(expression) && expressNames.has(expression.text) || isExpressRequire(expression);
+    const expressObjects = new Set();
+    for (const statement of sf.statements) if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (!ts.isIdentifier(declaration.name) || !declaration.initializer || !ts.isCallExpression(declaration.initializer)) continue;
+        const callee = declaration.initializer.expression;
+        const isApp = isExpressFactory(callee);
+        const isRouter = (ts.isPropertyAccessExpression(callee) && callee.name.text === 'Router' && isExpressFactory(callee.expression)) ||
+          (ts.isIdentifier(callee) && routerNames.has(callee.text));
+        if (isApp || isRouter) expressObjects.add(declaration.name.text);
+      }
+    }
+    const isExpressReceiver = (expression) => {
+      if (ts.isIdentifier(expression)) return expressObjects.has(expression.text);
+      if (ts.isCallExpression(expression) && ts.isPropertyAccessExpression(expression.expression) &&
+          expression.expression.name.text === 'route' && ts.isIdentifier(expression.expression.expression)) {
+        return expressObjects.has(expression.expression.expression.text);
+      }
+      return false;
+    };
+    const walk = (node) => {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+        const methodName = node.expression.name.text.toLowerCase();
+        const method = methods.get(methodName);
+        const args = node.arguments;
+        let pathArg = args[0];
+        let handlerArgs = args.slice(1);
+        const receiver = node.expression.expression;
+        const routeCall = ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression) && receiver.expression.name.text === 'route'
+          ? receiver : null;
+        if (routeCall && routeCall.arguments.length > 0) {
+          pathArg = routeCall.arguments[0];
+          handlerArgs = args;
+        }
+        const routePath = literalPath(pathArg);
+        if (method && routePath && handlerArgs.length && isExpressReceiver(routeCall ?? receiver) &&
+            handlerArgs.every((handler) => ts.isIdentifier(handler) || ts.isPropertyAccessExpression(handler))) {
+          addRoute(file, method, routePath, node, handlerArgs);
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(sf);
+  }
+  for (const { route, edges, targets } of routeRecords.values()) {
+    graph.nodes.push(route);
+    graph.edges.push(...edges, ...[...targets].map((target) => ({ source: route.id, target, label: 'handles', provenance: 'INFERRED' })));
+  }
+  graph.edges = [...new Map(graph.edges.map((edge) => [JSON.stringify(edge), edge])).values()];
+  return graph;
+}
+
+function hasExportModifier(node) {
+  return !!node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+}
+
+function literalPath(node) {
+  if (node && ts.isStringLiteral(node)) return node.text.startsWith('/') ? node.text : null;
+  if (node && ts.isNoSubstitutionTemplateLiteral(node)) return node.text.startsWith('/') ? node.text : null;
+  return null;
+}
