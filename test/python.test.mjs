@@ -1,0 +1,52 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { analyzePython } from '../src/python.mjs';
+
+const edgesWith = (graph, label) => graph.edges.filter((edge) => edge.label === label);
+
+test('extracts Python modules, functions, classes, imports, and local calls', async () => {
+  const graph = await analyzePython({
+    'lib/math.py': 'def add(a, b):\n    return a + b\n',
+    'app/main.py': 'from lib.math import add as plus\ndef helper():\n    return plus(1, 2)\ndef run():\n    helper()\n',
+  });
+  assert.ok(graph.nodes.some((node) => node.id === 'function:lib/math.py:add'));
+  assert.ok(graph.nodes.some((node) => node.id === 'function:app/main.py:run'));
+  assert.ok(edgesWith(graph, 'imports').some((edge) => edge.source === 'file:app/main.py' && edge.target === 'file:lib/math.py'));
+  assert.ok(edgesWith(graph, 'calls').some((edge) => edge.source === 'function:app/main.py:helper' && edge.target === 'function:lib/math.py:add'));
+  assert.ok(edgesWith(graph, 'calls').some((edge) => edge.source === 'function:app/main.py:run' && edge.target === 'function:app/main.py:helper'));
+  assert.ok(graph.edges.every((edge) => ['RESOLVED', 'EXTRACTED', 'INFERRED'].includes(edge.provenance)));
+});
+
+test('extracts FastAPI and Flask route decorators', async () => {
+  const graph = await analyzePython({
+    'api.py': `@app.get('/items')\ndef list_items():\n    return []\n\n@blueprint.route('/health', methods=['GET'])\ndef health():\n    return 'ok'\n`,
+  });
+  const routes = edgesWith(graph, 'routes');
+  assert.deepEqual(new Set(routes.map((edge) => edge.target)), new Set(['function:api.py:list_items', 'function:api.py:health']));
+  assert.ok(routes.every((edge) => edge.source === 'file:api.py' && edge.provenance === 'EXTRACTED'));
+});
+
+test('uses Pyright semantic analysis to resolve typed method calls', async () => {
+  const graph = await analyzePython({
+    'lib/worker.py': `class Worker:\n    def execute(self) -> None:\n        pass\n`,
+    'app/main.py': `from lib.worker import Worker\ndef run(worker: Worker) -> None:\n    worker.execute()\n`,
+  });
+  assert.ok(edgesWith(graph, 'calls').some((edge) => edge.source === 'function:app/main.py:run' && edge.target === 'function:lib/worker.py:Worker.execute' && edge.provenance === 'RESOLVED'));
+});
+
+test('returns parse diagnostics without executing source', async () => {
+  const graph = await analyzePython({ 'broken.py': 'def nope(:\n    raise RuntimeError()\n' });
+  assert.equal(graph.nodes.some((node) => node.type === 'file'), true);
+  assert.equal(graph.diagnostics[0].file, 'broken.py');
+  assert.ok(graph.diagnostics[0].message);
+});
+
+
+test('uses symtable scope to avoid resolving shadowed names as globals', async () => {
+  const graph = await analyzePython({
+    'scope.py': `def helper():\n    pass\n\ndef shadowed(helper):\n    helper()\n\ndef outer():\n    def nested():\n        pass\n    def inner():\n        nested()\n`,
+  });
+  assert.equal(edgesWith(graph, 'calls').some((edge) => edge.source === 'function:scope.py:shadowed' && edge.target === 'function:scope.py:helper'), false);
+  assert.ok(graph.unresolved.some((entry) => entry.from === 'function:scope.py:shadowed' && entry.name === 'helper'));
+  assert.ok(edgesWith(graph, 'calls').some((edge) => edge.source === 'function:scope.py:outer.inner' && edge.target === 'function:scope.py:outer.nested'));
+});
