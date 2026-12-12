@@ -29,9 +29,9 @@ app.get('/inline', (req, res) => {});
   const routes = routeEdges(graph);
   const routeNodes = graph.nodes.filter((node) => node.type === 'route');
   assert.deepEqual(routeNodes.map((route) => [route.method, route.path]).sort((a, b) => a.join().localeCompare(b.join())), [
-    ['GET', '/health'], ['GET', '/users'], ['POST', '/users'],
+    ['GET', '/health'], ['GET', '/inline'], ['GET', '/users'], ['POST', '/users'],
   ]);
-  assert.equal(routes.length, 3);
+  assert.equal(routes.length, 4);
   assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/api.ts:listUsers'));
   assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/api.ts:createUser'));
   assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/api.ts:middleware'));
@@ -59,6 +59,74 @@ function helper() {}
   assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/app/api/items/route.ts:POST'));
   assert.ok(!handleEdges(graph).some((edge) => edge.target.endsWith(':helper')));
   assert.ok(!routes.some(([file]) => file.endsWith('page.ts')));
+});
+
+
+test('extracts Nest controller routes from imported decorators and maps handlers', async () => {
+  const files = {
+    'src/cats.controller.ts': `import { Controller as RouteController, Get as Read, Post } from '@nestjs/common';
+@RouteController('/api/cats/')
+export class CatsController {
+  @Read()
+  list() { return []; }
+  @Post(':id')
+  save() { return {}; }
+}
+function Controller() { return () => {}; }
+@Controller()
+class NotNest { @Get('ignored') fake() {} }
+`,
+  };
+  const graph = await structural(files);
+  resolveTypeScript(files, graph);
+  addFrameworks(files, graph);
+  const routes = graph.nodes.filter((node) => node.type === 'route').map((node) => [node.method, node.path]);
+  assert.deepEqual(routes.sort((a, b) => a.join().localeCompare(b.join())), [
+    ['GET', '/api/cats'], ['POST', '/api/cats/:id'],
+  ]);
+  assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/cats.controller.ts:CatsController.list'));
+  assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/cats.controller.ts:CatsController.save'));
+});
+
+test('extracts Express CommonJS routes with inline callbacks and middleware factories', async () => {
+  const files = {
+    'index.js': `module.exports = require('./lib/express');`,
+    'lib/express.js': `exports = module.exports = createApplication;
+exports.Router = Router;
+function createApplication() {}
+function Router() {}`,
+    'other/index.js': `module.exports = require('./factory');`,
+    'other/factory.js': `module.exports = function createApplication() {};`,
+    'src/root-server.js': `const express = require('../');
+var app = module.exports = express();
+app.get('/root', function (req, res) {});
+const other = require('../other');
+const fake = other();
+fake.get('/not-an-express-root', function (req, res) {});
+`,
+    'src/server.js': `let uninitialized;
+const express = require('../../lib/express');
+const app = express();
+function list(req, res) {}
+function requireRole(role) { return (req, res, next) => next(); }
+app.get('/inline', (req, res) => res.send('ok'));
+app.post('/mixed', requireRole('admin'), list);
+const { Router } = require('express');
+const router = Router();
+router.delete('/items/:id', function (req, res) { res.end(); });
+const fake = { get(path, handler) {} };
+fake.get('/not-a-route', list);
+`,
+  };
+  const graph = await structural(files);
+  resolveTypeScript(files, graph);
+  addFrameworks(files, graph);
+  const routes = graph.nodes.filter((node) => node.type === 'route').map((node) => [node.method, node.path]);
+  assert.deepEqual(routes.sort((a, b) => a.join().localeCompare(b.join())), [
+    ['DELETE', '/items/:id'], ['GET', '/inline'], ['GET', '/root'], ['POST', '/mixed'],
+  ]);
+  assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/server.js:list'));
+  assert.ok(!handleEdges(graph).some((edge) => edge.source === 'route:src/server.js:GET:%2Finline'));
 });
 
 test('does nothing for Python snapshots', async () => {

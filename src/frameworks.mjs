@@ -6,7 +6,7 @@ const clean = (file) => String(file).replace(/\\/g, '/').replace(/^\.\//, '');
 const extensions = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 const methods = new Map([
   ['get', 'GET'], ['head', 'HEAD'], ['post', 'POST'], ['put', 'PUT'],
-  ['patch', 'PATCH'], ['delete', 'DELETE'], ['options', 'OPTIONS'],
+  ['patch', 'PATCH'], ['delete', 'DELETE'], ['options', 'OPTIONS'], ['all', 'ALL'],
 ]);
 
 /** Add route and handler relationships for Express and Next.js App Router files. */
@@ -37,6 +37,7 @@ export function addFrameworks(files, graph) {
       if (ts.isIdentifier(decl.parent.name)) name = decl.parent.name.text;
     }
     if (!name) return null;
+    if (ts.isMethodDeclaration(decl) && decl.name) startNode = decl.name;
     const line = sf.getLineAndCharacterOfPosition(startNode.getStart(sf)).line + 1;
     const candidates = byLocation.get(`${file}\0${line}\0${name}`) ?? [];
     if (decl.parent && ts.isClassLike(decl.parent)) {
@@ -58,8 +59,10 @@ export function addFrameworks(files, graph) {
   };
   const routeRecords = new Map();
   const addRoute = (file, method, routePath, sourceNode, handlers) => {
-    const targets = [...new Set(handlers.map(symbolFunction).filter(Boolean).map((node) => node.id))];
-    if (!targets.length) return;
+    const targets = [...new Set(handlers.map((handler) => {
+      if (ts.isMethodDeclaration(handler) || ts.isFunctionDeclaration(handler)) return graphFunction(handler);
+      return symbolFunction(handler);
+    }).filter(Boolean).map((node) => node.id))];
     const line = sourceNode.getSourceFile().getLineAndCharacterOfPosition(sourceNode.getStart()).line + 1;
     const id = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
     let record = routeRecords.get(id);
@@ -97,6 +100,51 @@ export function addFrameworks(files, graph) {
       }
       continue;
     }
+    const nestDecorators = new Map();
+    for (const statement of sf.statements) {
+      if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== '@nestjs/common') continue;
+      const bindings = statement.importClause?.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) for (const binding of bindings.elements) {
+        const original = binding.propertyName?.text ?? binding.name.text;
+        if (original.toLowerCase() === 'controller' || methods.has(original.toLowerCase())) nestDecorators.set(binding.name.text, original);
+      }
+    }
+    // NestJS controller and method decorators declare route paths in metadata.
+    // Require decorators imported from @nestjs/common to avoid matching arbitrary
+    // project decorators with the same names.
+    const decoratorName = (decorator) => {
+      const expression = decorator.expression;
+      const callee = ts.isCallExpression(expression) ? expression.expression : expression;
+      return ts.isIdentifier(callee) ? callee.text : null;
+    };
+    const decoratorArgPath = (decorator) => {
+      const expression = decorator.expression;
+      const arg = ts.isCallExpression(expression) ? expression.arguments[0] : null;
+      if (!arg) return '';
+      if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) return arg.text;
+      return null;
+    };
+    for (const statement of sf.statements) {
+      if (!ts.isClassDeclaration(statement) || !statement.name) continue;
+      const classDecorators = ts.canHaveDecorators(statement) ? ts.getDecorators(statement) ?? [] : [];
+      const controller = classDecorators.find((decorator) => nestDecorators.get(decoratorName(decorator)) === 'Controller');
+      if (!controller) continue;
+      const prefix = decoratorArgPath(controller);
+      if (prefix === null) continue;
+      for (const member of statement.members) {
+        if (!ts.isMethodDeclaration(member) || !member.name) continue;
+        const decorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) ?? [] : [];
+        for (const decorator of decorators) {
+          const importedName = nestDecorators.get(decoratorName(decorator));
+          const method = importedName && methods.get(importedName.toLowerCase());
+          if (!method) continue;
+          const suffix = decoratorArgPath(decorator);
+          if (suffix === null) continue;
+          const routePath = `/${[prefix, suffix].map((part) => part.replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/')}`;
+          addRoute(file, method, routePath || '/', member, [member]);
+        }
+      }
+    }
     const expressNames = new Set();
     const routerNames = new Set();
     for (const statement of sf.statements) {
@@ -110,16 +158,74 @@ export function addFrameworks(files, graph) {
         }
       }
     }
-    const isExpressRequire = (expression) => ts.isCallExpression(expression) && ts.isIdentifier(expression.expression) &&
-      expression.expression.text === 'require' && expression.arguments.length === 1 &&
-      ts.isStringLiteral(expression.arguments[0]) && expression.arguments[0].text === 'express';
+    // CommonJS bindings are common in Express codebases and resolve to the
+    // same factory as `import express from 'express'`.
+    const localModule = (fromFile, specifier) => {
+      if (!specifier.startsWith('.')) return null;
+      const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), specifier));
+      const candidates = [base, ...['.js', '.cjs', '.mjs', '.ts', '.cts', '.mts'].map((extension) => `${base}${extension}`),
+        ...['index.js', 'index.cjs', 'index.mjs', 'index.ts'].map((index) => path.posix.normalize(`${base}/${index}`))];
+      return candidates.find((candidate) => Object.hasOwn(input, candidate)) ?? null;
+    };
+    const isExpressModule = (file, seen = new Set()) => {
+      if (!file || seen.has(file)) return false;
+      seen.add(file);
+      const text = input[file];
+      if (text === undefined) return false;
+      const ext = path.extname(file).toLowerCase();
+      const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true,
+        ['.js', '.jsx', '.mjs', '.cjs'].includes(ext) ? ts.ScriptKind.JS : ts.ScriptKind.TS);
+      let reexport = null;
+      let factoryExport = false;
+      let routerExport = false;
+      let hasFactory = false;
+      const isModuleExports = (node) => ts.isPropertyAccessExpression(node) && node.name.text === 'exports' &&
+        ts.isIdentifier(node.expression) && node.expression.text === 'module';
+      const visit = (node) => {
+        if (ts.isFunctionDeclaration(node) && node.name?.text === 'createApplication') hasFactory = true;
+        if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+          if (isModuleExports(node.left) && ts.isCallExpression(node.right) && ts.isIdentifier(node.right.expression) &&
+              node.right.expression.text === 'require' && node.right.arguments.length === 1 && ts.isStringLiteral(node.right.arguments[0])) {
+            reexport = node.right.arguments[0].text;
+          }
+          if (isModuleExports(node.left) && ts.isIdentifier(node.right) && node.right.text === 'createApplication') factoryExport = true;
+          if (ts.isPropertyAccessExpression(node.left) && ts.isIdentifier(node.left.expression) && node.left.expression.text === 'exports' &&
+              node.left.name.text === 'Router' && ts.isIdentifier(node.right) && node.right.text === 'Router') routerExport = true;
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      if (reexport) {
+        const target = localModule(file, reexport);
+        if (isExpressModule(target, seen)) return true;
+      }
+      return factoryExport && routerExport && hasFactory;
+    };
+    const isExpressRequire = (expression) => !!expression && ts.isCallExpression(expression) && ts.isIdentifier(expression.expression) &&
+      expression.expression.text === 'require' && expression.arguments.length === 1 && ts.isStringLiteral(expression.arguments[0]) &&
+      (expression.arguments[0].text === 'express' ||
+        (/^\.{1,2}\//.test(expression.arguments[0].text) && /(?:^|\/)express$/.test(expression.arguments[0].text)) ||
+        isExpressModule(localModule(clean(path.relative(process.cwd(), expression.getSourceFile().fileName)), expression.arguments[0].text)));
     const isExpressFactory = (expression) => ts.isIdentifier(expression) && expressNames.has(expression.text) || isExpressRequire(expression);
+    for (const statement of sf.statements) if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (ts.isIdentifier(declaration.name) && isExpressRequire(declaration.initializer)) expressNames.add(declaration.name.text);
+        if (ts.isObjectBindingPattern(declaration.name) && isExpressRequire(declaration.initializer)) {
+          for (const element of declaration.name.elements) {
+            if (ts.isIdentifier(element.propertyName ?? element.name) && (element.propertyName ?? element.name).text === 'Router' && ts.isIdentifier(element.name)) routerNames.add(element.name.text);
+          }
+        }
+      }
+    }
     const expressObjects = new Set();
     for (const statement of sf.statements) if (ts.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations) {
-        if (!ts.isIdentifier(declaration.name) || !declaration.initializer || !ts.isCallExpression(declaration.initializer)) continue;
-        const callee = declaration.initializer.expression;
-        const isApp = isExpressFactory(callee);
+        if (!ts.isIdentifier(declaration.name) || !declaration.initializer) continue;
+        const initializer = declaration.initializer;
+        const isFactoryCall = (expression) => ts.isCallExpression(expression) && isExpressFactory(expression.expression);
+        const isApp = isFactoryCall(initializer) || (ts.isBinaryExpression(initializer) &&
+          initializer.operatorToken.kind === ts.SyntaxKind.EqualsToken && isFactoryCall(initializer.right));
+        const callee = ts.isCallExpression(initializer) ? initializer.expression : initializer;
         const isRouter = (ts.isPropertyAccessExpression(callee) && callee.name.text === 'Router' && isExpressFactory(callee.expression)) ||
           (ts.isIdentifier(callee) && routerNames.has(callee.text));
         if (isApp || isRouter) expressObjects.add(declaration.name.text);
@@ -149,7 +255,7 @@ export function addFrameworks(files, graph) {
         }
         const routePath = literalPath(pathArg);
         if (method && routePath && handlerArgs.length && isExpressReceiver(routeCall ?? receiver) &&
-            handlerArgs.every((handler) => ts.isIdentifier(handler) || ts.isPropertyAccessExpression(handler))) {
+            handlerArgs.every((handler) => ts.isIdentifier(handler) || ts.isPropertyAccessExpression(handler) || ts.isArrowFunction(handler) || ts.isFunctionExpression(handler) || ts.isCallExpression(handler))) {
           addRoute(file, method, routePath, node, handlerArgs);
         }
       }
