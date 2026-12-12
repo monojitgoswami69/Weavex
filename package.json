@@ -11,6 +11,12 @@
   },
   "scripts": {
     "test": "node --test",
+    "test:accuracy": "node --test test/accuracy-and-frameworks.test.mjs test/detectors.test.mjs test/p0-regressions.test.mjs",
+    "test:incremental": "node --test test/incremental-and-delta.test.mjs test/sync.test.mjs test/analyze.test.mjs",
+    "test:integration": "node --test test/cli.test.mjs test/server.test.mjs",
+    "benchmark": "node benchmarks/scripts/run-accuracy.mjs",
+    "benchmark:render": "node benchmarks/scripts/benchmark-browser.mjs",
+    "verify:package": "node benchmarks/scripts/verify-package.mjs",
     "build:explorer": "npm --prefix explorer run build"
   },
   "dependencies": {

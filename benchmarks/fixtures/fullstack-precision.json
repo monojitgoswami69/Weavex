@@ -1,0 +1,13 @@
+{
+  "name": "fullstack-precision-fixture",
+  "files": {
+    "package.json": "{\"name\":\"fixture-app\",\"dependencies\":{\"express\":\"^4.19.0\",\"react\":\"^19.0.0\"}}",
+    "server/db.ts": "import { pgTable, text, uuid } from 'drizzle-orm/pg-core';\nexport const orders = pgTable('orders', { id: uuid('id').primaryKey(), status: text('status').notNull() });\n",
+    "server/repo.ts": "import { orders } from './db';\nconst db: any = {};\nexport function listOrders() { return db.select().from(orders); }\nexport function markPaid(id: string) { return db.update(orders).set({ status: 'paid' }); }\n",
+    "server/app.ts": "import express from 'express';\nimport { listOrders, markPaid } from './repo';\nconst app = express();\nexport function authGuard(req: any, res: any, next: any) { next(); }\napp.get('/api/orders', authGuard, listOrders);\napp.post('/api/orders/:id/pay', authGuard, (req: any, res: any) => markPaid(req.params.id));\n",
+    "client/api.ts": "const BASE = '/api';\nexport async function apiFetch(p: string, init: RequestInit = {}) { return fetch(p, init); }\nexport function fetchOrders() { return apiFetch(`${BASE}/orders`); }\nexport function payOrder(id: string) { return apiFetch(`${BASE}/orders/${id}/pay`, { method: 'POST' }); }\nexport function fetchExternal() { return fetch('https://external.example/api/orders'); }\n",
+    "client/Orders.test.ts": "import { test } from 'node:test';\nimport { fetchOrders } from './api';\ntest('loads orders', async () => { await fetchOrders(); });\n",
+    "python/users.py": "from fastapi import APIRouter\nrouter = APIRouter(prefix='/users')\n@router.get('/{user_id}')\ndef get_user(user_id: int):\n    return {'id': user_id}\n",
+    "python/main.py": "from fastapi import FastAPI\nfrom python.users import router\napp = FastAPI()\napp.include_router(router, prefix='/v1')\n"
+  }
+}

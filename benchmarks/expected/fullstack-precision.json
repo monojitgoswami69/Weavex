@@ -1,0 +1,18 @@
+{
+  "expectedEdges": [
+    ["function:server/repo.ts:listOrders", "reads_from", "table:orders"],
+    ["function:server/repo.ts:markPaid", "writes_to", "table:orders"],
+    ["function:server/repo.ts:markPaid", "writes_to", "column:orders:status"],
+    ["route:server/app.ts:GET:%2Fapi%2Forders", "handles", "function:server/repo.ts:listOrders"],
+    ["function:server/app.ts:authGuard", "protects", "route:server/app.ts:GET:%2Fapi%2Forders"],
+    ["function:client/api.ts:fetchOrders", "fetches", "route:server/app.ts:GET:%2Fapi%2Forders"],
+    ["function:client/api.ts:payOrder", "submits_to", "route:server/app.ts:POST:%2Fapi%2Forders%2F%3Aid%2Fpay"],
+    ["function:client/api.ts:fetchExternal", "requests", "external_api:https://external.example"],
+    ["route:python/users.py:GET:%2Fv1%2Fusers%2F%7Buser_id%7D", "handles", "function:python/users.py:get_user"],
+    ["test_suite:client/Orders.test.ts", "tests", "file:client/api.ts"]
+  ],
+  "forbiddenEdges": [
+    ["function:client/api.ts:fetchExternal", "requests", "route:server/app.ts:GET:%2Fapi%2Forders"],
+    ["function:client/api.ts:fetchExternal", "fetches", "route:server/app.ts:GET:%2Fapi%2Forders"]
+  ]
+}
