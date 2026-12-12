@@ -1,0 +1,172 @@
+/**
+ * Centralized metadata sanitization and privacy guard for Weavex.
+ *
+ * Ensures that URL credentials, fragments, sensitive query parameter values,
+ * raw authorization headers, connection strings, tokens, and secret literals
+ * are NEVER persisted to SQLite, cached in memory, exposed via HTTP APIs,
+ * or forwarded to optional AI endpoints.
+ */
+
+export const SANITIZER_VERSION = 1;
+
+const SENSITIVE_KEY_RE = /^(?:key|api[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|secret|client[_-]?secret|password|passwd|pwd|pass|session|session[_-]?id|sid|jwt|sig|signature|x-api-key|credential|credentials|private[_-]?key|code|verifier|state|cookie|set-cookie|sas|x-amz-signature|x-amz-credential|x-amz-security-token)$/i;
+
+const SENSITIVE_CONTAINER_KEYS = new Set([
+  'headers', 'authorization', 'auth', 'cookie', 'cookies', 'set-cookie',
+  'password', 'passwd', 'secret', 'secrets', 'token', 'accessToken',
+  'refreshToken', 'apiKey', 'api_key', 'privateKey', 'private_key',
+  'credentials', 'connectionString', 'connection_string', 'dsn',
+  'rawBody', 'body', 'rawCommand', 'sourceText', 'codeSnippet',
+]);
+
+const SECRET_VALUE_PATTERNS = [
+  // Bearer / Basic auth headers
+  [/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/-]{8,}=*/gi, '$1 [REDACTED]'],
+  // Connection strings with embedded userinfo: scheme://user:pass@host
+  [/\b([a-z][a-z0-9+.-]{1,20}:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1[REDACTED]@'],
+  // Well-known token prefixes
+  [/\b(sk_(?:live|test)_[A-Za-z0-9]{10,}|pk_(?:live|test)_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*)/g, '[REDACTED]'],
+  // Query parameters anywhere in a raw string: ?token=abc or &api_key=xyz
+  [/([?&][A-Za-z0-9_.-]{1,64})=([^&#\s"'`]+)/g, '$1=[REDACTED]'],
+];
+
+/**
+ * Sanitize a URL or route string for safe metadata storage.
+ * - Strips userinfo (user:pass@) and #fragments.
+ * - Strips all query parameter values (retains parameter names only).
+ */
+export function sanitizeUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return rawUrl;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+
+  // Handle full http/https or custom-scheme URLs (including template placeholders `${}`)
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  const placeholder = '__WEAVEX_VAR__';
+  const safeInput = trimmed.replace(/\$\{\}/g, placeholder);
+
+  if (hasScheme) {
+    try {
+      const parsed = new URL(safeInput);
+      const paramNames = [...new Set([...parsed.searchParams.keys()])]
+        .map(k => k.replaceAll(placeholder, '${}'))
+        .filter(Boolean);
+      const base = `${parsed.origin}${parsed.pathname}`.replaceAll(placeholder, '${}');
+      return paramNames.length ? `${base}?${paramNames.join('&')}` : base;
+    } catch {
+      // Fall through to string-level sanitization
+    }
+  }
+
+  // Strip fragment and userinfo
+  let cleaned = trimmed.replace(/#[\s\S]*$/, '');
+  cleaned = cleaned.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/i, '$1');
+
+  const qIdx = cleaned.indexOf('?');
+  if (qIdx >= 0) {
+    const base = cleaned.slice(0, qIdx);
+    const qs = cleaned.slice(qIdx + 1);
+    const keys = [...new Set(
+      qs.split('&')
+        .map(part => part.split('=')[0]?.trim())
+        .filter(k => k && k !== '${}'),
+    )];
+    return keys.length ? `${base}?${keys.join('&')}` : base;
+  }
+  return cleaned;
+}
+
+/** Extract unique query parameter names without their values. */
+export function extractQueryParamNames(rawUrl) {
+  if (typeof rawUrl !== 'string') return [];
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx < 0) return [];
+  const qs = rawUrl.slice(qIdx + 1).replace(/#[\s\S]*$/, '');
+  return [...new Set(
+    qs.split('&')
+      .map(p => p.split('=')[0]?.trim())
+      .filter(k => k && !k.includes('${}')),
+  )];
+}
+
+/** Redact secrets, tokens, credentials, and query parameter values from arbitrary strings. */
+export function sanitizeString(value) {
+  if (typeof value !== 'string') return value;
+  let out = value;
+  for (const [pattern, replacement] of SECRET_VALUE_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
+/** Recursively sanitize a metadata/evidence/diagnostic object in a cycle-safe, bounded way. */
+export function sanitizeValue(value, keyName = '', depth = 0, seen = new WeakSet()) {
+  if (value == null) return value;
+  if (depth > 8) return undefined;
+
+  if (typeof value === 'string') {
+    if (keyName === 'url' || keyName === 'target' || keyName === 'destination' || keyName === 'origin') {
+      return sanitizeUrl(value);
+    }
+    if (SENSITIVE_KEY_RE.test(keyName) && keyName !== 'env_var') {
+      return '[REDACTED]';
+    }
+    return sanitizeString(value);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value !== 'object') return undefined;
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    return value.map(item => sanitizeValue(item, keyName, depth + 1, seen));
+  }
+
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (SENSITIVE_CONTAINER_KEYS.has(k) || (SENSITIVE_KEY_RE.test(k) && k !== 'queryKeys' && k !== 'envVars')) {
+      continue;
+    }
+    const clean = sanitizeValue(v, k, depth + 1, seen);
+    if (clean !== undefined) out[k] = clean;
+  }
+  return out;
+}
+
+/** Sanitize an entire Weavex graph object before persistence, API response, or export. */
+export function sanitizeGraph(graph) {
+  if (!graph || typeof graph !== 'object') return graph;
+
+  if (Array.isArray(graph.nodes)) {
+    for (const node of graph.nodes) {
+      if (!node || typeof node !== 'object') continue;
+      if (node.type === 'external_api' && typeof node.name === 'string') {
+        node.name = sanitizeUrl(node.name);
+      }
+      if (node.metadata) node.metadata = sanitizeValue(node.metadata, 'metadata');
+      if (typeof node.summary === 'string') node.summary = sanitizeString(node.summary);
+    }
+  }
+
+  if (Array.isArray(graph.edges)) {
+    for (const edge of graph.edges) {
+      if (!edge || typeof edge !== 'object') continue;
+      if (edge.metadata) edge.metadata = sanitizeValue(edge.metadata, 'metadata');
+      if (Array.isArray(edge.evidence)) {
+        edge.evidence = edge.evidence.map(ev => sanitizeValue(ev, 'evidence'));
+      }
+    }
+  }
+
+  if (Array.isArray(graph.unresolved)) {
+    graph.unresolved = graph.unresolved.map(item => sanitizeValue(item, 'unresolved'));
+  }
+
+  if (Array.isArray(graph.diagnostics)) {
+    graph.diagnostics = graph.diagnostics.map(d =>
+      typeof d === 'string' ? sanitizeString(d) : sanitizeValue(d, 'diagnostic'));
+  }
+
+  graph.sanitizedVersion = SANITIZER_VERSION;
+  return graph;
+}

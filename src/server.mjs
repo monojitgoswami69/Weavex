@@ -5,8 +5,10 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { analyze } from './analyze.mjs';
 import { watch } from './sync.mjs';
-import { impact, neighborhood } from './impact.mjs';
+import { impact, neighborhood, normalizeImpactOptions } from './impact.mjs';
 import { diffGraphs } from './diff.mjs';
+import { createWorktreeAnalyzer } from './worktree.mjs';
+import { sanitizeGraph } from './sanitize.mjs';
 import { canonicalLabel, nodeMeta, edgeMeta, NODE_TYPES, EDGE_TYPES } from './schema.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -230,16 +232,22 @@ export async function startServer({
       if (pathname === '/api/impact') {
         const symbol = reqUrl.searchParams.get('symbol');
         const revision = reqUrl.searchParams.get('revision') || 'WORKTREE';
-        const depthParam = reqUrl.searchParams.get('depth');
-        const maxDepth = depthParam ? Math.max(1, Number(depthParam)) : Infinity;
-        const edgesParam = reqUrl.searchParams.get('edges');
-        const edgeTypes = edgesParam ? edgesParam.split(',').map(s => s.trim()).filter(Boolean) : null;
-        const onlyTests = reqUrl.searchParams.get('tests') === '1' || reqUrl.searchParams.get('tests') === 'true';
         if (!symbol) { sendJson(res, 400, { error: 'Missing symbol parameter' }); return; }
+        let opts;
+        try {
+          opts = normalizeImpactOptions({
+            depth: reqUrl.searchParams.get('depth'),
+            edges: reqUrl.searchParams.get('edges'),
+            tests: reqUrl.searchParams.get('tests'),
+          });
+        } catch (err) {
+          sendJson(res, 400, { error: err.message });
+          return;
+        }
         const graph = loadRevision(revision);
         if (!graph) { sendJson(res, 404, { error: `No graph found for revision "${revision}"` }); return; }
         try {
-          const results = impact(graph, symbol, { maxDepth, edgeTypes, onlyTests });
+          const results = impact(graph, symbol, opts);
           sendJson(res, 200, {
             symbol,
             revision,
@@ -251,6 +259,8 @@ export async function startServer({
               file: r.node.file ?? null,
               line: r.node.line ?? null,
               hops: r.hops,
+              direct: r.direct,
+              confidence: r.confidence,
               isTest: r.isTest,
               path: r.path,
               relations: r.relations,
@@ -409,11 +419,12 @@ export async function startServer({
 
   if (openBrowser) openUrlInBrowser(url);
 
-  // Start live filesystem/git watcher
+  // Start live filesystem/git watcher using the shared summary-preserving worktree analyzer
   let stopWatcher;
   if (enableWatch) {
     try {
-      stopWatcher = await watch(absRoot, store, analyze, (graph) => {
+      const analyzeWorktree = createWorktreeAnalyzer({ store, enableEnrich: false });
+      stopWatcher = await watch(absRoot, store, analyzeWorktree, (graph) => {
         syncStatus = {
           state: graph.phase === 'structural' ? 'updating' : 'synced',
           phase: graph.phase ?? 'complete',

@@ -1,15 +1,78 @@
 import { createHash } from 'node:crypto';
+import { sanitizeString } from './sanitize.mjs';
 
 const MAX_REQUESTS = 24;
 const CONCURRENCY = 3;
 const REQUEST_TIMEOUT_MS = 8_000;
 const TOTAL_TIMEOUT_MS = 30_000;
+const MAX_DEP_FACTS = 24;
+
+// Architectural dependency edges that influence what a symbol does and therefore
+// should invalidate its cached AI summary when the target changes.
+const RELEVANT_DEPENDENCY_EDGES = new Set([
+  'calls',
+  'requests',
+  'fetches',
+  'submits_to',
+  'handles',
+  'reads_from',
+  'writes_to',
+  'deletes_from',
+  'queries',
+  'maps_to',
+  'uses_type',
+  'accepts_type',
+  'returns_type',
+  'renders',
+  'uses_hook',
+  'uses_store',
+  'invokes_action',
+  'publishes',
+  'subscribes_to',
+  'enqueues',
+  'consumes',
+  'intercepts',
+  'protects',
+  'injects',
+]);
+
 const cleanJson = (value) => JSON.stringify(value);
 const digest = (value) => createHash('sha256').update(cleanJson(value)).digest('hex');
 
+/** Strict allowlist of safe node metadata sent to optional AI endpoints or used for digesting. */
+function baseFacts(node, graph) {
+  if (!node) return {};
+  return {
+    id: node.id,
+    name: node.name,
+    type: node.type,
+    kind: node.kind ?? null,
+    file: node.file ?? null,
+    fileHash: node.file ? graph.files?.[node.file] ?? null : null,
+    line: node.line ?? null,
+    endLine: node.endLine ?? null,
+    className: node.className ?? null,
+    method: node.method ?? null,
+    path: node.path ?? null,
+  };
+}
+
+function buildRelevantEdgeMap(graph, nodes) {
+  const outgoing = new Map();
+  for (const edge of graph.edges ?? []) {
+    const label = String(edge.label ?? '').toLowerCase();
+    if (!RELEVANT_DEPENDENCY_EDGES.has(label)) continue;
+    if (!nodes.has(edge.source) || !nodes.has(edge.target)) continue;
+    let list = outgoing.get(edge.source);
+    if (!list) outgoing.set(edge.source, list = []);
+    list.push({ target: edge.target, label });
+  }
+  return outgoing;
+}
+
 /**
  * Keep summaries from a previous graph only when the symbol, its file hash,
- * and its current call dependencies still match the summary's input digest.
+ * and its current architectural dependencies still match the summary's input digest.
  */
 export function retainSummaries(graph, previous) {
   if (!Array.isArray(graph?.nodes) || !Array.isArray(graph?.edges)) return graph;
@@ -21,13 +84,14 @@ export function retainSummaries(graph, previous) {
     if (typeof node.summary !== 'string' && typeof old?.summary === 'string') node.summary = old.summary;
     if (typeof node.summaryDigest !== 'string' && typeof old?.summaryDigest === 'string') node.summaryDigest = old.summaryDigest;
   }
-  const { components, componentOf, order } = callComponents(graph, nodes);
+  const outgoing = buildRelevantEdgeMap(graph, nodes);
+  const { components, componentOf, order } = dependencyComponents(nodes, outgoing);
   for (const componentIndex of order) {
     const members = components[componentIndex];
     const internal = new Set(members);
     const internalFacts = members.map((id) => baseFacts(nodes.get(id), graph)).sort((a, b) => a.id.localeCompare(b.id));
-    const external = dependencyFacts(members, internal, graph, nodes, componentOf);
-    const cyclic = members.length > 1 || hasSelfEdge(members[0], graph);
+    const external = dependencyFacts(members, internal, graph, nodes, componentOf, outgoing);
+    const cyclic = members.length > 1 || hasSelfEdge(members[0], outgoing);
     for (const id of members) {
       const node = nodes.get(id);
       const expected = summaryInputDigest(node, graph, cyclic ? internalFacts : [], external);
@@ -42,7 +106,7 @@ export function retainSummaries(graph, previous) {
 
 /**
  * Optionally enrich graph nodes with short descriptions. The payload contains
- * graph facts only; it never includes source text or credentials.
+ * strictly allowlisted graph metadata only; it never includes source text or credentials.
  */
 export async function enrich(graph, previous) {
   if (!Array.isArray(graph?.nodes) || !Array.isArray(graph?.edges)) return graph;
@@ -55,7 +119,8 @@ export async function enrich(graph, previous) {
   if (!['http:', 'https:'].includes(parsedUrl.protocol) || !parsedUrl.pathname.includes('/chat/completions')) return graph;
 
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
-  const { components, componentOf, order } = callComponents(graph, nodes);
+  const outgoing = buildRelevantEdgeMap(graph, nodes);
+  const { components, componentOf, order } = dependencyComponents(nodes, outgoing);
   const controller = new AbortController();
   const totalTimer = setTimeout(() => controller.abort(new Error('Enrichment time budget exceeded')), TOTAL_TIMEOUT_MS);
   let remaining = MAX_REQUESTS;
@@ -65,8 +130,8 @@ export async function enrich(graph, previous) {
       const members = components[componentIndex];
       const internal = new Set(members);
       const internalFacts = members.map((id) => baseFacts(nodes.get(id), graph)).sort((a, b) => a.id.localeCompare(b.id));
-      const external = dependencyFacts(members, internal, graph, nodes, componentOf);
-      const cyclic = members.length > 1 || hasSelfEdge(members[0], graph);
+      const external = dependencyFacts(members, internal, graph, nodes, componentOf, outgoing);
+      const cyclic = members.length > 1 || hasSelfEdge(members[0], outgoing);
       const pending = [];
       for (const id of members) {
         const node = nodes.get(id);
@@ -91,7 +156,7 @@ export async function enrich(graph, previous) {
         }));
         for (const result of results) {
           if (result.summary) {
-            result.node.summary = result.summary;
+            result.node.summary = sanitizeString(result.summary);
             result.node.summaryDigest = result.inputDigest;
           } else if (result.error && result.error.name !== 'AbortError' && !controller.signal.aborted) {
             graph.diagnostics ??= [];
@@ -138,50 +203,49 @@ async function requestSummary(node, graph, internalFacts, externalFacts, model, 
   }
 }
 
-function baseFacts(node, graph) {
-  if (!node) return {};
-  return {
-    id: node.id,
-    name: node.name,
-    type: node.type,
-    file: node.file,
-    fileHash: node.file ? graph.files?.[node.file] ?? null : null,
-    line: node.line ?? null,
-    endLine: node.endLine ?? null,
-    className: node.className ?? null,
-  };
-}
-
-function dependencyFacts(members, internal, graph, nodes, componentOf) {
+function dependencyFacts(members, internal, graph, nodes, componentOf, outgoing) {
   const found = new Map();
-  for (const id of members) for (const edge of graph.edges) {
-    if (edge.label !== 'calls' || edge.source !== id || internal.has(edge.target)) continue;
-    const target = nodes.get(edge.target);
-    if (!target) continue;
-    found.set(target.id, {
-      ...baseFacts(target, graph),
-      summary: target.summary ?? null,
-      component: componentOf.get(target.id),
-    });
+  for (const id of members) {
+    for (const { target: targetId, label } of outgoing.get(id) ?? []) {
+      if (internal.has(targetId)) continue;
+      const target = nodes.get(targetId);
+      if (!target) continue;
+      const existing = found.get(target.id);
+      if (existing) {
+        if (!existing.relations.includes(label)) existing.relations.push(label);
+        continue;
+      }
+      found.set(target.id, {
+        ...baseFacts(target, graph),
+        relations: [label],
+        summary: target.summary ?? null,
+        component: componentOf.get(target.id),
+      });
+    }
   }
-  return [...found.values()].sort((a, b) => a.id.localeCompare(b.id));
+  return [...found.values()]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .slice(0, MAX_DEP_FACTS);
 }
 
 function summaryInputDigest(node, graph, internalFacts, externalFacts) {
   return digest({ symbol: baseFacts(node, graph), cycleMembers: internalFacts, dependencies: externalFacts });
 }
 
-function hasSelfEdge(id, graph) {
-  return graph.edges.some((edge) => edge.label === 'calls' && edge.source === id && edge.target === id);
+function hasSelfEdge(id, outgoing) {
+  return (outgoing.get(id) ?? []).some((item) => item.target === id);
 }
 
-// Tarjan SCCs make cyclic calls finite. The returned component order visits
-// callees before callers, so cached or freshly generated dependency summaries
-// are available when their callers are processed.
-function callComponents(graph, nodes) {
+// Tarjan SCCs make cyclic dependency graphs finite. The returned component order
+// visits dependencies before dependents so cached or freshly generated summaries
+// are available when downstream consumers are processed.
+function dependencyComponents(nodes, outgoing) {
   const adjacency = new Map([...nodes.keys()].map((id) => [id, []]));
-  for (const edge of graph.edges) if (edge.label === 'calls' && adjacency.has(edge.source) && adjacency.has(edge.target)) adjacency.get(edge.source).push(edge.target);
-  for (const list of adjacency.values()) list.sort();
+  for (const [source, list] of outgoing.entries()) {
+    if (!adjacency.has(source)) continue;
+    const targets = [...new Set(list.map(item => item.target))].sort();
+    adjacency.set(source, targets);
+  }
   let nextIndex = 0;
   const index = new Map();
   const low = new Map();

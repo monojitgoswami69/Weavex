@@ -1,6 +1,7 @@
 import { mkdirSync, existsSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { SANITIZER_VERSION, sanitizeGraph } from './sanitize.mjs';
 
 const STORE_DIRECTORY = '.weavex';
 const DATABASE_FILENAME = 'project.weavex';
@@ -72,12 +73,15 @@ function validateGraph(graph) {
   if (!graph.files || typeof graph.files !== 'object' || Array.isArray(graph.files)) {
     throw new TypeError('graph.files must be an object');
   }
+  if (graph.sanitizedVersion !== SANITIZER_VERSION) {
+    sanitizeGraph(graph);
+  }
   return JSON.stringify(graph);
 }
 
 /**
  * Open an existing project store.
- * @returns {{save(revision: string, graph: object): string, load(revision?: string): object|null, list(): string[], close(): void}}
+ * @returns {{save(revision: string, graph: object): string, load(revision?: string): object|null, list(): string[], listMeta(): Array<object>, close(): void}}
  */
 export function openStore(root) {
   const file = databasePath(root);
@@ -96,6 +100,36 @@ export function openStore(root) {
     save(revision, graph) {
       ensureOpen();
       validateRevision(revision);
+      // Never allow an intermediate structural preview to overwrite a completed snapshot.
+      if (graph?.phase === 'structural') {
+        const existingRow = db.prepare('SELECT graph_json FROM snapshots WHERE revision = ?').get(revision);
+        if (existingRow) {
+          try {
+            const parsed = JSON.parse(existingRow.graph_json);
+            if (parsed.phase === 'complete') return revision;
+          } catch {}
+        }
+      }
+      // Preserve valid summaries if a competing writer had enriched the same file hashes.
+      if (revision === 'WORKTREE' && Array.isArray(graph?.nodes) && !graph.nodes.some(n => n.summary)) {
+        const existingRow = db.prepare('SELECT graph_json FROM snapshots WHERE revision = ?').get(revision);
+        if (existingRow) {
+          try {
+            const existing = JSON.parse(existingRow.graph_json);
+            if (existing.worktreeKey && existing.worktreeKey === graph.worktreeKey && existing.nodes?.some(n => n.summary)) {
+              const byId = new Map(existing.nodes.filter(n => n.summary).map(n => [n.id, n]));
+              for (const n of graph.nodes) {
+                const prev = byId.get(n.id);
+                if (prev) {
+                  n.summary = prev.summary;
+                  n.summaryDigest = prev.summaryDigest;
+                }
+              }
+            }
+          } catch {}
+        }
+      }
+
       const graphJson = validateGraph(graph);
       const nodeCount = graph.nodes.length;
       const edgeCount = graph.edges.length;
@@ -136,7 +170,13 @@ export function openStore(root) {
       ensureOpen();
       validateRevision(revision);
       const row = db.prepare('SELECT graph_json FROM snapshots WHERE revision = ?').get(revision);
-      return row ? JSON.parse(row.graph_json) : null;
+      if (!row) return null;
+      const parsed = JSON.parse(row.graph_json);
+      // Safe non-destructive remediation for snapshots persisted prior to sanitizer v1.
+      if (parsed && parsed.sanitizedVersion !== SANITIZER_VERSION) {
+        sanitizeGraph(parsed);
+      }
+      return parsed;
     },
 
     list() {

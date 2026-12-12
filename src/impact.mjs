@@ -1,24 +1,51 @@
 import { canonicalLabel, edgeMeta, buildAdjacencyIndex } from './schema.mjs';
 
 /**
+ * Validate and normalize impact query options consistently for CLI and HTTP API.
+ */
+export function normalizeImpactOptions({ depth, edges, tests } = {}) {
+  let maxDepth = Infinity;
+  if (depth !== undefined && depth !== null && depth !== '') {
+    const parsed = Number(depth);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new Error('--depth must be a positive integer');
+    }
+    maxDepth = parsed;
+  }
+
+  let edgeTypes = null;
+  if (Array.isArray(edges)) {
+    const list = edges.map(s => canonicalLabel(s)).filter(Boolean);
+    if (list.length) edgeTypes = new Set(list);
+  } else if (typeof edges === 'string' && edges.trim()) {
+    const list = edges.split(',').map(s => canonicalLabel(s)).filter(Boolean);
+    if (list.length) edgeTypes = new Set(list);
+  }
+
+  const onlyTests = tests === true || tests === '1' || tests === 'true';
+  return { maxDepth, edgeTypes, onlyTests };
+}
+
+/**
  * Relationship-aware blast radius engine.
  *
- * Uses propagation semantics from `src/schema.mjs`:
- *   - 'reverse': changing `target` impacts `source` (imports, calls, reads_from, fetches, etc.)
- *   - 'forward': changing `source` impacts `target` (intercepts, protects, handles, migrates, etc.)
+ * Separates storage direction from change propagation direction:
+ *   - 'reverse': changing `target` impacts `source` (imports, calls, handles, reads_from, fetches, tests, etc.)
+ *   - 'forward': changing `source` impacts `target` (intercepts, protects, migrates, publishes, enqueues, etc.)
  *   - 'both': tight bidirectional coupling
- *   - 'none': containment / metadata edges (contains, belongs_to, exports, modified_by, etc.)
- *             are NEVER traversed, preventing entire-repository blast radius explosion.
+ *   - 'none': structural containment / metadata edges (contains, belongs_to, exports, modified_by, etc.)
+ *             are NEVER traversed generally, avoiding whole-repository blast radius explosion.
  *
- * Backward compatible:
- *   `impact(graph, symbol)` returns an array of `{ node, path, hops, relations, evidence, isTest }`.
- *   Each item still has `.node` and `.path` (array of node IDs from target to impacted node).
+ * Dedicated schema rule:
+ *   When a `column` node changes, propagate one upward step across `table --contains--> column`
+ *   to reach the owning `table` (and from there any queries/services/routes/clients), without ever
+ *   traversing arbitrary `contains` edges between files/directories/repos.
  */
 export function impact(graph, symbol, options = {}) {
   const {
     maxDepth = Infinity,
-    edgeTypes = null,      // optional Set/Array of allowed edge labels (lowercase)
-    onlyTests = false,     // if true, return only test_suite / test_case nodes
+    edgeTypes = null,
+    onlyTests = false,
     includeAllDirections = false,
   } = options;
 
@@ -40,7 +67,6 @@ export function impact(graph, symbol, options = {}) {
 
   const { byId } = buildAdjacencyIndex({ nodes, edges });
 
-  // Build propagation adjacency: nodeId -> Array<{ neighbor, edge, direction }>
   const propagate = new Map();
   const pushNeighbor = (from, to, edge, direction) => {
     let list = propagate.get(from);
@@ -50,19 +76,29 @@ export function impact(graph, symbol, options = {}) {
 
   for (const edge of edges) {
     const label = canonicalLabel(edge.label);
-    if (allowedLabels && !allowedLabels.has(label)) continue;
     if (!byId.has(edge.source) || !byId.has(edge.target)) continue;
+    const srcNode = byId.get(edge.source);
+    const tgtNode = byId.get(edge.target);
+
+    // Special schema-column propagation: changing a column impacts its owning table/model
+    if (label === 'contains' && canonicalLabel(tgtNode.type) === 'column' &&
+        ['table', 'collection', 'model'].includes(canonicalLabel(srcNode.type))) {
+      if (!allowedLabels || allowedLabels.has('contains')) {
+        pushNeighbor(edge.target, edge.source, edge, 'reverse');
+      }
+      continue;
+    }
+
+    if (allowedLabels && !allowedLabels.has(label)) continue;
     const meta = edgeMeta(label);
     const dir = includeAllDirections && meta.impactDirection !== 'none'
       ? 'both'
       : meta.impactDirection;
     if (dir === 'none') continue;
     if (dir === 'reverse' || dir === 'both') {
-      // Changing target impacts source
       pushNeighbor(edge.target, edge.source, edge, 'reverse');
     }
     if (dir === 'forward' || dir === 'both') {
-      // Changing source impacts target
       pushNeighbor(edge.source, edge.target, edge, 'forward');
     }
   }
@@ -72,7 +108,7 @@ export function impact(graph, symbol, options = {}) {
   }
 
   const queue = [{ id: target.id, depth: 0 }];
-  const visited = new Map([[target.id, { path: [target.id], relations: [], evidence: [] }]]);
+  const visited = new Map([[target.id, { path: [target.id], relations: [], evidence: [], definite: true }]]);
 
   for (let head = 0; head < queue.length; head++) {
     const { id: current, depth } = queue[head];
@@ -83,8 +119,10 @@ export function impact(graph, symbol, options = {}) {
       const ev = Array.isArray(edge.evidence) && edge.evidence.length
         ? edge.evidence[0]
         : (edge.file || edge.detector ? { file: edge.file ?? null, line: edge.line ?? null, detector: edge.detector ?? 'core', provenance: edge.provenance } : null);
+      const stepDefinite = edge.provenance === 'RESOLVED' || edge.provenance === 'EXTRACTED' || edge.provenance === 'OBSERVED';
       visited.set(neighbor, {
         path: [...currentState.path, neighbor],
+        definite: currentState.definite && stepDefinite,
         relations: [...currentState.relations, {
           from: current,
           to: neighbor,
@@ -113,6 +151,8 @@ export function impact(graph, symbol, options = {}) {
         node,
         path: state.path,
         hops: state.path.length - 1,
+        direct: state.path.length === 2,
+        confidence: state.definite ? 'definite' : 'possible',
         relations: state.relations,
         evidence: state.evidence,
         isTest: isTestNode(node),

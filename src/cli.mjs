@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { initStore, openStore, databasePath } from './store.mjs';
 import { analyze } from './analyze.mjs';
 import { history, sync, watch } from './sync.mjs';
+import { createWorktreeAnalyzer } from './worktree.mjs';
 
 const [command, ...args] = process.argv.slice(2);
 
@@ -42,19 +43,12 @@ Usage:
   weavex serve [directory] [--port N] [--no-open]`);
 }
 
-async function analyzeWorkingTree(files, previous, onStructure) {
-  const graph = await analyze(files, previous, onStructure);
-  if (args.includes('--enrich')) {
-    store.save('WORKTREE', graph);
-    const { enrich } = await import('./enrich.mjs');
-    await enrich(graph, previous);
-    const count = graph.nodes.filter(node => node.summary).length;
-    console.log(`AI summaries available for ${count} symbols`);
-  } else if (previous?.nodes.some(node => node.summary)) {
-    const { retainSummaries } = await import('./enrich.mjs');
-    retainSummaries(graph, previous);
-  }
-  return graph;
+function analyzeWorkingTree() {
+  return createWorktreeAnalyzer({
+    store,
+    enableEnrich: args.includes('--enrich'),
+    onEnrichSummary: (count) => console.log(`AI summaries available for ${count} symbols`),
+  });
 }
 
 let store;
@@ -72,7 +66,7 @@ try {
   } else if (command === 'init') {
     initStore(root);
     store = openStore(root);
-    await sync(root, store, analyzeWorkingTree);
+    await sync(root, store, analyzeWorkingTree());
     console.log(`Initialized Weavex in ${root}`);
   } else if (command === 'status') {
     if (!existsSync(databasePath(root))) {
@@ -105,7 +99,7 @@ try {
     }
   } else if (command === 'sync') {
     store = openStore(root);
-    const graph = await sync(root, store, analyzeWorkingTree);
+    const graph = await sync(root, store, analyzeWorkingTree());
     console.log(`Indexed ${graph.nodes.length} nodes and ${graph.edges.length} edges in ${root}`);
   } else if (command === 'history') {
     const limit = historyLimit === undefined ? 20 : Number(historyLimit);
@@ -120,7 +114,7 @@ try {
     process.once('SIGINT', finish);
     process.once('SIGTERM', finish);
     try {
-      const stop = await watch(root, store, analyzeWorkingTree, graph => {
+      const stop = await watch(root, store, analyzeWorkingTree(), graph => {
         const stage = graph.phase === 'structural' ? 'Parsed' : 'Indexed';
         console.log(`${stage} ${graph.nodes.length} nodes and ${graph.edges.length} edges`);
       });
@@ -137,19 +131,19 @@ try {
     const revision = revisionFlag >= 0 ? args[revisionFlag + 1] : 'WORKTREE';
     if (!revision) throw new Error('--revision requires a revision ID');
     const depthRaw = flagValue('--depth');
-    const maxDepth = depthRaw !== undefined ? Number(depthRaw) : Infinity;
-    if (depthRaw !== undefined && (!Number.isInteger(maxDepth) || maxDepth < 1)) {
-      throw new Error('--depth must be a positive integer');
-    }
     const edgesRaw = flagValue('--edges');
-    const edgeTypes = edgesRaw ? edgesRaw.split(',').map(s => s.trim()).filter(Boolean) : null;
-    const onlyTests = args.includes('--tests');
+    const testsFlag = args.includes('--tests');
     const asJson = args.includes('--json');
 
     store = openStore(root);
     const graph = store.load(revision);
     if (!graph) throw new Error(`No graph is saved for ${revision}. Run "weavex sync" first.`);
-    const { impact } = await import('./impact.mjs');
+    const { impact, normalizeImpactOptions } = await import('./impact.mjs');
+    const { maxDepth, edgeTypes, onlyTests } = normalizeImpactOptions({
+      depth: depthRaw,
+      edges: edgesRaw,
+      tests: testsFlag,
+    });
     const results = impact(graph, symbol, { maxDepth, edgeTypes, onlyTests });
     if (asJson) {
       console.log(JSON.stringify({
@@ -163,6 +157,8 @@ try {
           file: r.node.file ?? null,
           line: r.node.line ?? null,
           hops: r.hops,
+          direct: r.direct,
+          confidence: r.confidence,
           isTest: r.isTest,
           path: r.path,
           relations: r.relations,

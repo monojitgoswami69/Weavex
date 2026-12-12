@@ -9,7 +9,9 @@
  *   tests continue to work unchanged.
  */
 
-export const SCHEMA_VERSION = 2;
+import { sanitizeGraph, sanitizeValue } from './sanitize.mjs';
+
+export const SCHEMA_VERSION = 3;
 
 export const PROVENANCE = Object.freeze({
   OBSERVED: 'OBSERVED',       // Reserved for future runtime instrumentation
@@ -161,8 +163,8 @@ export const EDGE_TYPES = Object.freeze({
 
   // Networking
   exposes: { group: 'networking', impactDirection: 'none', description: 'Service/router exposes endpoint' },
-  routes: { group: 'networking', impactDirection: 'forward', description: 'File/router defines route' },
-  handles: { group: 'networking', impactDirection: 'forward', description: 'Route/endpoint dispatches to handler' },
+  routes: { group: 'networking', impactDirection: 'none', description: 'File/router defines route' },
+  handles: { group: 'networking', impactDirection: 'reverse', description: 'Route/endpoint dispatches to handler (changing handler breaks route)' },
   mounts: { group: 'networking', impactDirection: 'forward', description: 'App/router mounts sub-router at prefix' },
   intercepts: { group: 'networking', impactDirection: 'forward', description: 'Middleware intercepts route/router' },
   protects: { group: 'networking', impactDirection: 'forward', description: 'Auth guard/middleware protects endpoint' },
@@ -475,6 +477,7 @@ export function validateAndReconcile(graph) {
   graph.edges = [...uniqueEdges.values()];
   graph.unresolved = (graph.unresolved ?? []).map(item => ({ ...item, provenance: 'UNRESOLVED' }));
   graph.schemaVersion = SCHEMA_VERSION;
+  sanitizeGraph(graph);
 
   // Compute summary stats for fast UI/CLI inspection
   const nodesByType = {};
