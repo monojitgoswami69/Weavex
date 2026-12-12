@@ -441,6 +441,7 @@ for p in paths:
         method = callee[-1]
         if not force and method not in FRAMEWORK_CALL_NAMES: return
         entry = {'scopeId': owner_id, 'method': method, 'line': n.lineno}
+        if method == 'add_url_rule' and scope: entry['scope'] = '.'.join(scope)
         if len(callee) > 1: entry['receiver'] = '.'.join(callee[:-1])
         args = [v for v in (extract_value(a) for a in n.args[:12]) if v is not None]
         if args: entry['args'] = args

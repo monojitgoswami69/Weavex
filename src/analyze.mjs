@@ -160,4 +160,4 @@ export async function analyze(files, previous, onStructure) {
   return graph;
 }
 
-analyze.pipelineVersion = 5;
+analyze.pipelineVersion = 6;

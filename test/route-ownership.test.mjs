@@ -96,3 +96,24 @@ def test_second(app):
     assert.equal(links[0].target, 'function:test_routes.py:' + route.metadata.owner.split('.')[0] + '.index');
   }
 });
+
+test('Flask add_url_rule fixtures reusing app and handler names retain separate scopes', async () => {
+  const graph = await analyze({ 'test_routes.py': `
+from flask import Flask
+
+def test_first(app):
+    def index(): return 'one'
+    app.add_url_rule('/', view_func=index)
+
+def test_second(app):
+    def index(): return 'two'
+    app.add_url_rule('/', view_func=index)
+` });
+  const routes = graph.nodes.filter(n => n.type === 'route');
+  assert.equal(routes.length, 2);
+  for (const route of routes) {
+    const links = graph.edges.filter(e => e.source === route.id && e.label === 'handles');
+    assert.equal(links.length, 1);
+    assert.equal(links[0].target, 'function:test_routes.py:' + route.metadata.owner.split('.')[0] + '.index');
+  }
+});

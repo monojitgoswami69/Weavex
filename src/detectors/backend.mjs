@@ -1324,6 +1324,31 @@ function detectPythonBackend(input, graph, builder, counts) {
       }
     }
 
+    // Flask add_url_rule('/path', view_func=handler, methods=['GET'])
+    for (const call of m.calls ?? []) {
+      if (call.method === 'add_url_rule' && typeof call.args?.[0] === 'string') {
+        const fullPath = normalizeRoutePath(call.args[0]);
+        const viewExpr = call.kwargs?.view_func ?? call.args?.[2];
+        const methods = Array.isArray(call.kwargs?.methods)
+          ? call.kwargs.methods.filter(x => typeof x === 'string').map(x => x.toUpperCase())
+          : ['GET'];
+        const receiver = call.receiver ?? 'app';
+        const owner = call.scope ? `${call.scope}.${receiver}` : receiver;
+        const name = typeof viewExpr === 'string' ? viewExpr.replace(/\.as_view$/, '') : undefined;
+        const qualified = call.scope ? `${call.scope}.${name}` : name;
+        const local = name && (m.functions?.find(f => f.id === `function:${file}:${qualified}`)
+          ?? m.classes?.find(c => c.id === `class:${file}:${qualified}`));
+        const id = local?.id ?? resolvePySymbol(file, viewExpr)?.nodeId;
+        for (const method of methods) {
+          const baseRouteId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
+          if (!owners.has(baseRouteId)) owners.set(baseRouteId, new Set());
+          owners.get(baseRouteId).add(owner);
+          registrations.push({ baseRouteId, owner, method, fullPath, framework: 'flask',
+            fn: { id, name, line: call.line } });
+        }
+      }
+    }
+
     for (const { baseRouteId, owner, method, fullPath, fn, framework } of registrations) {
       const routeId = owners.get(baseRouteId).size > 1
         ? `${baseRouteId}:${encodeURIComponent(owner)}` : baseRouteId;
@@ -1339,36 +1364,8 @@ function detectPythonBackend(input, graph, builder, counts) {
         metadata: { framework, owner, params: extractRouteParams(fullPath), handler: fn.name },
       });
       builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: fn.line });
-      builder.addEdge({ source: routeId, target: fn.id, label: 'handles', provenance: 'RESOLVED', detector: 'backend', file, line: fn.line });
+      if (fn.id) builder.addEdge({ source: routeId, target: fn.id, label: 'handles', provenance: 'RESOLVED', detector: 'backend', file, line: fn.line });
       counts.endpoints++;
-    }
-
-    // Flask add_url_rule('/path', view_func=handler, methods=['GET'])
-    for (const call of m.calls ?? []) {
-      if (call.method === 'add_url_rule' && typeof call.args?.[0] === 'string') {
-        const fullPath = normalizeRoutePath(call.args[0]);
-        const viewExpr = call.kwargs?.view_func ?? call.args?.[2];
-        const methods = Array.isArray(call.kwargs?.methods)
-          ? call.kwargs.methods.filter(x => typeof x === 'string').map(x => x.toUpperCase())
-          : ['GET'];
-        const target = typeof viewExpr === 'string' ? resolvePySymbol(file, viewExpr) : null;
-        for (const method of methods) {
-          const routeId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
-          builder.addNode({
-            id: routeId,
-            name: `${method} ${fullPath}`,
-            type: 'route',
-            file,
-            line: call.line,
-            method,
-            path: fullPath,
-            metadata: { framework: 'flask', params: extractRouteParams(fullPath) },
-          });
-          builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: call.line });
-          if (target) builder.addEdge({ source: routeId, target: target.nodeId, label: 'handles', provenance: 'RESOLVED', detector: 'backend', file, line: call.line });
-          counts.endpoints++;
-        }
-      }
     }
   }
 
