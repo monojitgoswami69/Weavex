@@ -185,11 +185,17 @@ void main() {
   outColor = vec4(v_color.rgb, v_color.a * alpha);
 }`;
 
+// Keep pointer picking and the vertex shader on the same screen-space scale.
+function radiusScale(scale: number) {
+  return Math.pow(Math.max(0.25, Math.min(4, scale)), 0.38);
+}
+
 const NODE_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_corner; // [-1..1]
 layout(location = 1) in vec2 a_pos;
-layout(location = 2) in float a_radiusPx;
+layout(location = 2) in vec2 a_size; // base radius and highlight multiplier
+uniform vec3 u_radius; // zoom factor, minimum and maximum CSS pixels
 layout(location = 3) in vec4 a_color;
 layout(location = 4) in float a_shape;
 layout(location = 5) in float a_ring; // 0 none, 1 hub/shared, 2 highlighted, 3 selected
@@ -206,16 +212,17 @@ out float v_pxRadius;
 
 void main() {
   vec2 screenCenter = (a_pos - u_cam) * u_scale + u_resolution * 0.5;
-  float pad = a_ring > 0.5 ? 4.0 : 2.0;
-  float extent = a_radiusPx + pad;
+  float radius = clamp(a_size.x * u_radius.x, u_radius.y, u_radius.z) * a_size.y;
+  float pad = a_ring > 0.5 ? max(4.0, radius * 0.4 + 2.0) : 2.0;
+  float extent = radius + pad;
   vec2 screenPos = screenCenter + a_corner * extent;
   vec2 ndc = (screenPos / u_resolution) * 2.0 - 1.0;
   gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
-  v_uv = a_corner * (extent / max(1.0, a_radiusPx));
+  v_uv = a_corner * (extent / max(1.0, radius));
   v_color = a_color;
   v_shape = a_shape;
   v_ring = a_ring;
-  v_pxRadius = a_radiusPx;
+  v_pxRadius = radius;
 }`;
 
 const NODE_FS = `#version 300 es
@@ -435,6 +442,7 @@ export default function GraphView(props: GraphViewProps) {
   // GPU + picking state refs
   const glStateRef = useRef<{
     gl: WebGL2RenderingContext;
+    software: boolean;
     nodeProg: WebGLProgram;
     edgeProg: WebGLProgram;
     nodeVao: WebGLVertexArrayObject;
@@ -454,13 +462,17 @@ export default function GraphView(props: GraphViewProps) {
   const renderDataRef = useRef<{
     nodeCount: number;
     edgeCount: number;
-    nodeRadiiWorld: Float32Array;
+    nodeSizes: Float32Array;
+    minPxRadius: number;
+    maxPxRadius: number;
+    maxPickRadius: number;
     nodeVisible: Uint8Array;
     neighborMask: Uint8Array;
     pickGrid: Map<number, number[]>;
     pickCell: number;
     nodeIndexById: Map<string, number>;
     nodePositions: Float32Array;
+    strokeColors: string[] | null;
     edgeColors: Float32Array;
     edgeWidths: Float32Array;
     edgeVisible: Uint8Array;
@@ -531,13 +543,12 @@ export default function GraphView(props: GraphViewProps) {
     }
 
     const nodeVisible = new Uint8Array(V);
-    const nodeRadiiPx = new Float32Array(V);
-    const nodeRadiiWorld = new Float32Array(V);
+    const nodeSizes = new Float32Array(V * 2);
+    let maxPickRadius = 0;
     const nodeColors = new Float32Array(V * 4);
     const nodeShapes = new Float32Array(V);
     const nodeRings = new Float32Array(V);
 
-    const scale = camRef.current.scale;
     const minPxRadius = st.lod === 'all' ? 3.0 : V > 2000 ? 3.4 : 4.2;
     const maxPxRadius = st.lod === 'overview' ? 24 : 18;
 
@@ -568,10 +579,8 @@ export default function GraphView(props: GraphViewProps) {
       else baseW = 3.2;
       baseW += Math.min(3.5, Math.sqrt(deg) * 0.35);
 
-      const zoomFactor = Math.pow(Math.max(0.25, Math.min(4.0, scale)), 0.38);
-      const pxRad = hidden ? 0 : Math.max(minPxRadius, Math.min(maxPxRadius, baseW * zoomFactor));
-      nodeRadiiPx[i] = pxRad;
-      nodeRadiiWorld[i] = pxRad / Math.max(0.01, scale);
+      nodeSizes[i * 2] = baseW;
+      nodeSizes[i * 2 + 1] = 1;
 
       nodeShapes[i] = isHub ? SHAPE_INDEX.hexagon : (SHAPE_INDEX[typeName === 'application' || typeName === 'service' ? 'hexagon' : (GROUP_COLORS[grp] ? (grp === 'frontend' ? 'diamond' : grp === 'backend' ? 'hexagon' : grp === 'data' ? 'octagon' : grp === 'async' ? 'triangle' : grp === 'infra' ? 'pentagon' : grp === 'testing' ? 'ring' : grp === 'structure' ? 'square' : 'circle') : 'circle')] ?? 0);
 
@@ -594,28 +603,28 @@ export default function GraphView(props: GraphViewProps) {
 
       if (st.diffSets) {
         if (st.diffSets.added.has(id)) {
-          hex = '#10b981'; ring = 2; nodeRadiiPx[i] *= 1.28;
+          hex = '#10b981'; ring = 2; nodeSizes[i * 2 + 1] *= 1.28;
         } else if (st.diffSets.changed.has(id)) {
-          hex = '#f59e0b'; ring = 2; nodeRadiiPx[i] *= 1.18;
+          hex = '#f59e0b'; ring = 2; nodeSizes[i * 2 + 1] *= 1.18;
         } else {
           hex = st.theme === 'dark' ? '#1e293b' : '#cbd5e1'; alpha = 0.35; ring = 0;
         }
       } else if (st.highlightSet.size > 0) {
         if (st.highlightSet.has(id)) {
-          hex = '#38bdf8'; ring = 3; nodeRadiiPx[i] *= 1.3;
+          hex = '#38bdf8'; ring = 3; nodeSizes[i * 2 + 1] *= 1.3;
         } else {
           alpha = 0.25;
         }
       } else if (st.hasImpact && st.selectedId) {
         const hops = view.nodes.impactHops[i];
         if (id === st.selectedId) {
-          hex = impactStyle('selected', st.theme).color; ring = 3; nodeRadiiPx[i] *= 1.45;
+          hex = impactStyle('selected', st.theme).color; ring = 3; nodeSizes[i * 2 + 1] *= 1.45;
         } else if (hops < 255) {
           const cat = view.nodes.impactCategory[i];
           const tier = cat === 1 ? 'test' : cat === 2 ? 'support' : hops <= 1 ? 'direct' : hops <= 2 ? 'near' : 'far';
           hex = impactStyle(tier, st.theme).color;
           ring = 2;
-          nodeRadiiPx[i] *= 1.22;
+          nodeSizes[i * 2 + 1] *= 1.22;
         } else {
           hex = st.theme === 'dark' ? '#1e293b' : '#cbd5e1';
           alpha = 0.22;
@@ -623,9 +632,9 @@ export default function GraphView(props: GraphViewProps) {
         }
       } else if (activeIdx >= 0) {
         if (i === activeIdx) {
-          ring = 3; nodeRadiiPx[i] *= 1.35;
+          ring = 3; nodeSizes[i * 2 + 1] *= 1.35;
         } else if (neighborMask[i] > 0) {
-          ring = 2; nodeRadiiPx[i] *= 1.12;
+          ring = 2; nodeSizes[i * 2 + 1] *= 1.12;
         } else {
           alpha = 0.22;
           ring = 0;
@@ -642,12 +651,14 @@ export default function GraphView(props: GraphViewProps) {
       nodeColors[i * 4 + 2] = b;
       nodeColors[i * 4 + 3] = hidden ? 0 : alpha;
       nodeRings[i] = hidden ? 0 : ring;
+      if (!hidden) maxPickRadius = Math.max(maxPickRadius, maxPxRadius * nodeSizes[i * 2 + 1]);
     }
 
     // Build edge attributes
     const edgeP0 = new Float32Array(E * 2);
     const edgeP1 = new Float32Array(E * 2);
     const edgeColors = new Float32Array(E * 4);
+    const strokeColors = glState.software && E > 1000 ? new Array<string>(E) : null;
     const edgeWidths = new Float32Array(E);
     const edgeVisible = new Uint8Array(E);
 
@@ -707,7 +718,7 @@ export default function GraphView(props: GraphViewProps) {
           width = Math.max(1.8, width * 1.25);
           alpha = 0.92;
         } else {
-          alpha = st.focusMode || E > 2500 ? 0.0 : 0.1;
+          alpha = st.focusMode ? 0.0 : 0.12;
         }
       }
 
@@ -717,6 +728,7 @@ export default function GraphView(props: GraphViewProps) {
       }
 
       const [r, g, b] = rgbArrayFromHex(hex);
+      if (strokeColors) strokeColors[i] = hex;
       edgeColors[i * 4] = r;
       edgeColors[i * 4 + 1] = g;
       edgeColors[i * 4 + 2] = b;
@@ -743,7 +755,7 @@ export default function GraphView(props: GraphViewProps) {
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
     };
     upload(glState.nodePosBuf, pos);
-    upload(glState.nodeRadiusBuf, nodeRadiiPx);
+    upload(glState.nodeRadiusBuf, nodeSizes);
     upload(glState.nodeColorBuf, nodeColors);
     upload(glState.nodeShapeBuf, nodeShapes);
     upload(glState.nodeRingBuf, nodeRings);
@@ -756,14 +768,14 @@ export default function GraphView(props: GraphViewProps) {
     renderDataRef.current = {
       nodeCount: V,
       edgeCount: E,
-      nodeRadiiWorld,
+      nodeSizes, minPxRadius, maxPxRadius, maxPickRadius,
       nodeVisible,
       neighborMask,
       pickGrid,
       pickCell,
       nodeIndexById,
       nodePositions: pos,
-      edgeColors,
+      strokeColors, edgeColors,
       edgeWidths,
       edgeVisible,
     };
@@ -791,6 +803,7 @@ export default function GraphView(props: GraphViewProps) {
     const st = stateRef.current;
 
     // 1. Paint soft, borderless organic service territory contours (Layer 1)
+    let edgesPainted = false;
     const zoneCanvas = zoneCanvasRef.current;
     if (zoneCanvas) {
       if (zoneCanvas.width !== Math.floor(w * dpr) || zoneCanvas.height !== Math.floor(h * dpr)) {
@@ -822,6 +835,22 @@ export default function GraphView(props: GraphViewProps) {
             const [r, g, b] = hexToRgb01(hueHex).map((x) => Math.round(x * 255));
             const baseOpacity = reg.selected || reg.isolated ? (isDark ? 0.12 : 0.14) : (isDark ? 0.055 : 0.065);
 
+            // DevAtlas-style soft washes make sparse overview hubs read as a service.
+            // At finer levels retain the worker's actual subsystem contours.
+            if (st.lod === 'overview' || st.lod === 'architecture') {
+              const tint = [r, g, b].join(',');
+              zctx.save();
+              zctx.translate((reg.minX + reg.maxX) / 2, (reg.minY + reg.maxY) / 2);
+              zctx.scale(Math.max(1, (reg.maxX - reg.minX) / 2), Math.max(1, (reg.maxY - reg.minY) / 2));
+              const glow = zctx.createRadialGradient(0, 0, 0.12, 0, 0, 1);
+              glow.addColorStop(0, `rgba(${tint},${baseOpacity * 3})`);
+              glow.addColorStop(0.52, `rgba(${tint},${baseOpacity * 1.6})`);
+              glow.addColorStop(1, `rgba(${tint},0)`);
+              zctx.fillStyle = glow;
+              zctx.fillRect(-1, -1, 2, 2);
+              zctx.restore();
+              continue;
+            }
             for (const lvl of reg.levels) {
               zctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${(baseOpacity * lvl.alpha).toFixed(4)})`;
               for (const loop of lvl.loops) {
@@ -837,6 +866,34 @@ export default function GraphView(props: GraphViewProps) {
             }
           }
           zctx.restore();
+        }
+
+        // Software WebGL is slow at rasterizing thousands of thin triangles.
+        // Use DevAtlas-style culled Canvas strokes beneath the same GPU nodes.
+        if (rd.strokeColors) {
+          zctx.save();
+          zctx.translate(w / 2, h / 2);
+          zctx.scale(cam.scale, cam.scale);
+          zctx.translate(-cam.x, -cam.y);
+          const halfW = (w / 2 + 4) / cam.scale;
+          const halfH = (h / 2 + 4) / cam.scale;
+          for (let i = 0; i < rd.edgeCount; i++) {
+            if (!rd.edgeVisible[i]) continue;
+            const a = view.edges.source[i] * 2, b = view.edges.target[i] * 2;
+            const x = rd.nodePositions[a], y = rd.nodePositions[a + 1];
+            const tx = rd.nodePositions[b], ty = rd.nodePositions[b + 1];
+            if (Math.max(x, tx) < cam.x - halfW || Math.min(x, tx) > cam.x + halfW ||
+                Math.max(y, ty) < cam.y - halfH || Math.min(y, ty) > cam.y + halfH) continue;
+            zctx.strokeStyle = rd.strokeColors[i];
+            zctx.globalAlpha = rd.edgeColors[i * 4 + 3];
+            zctx.lineWidth = rd.edgeWidths[i] / cam.scale;
+            zctx.beginPath();
+            zctx.moveTo(x, y);
+            zctx.lineTo(tx, ty);
+            zctx.stroke();
+          }
+          zctx.restore();
+          edgesPainted = true;
         }
       }
     }
@@ -854,9 +911,9 @@ export default function GraphView(props: GraphViewProps) {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    if (rd.edgeCount > 0) {
+    if (!edgesPainted && rd.edgeCount > 0) {
       gl.useProgram(edgeProg);
       gl.uniform2f(gl.getUniformLocation(edgeProg, 'u_resolution'), w, h);
       gl.uniform2f(gl.getUniformLocation(edgeProg, 'u_cam'), cam.x, cam.y);
@@ -870,6 +927,7 @@ export default function GraphView(props: GraphViewProps) {
       gl.uniform2f(gl.getUniformLocation(nodeProg, 'u_resolution'), w, h);
       gl.uniform2f(gl.getUniformLocation(nodeProg, 'u_cam'), cam.x, cam.y);
       gl.uniform1f(gl.getUniformLocation(nodeProg, 'u_scale'), cam.scale);
+      gl.uniform3f(gl.getUniformLocation(nodeProg, 'u_radius'), radiusScale(cam.scale), rd.minPxRadius, rd.maxPxRadius);
       gl.bindVertexArray(nodeVao);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, rd.nodeCount);
     }
@@ -1147,7 +1205,7 @@ export default function GraphView(props: GraphViewProps) {
       return b;
     };
     const nodePosBuf = makeInstBuf(1, 2);
-    const nodeRadiusBuf = makeInstBuf(2, 1);
+    const nodeRadiusBuf = makeInstBuf(2, 2);
     const nodeColorBuf = makeInstBuf(3, 4);
     const nodeShapeBuf = makeInstBuf(4, 1);
     const nodeRingBuf = makeInstBuf(5, 1);
@@ -1164,7 +1222,10 @@ export default function GraphView(props: GraphViewProps) {
     const edgeColorBuf = makeInstBuf(3, 4);
     const edgeWidthBuf = makeInstBuf(4, 1);
 
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    const software = !!info && /swiftshader|llvmpipe|software rasterizer/i.test(gl.getParameter(info.UNMASKED_RENDERER_WEBGL));
     glStateRef.current = {
+      software,
       gl, nodeProg, edgeProg, nodeVao, edgeVao,
       nodePosBuf, nodeRadiusBuf, nodeColorBuf, nodeShapeBuf, nodeRingBuf,
       edgeP0Buf, edgeP1Buf, edgeColorBuf, edgeWidthBuf,
@@ -1223,11 +1284,11 @@ export default function GraphView(props: GraphViewProps) {
       fit: () => { if (viewRef.current) fitBounds(viewRef.current.bounds); },
       zoomIn: () => {
         camRef.current.scale = Math.min(12, camRef.current.scale * 1.32);
-        rebuildGpuAttributes();
+        schedulePaint();
       },
       zoomOut: () => {
         camRef.current.scale = Math.max(0.03, camRef.current.scale / 1.32);
-        rebuildGpuAttributes();
+        schedulePaint();
       },
       focusNode: (id: string) => {
         const rd = renderDataRef.current;
@@ -1284,16 +1345,19 @@ export default function GraphView(props: GraphViewProps) {
       const cy = Math.floor(wy / rd.pickCell);
       let bestIdx = -1;
       let bestDist = Infinity;
-      const hitPad = 4 / Math.max(0.05, camRef.current.scale);
-      for (let dx = -1; dx <= 1; dx++) {
-        for (let dy = -1; dy <= 1; dy++) {
+      const scale = camRef.current.scale;
+      const factor = radiusScale(scale);
+      const reach = Math.ceil((rd.maxPickRadius + 4) / (scale * rd.pickCell));
+      for (let dx = -reach; dx <= reach; dx++) {
+        for (let dy = -reach; dy <= reach; dy++) {
           const list = rd.pickGrid.get((cx + dx + 32768) * 65536 + (cy + dy + 32768));
           if (!list) continue;
           for (const i of list) {
             const px = rd.nodePositions[i * 2];
             const py = rd.nodePositions[i * 2 + 1];
             const dist = Math.hypot(wx - px, wy - py);
-            const r = rd.nodeRadiiWorld[i] + hitPad;
+            const base = Math.max(rd.minPxRadius, Math.min(rd.maxPxRadius, rd.nodeSizes[i * 2] * factor));
+            const r = (base * rd.nodeSizes[i * 2 + 1] + 4) / scale;
             if (dist <= r && dist < bestDist) {
               bestDist = dist;
               bestIdx = i;
