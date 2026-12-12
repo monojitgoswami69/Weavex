@@ -9,16 +9,48 @@ const require = createRequire(import.meta.url);
 const PYRIGHT_LANGSERVER = (() => { try { return require.resolve('pyright/langserver.index.js'); } catch { return null; } })();
 
 const PYTHON_HELPER = String.raw`
-import ast, json, math, os, symtable, sys
+import ast, bisect, json, math, os, re, symtable, sys
 
 FRAMEWORK_CALL_NAMES = frozenset((
-    'include_router', 'register_blueprint', 'add_url_rule',
-    'before_request', 'after_request', 'errorhandler',
+    'include_router', 'register_blueprint', 'add_url_rule', 'add_api_route',
+    'before_request', 'after_request', 'errorhandler', 'exception_handler',
+    'middleware', 'on_event', 'add_middleware',
     'register', 'path', 're_path', 'url', 'include',
-    'as_view', 'Depends', 'task', 'shared_task', 'scheduled_job',
+    'as_view', 'Depends', 'Security', 'task', 'shared_task', 'scheduled_job',
 ))
+# Decorators that register an endpoint when called directly: router.get('/x')(handler).
+ROUTE_CALL_NAMES = frozenset(('get', 'post', 'put', 'delete', 'patch', 'options', 'head', 'trace', 'route', 'api_route', 'websocket'))
 MAX_META_CALLS_PER_FILE = 250
 MAX_META_ASSIGNMENTS_PER_FILE = 100
+MAX_MEMBER_CALLS_PER_FILE = 600
+MAX_ATTRIBUTE_ASSIGNMENTS_PER_FILE = 300
+
+# Generic call metadata keeps short identifier-like literals only: never connection
+# strings, credentials, prompt text or any other long free-form value.
+IDENT_LIKE = re.compile(r'\A[\w./:\-\[\]{}<>|*+$^%]{1,64}\Z')
+SENSITIVE_KEY = re.compile(
+    r'(?i)^(?:.*(?:secret|password|passwd|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|'
+    r'authorization|cookie|dsn|connection[_-]?string).*|key|keys|auth|headers?|body|session|code|state|'
+    r'jwt|pwd|sig|signature|url|uri|host|hostname|server|broker|dsn)$')
+
+def keep_text(v):
+    if len(v) > 64 or '://' in v or not IDENT_LIKE.match(v): return False
+    # A long unseparated alphanumeric run is an opaque token, not a name.
+    return len(v) < 20 or '/' in v or '.' in v or v.count('_') > 1
+
+def shrink(v):
+    if isinstance(v, str): return v if keep_text(v) else None
+    if isinstance(v, list):
+        out = [x for x in (shrink(i) for i in v) if x is not None]
+        return out or None
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            if SENSITIVE_KEY.match(k): continue
+            s = shrink(x)
+            if s is not None: out[k] = s
+        return out or None
+    return v
 
 def dotted_path(n, depth=0):
     if n is None or depth > 12: return None
@@ -26,6 +58,24 @@ def dotted_path(n, depth=0):
     if isinstance(n, ast.Attribute):
         base = dotted_path(n.value, depth + 1)
         return f'{base}.{n.attr}' if base else None
+    return None
+
+def value_chain(n, depth=0, literal_keys=True):
+    # Path of an expression: names and attributes, with a "[name]" element for a
+    # string subscript (the key expression when literal_keys is unset) and "[?]"
+    # for anything dynamic.
+    if n is None or depth > 12: return None
+    if isinstance(n, ast.Name): return [n.id]
+    if isinstance(n, ast.Attribute):
+        base = value_chain(n.value, depth + 1, literal_keys)
+        return base + [n.attr] if base else None
+    if isinstance(n, ast.Subscript):
+        base = value_chain(n.value, depth + 1, literal_keys)
+        if not base: return None
+        key = n.slice
+        text = key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else (
+            None if literal_keys else dotted_path(key))
+        return base + (['[' + text[:64] + ']'] if text and keep_text(text) else ['[?]'])
     return None
 
 def type_expr(n, depth=0):
@@ -96,6 +146,97 @@ def extract_kwargs(keywords):
         if val is not None: out[kw.arg] = val
     return out
 
+def call_args(n):
+    return [v for v in (shrink(extract_value(a)) for a in n.args[:12]) if v is not None]
+
+def call_kwargs(keywords):
+    return shrink(extract_kwargs(keywords)) or {}
+
+def lambda_summary(lam):
+    try:
+        for child in ast.walk(lam):
+            if isinstance(child, ast.Constant) and isinstance(child.value, str) and not keep_text(child.value):
+                return '<lambda>'
+        text = ast.unparse(lam).strip()
+        if not text or len(text) > 120 or '://' in text:
+            return '<lambda>'
+        return text
+    except Exception:
+        return '<lambda>'
+
+def lambda_calls(lam):
+    out = []
+    for child in ast.walk(lam.body):
+        if isinstance(child, ast.Call):
+            fn = dotted_path(child.func)
+            chain = value_chain(child.func)
+            dep_arg = None
+            dep_lam = None
+            if fn and fn.rsplit('.', 1)[-1] in ('Depends', 'Security'):
+                arg = child.args[0] if child.args else next((k.value for k in child.keywords if k.arg in ('dependency', 'func')), None)
+                if isinstance(arg, ast.Lambda):
+                    dep_lam = {'location': [arg.lineno, arg.col_offset, getattr(arg, 'end_lineno', arg.lineno)], 'name': lambda_summary(arg)}
+                else:
+                    dep_arg = dotted_path(arg) if arg is not None else None
+            if fn or chain:
+                item = {'line': child.lineno}
+                if fn: item['callee'] = fn
+                if chain: item['chain'] = chain
+                if dep_arg: item['depArg'] = dep_arg
+                if dep_lam: item['depLambda'] = dep_lam
+                out.append(item)
+    return out[:20]
+
+def dependency_expressions(node, depth=0):
+    # Callable named by Depends(...) / Security(...) anywhere inside a call.
+    out = []
+    if depth > 8: return out
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.Call):
+            name = dotted_path(child.func) or ''
+            arg = child.args[0] if child.args else next((k.value for k in child.keywords if k.arg in ('dependency', 'func')), None)
+            expr = dotted_path(arg) if arg is not None else None
+            if name.rsplit('.', 1)[-1] in ('Depends', 'Security') and expr: out.append(expr)
+            else: out.extend(dependency_expressions(child, depth + 1))
+        else: out.extend(dependency_expressions(child, depth + 1))
+    return out[:40]
+
+def middleware_classes(call):
+    out = []
+    for kw in call.keywords:
+        if kw.arg != 'middleware' or not isinstance(kw.value, (ast.List, ast.Tuple)): continue
+        for elt in kw.value.elts[:40]:
+            expr = dotted_path(elt.args[0]) if isinstance(elt, ast.Call) and elt.args else dotted_path(elt)
+            if expr: out.append(expr)
+    return out
+
+def call_assignment(target, call_name, stmt, value):
+    entry = {'target': target, 'callName': call_name, 'line': stmt.lineno}
+    args = call_args(value)
+    if args: entry['args'] = args
+    kwargs = call_kwargs(value.keywords)
+    if kwargs: entry['kwargs'] = kwargs
+    # Wiring handed to a constructed router or application.
+    deps = dependency_expressions(value)
+    if deps: entry['dependencies'] = deps
+    middleware = middleware_classes(value)
+    if middleware: entry['middleware'] = middleware
+    return entry
+
+def type_names(n, out=None, depth=0):
+    # Class names used by an annotation. Call metadata such as Depends(...) or
+    # Query(...) is not a type.
+    if n is None or depth > 8: return out
+    if out is None: out = []
+    if isinstance(n, ast.Call): return out
+    if isinstance(n, (ast.Name, ast.Attribute)):
+        name = dotted_path(n)
+        if name and name != 'Annotated' and name not in out: out.append(name)
+    elif isinstance(n, ast.Constant) and isinstance(n.value, str) and re.fullmatch(r'[A-Za-z_][\w.]{0,127}', n.value):
+        if n.value not in out: out.append(n.value)
+    for ch in ast.iter_child_nodes(n): type_names(ch, out, depth + 1)
+    return out
+
 def extract_decorator(dec):
     if isinstance(dec, ast.Call):
         name = dotted_path(dec.func) or type_expr(dec.func)
@@ -103,7 +244,7 @@ def extract_decorator(dec):
         out = {'name': name}
         args = [v for v in (extract_value(a) for a in dec.args[:12]) if v is not None]
         if args: out['args'] = args
-        kwargs = extract_kwargs(dec.keywords)
+        kwargs = call_kwargs(dec.keywords)
         if kwargs: out['kwargs'] = kwargs
         return out
     name = dotted_path(dec) or type_expr(dec)
@@ -289,25 +430,20 @@ def collect_module_assignments(stmts, out):
                     out.append(collect_urlpatterns_assignment(stmt, stmt.value, False))
                 elif isinstance(stmt.value, ast.Call):
                     cn = dotted_path(stmt.value.func)
-                    if not cn: continue
-                    entry = {'target': t.id, 'callName': cn, 'line': stmt.lineno}
-                    args = [v for v in (extract_value(a) for a in stmt.value.args[:12]) if v is not None]
-                    if args: entry['args'] = args
-                    kwargs = extract_kwargs(stmt.value.keywords)
-                    if kwargs: entry['kwargs'] = kwargs
-                    out.append(entry)
+                    if cn: out.append(call_assignment(t.id, cn, stmt, stmt.value))
+                else:
+                    # A module-level list of dependencies: AUTH = [Depends(verify)].
+                    deps = dependency_expressions(stmt.value)
+                    if deps: out.append({'target': t.id, 'line': stmt.lineno, 'dependencies': deps})
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
             if stmt.target.id == 'urlpatterns':
                 out.append(collect_urlpatterns_assignment(stmt, stmt.value, False))
             elif isinstance(stmt.value, ast.Call):
                 cn = dotted_path(stmt.value.func)
-                if cn:
-                    entry = {'target': stmt.target.id, 'callName': cn, 'line': stmt.lineno}
-                    args = [v for v in (extract_value(a) for a in stmt.value.args[:12]) if v is not None]
-                    if args: entry['args'] = args
-                    kwargs = extract_kwargs(stmt.value.keywords)
-                    if kwargs: entry['kwargs'] = kwargs
-                    out.append(entry)
+                if cn: out.append(call_assignment(stmt.target.id, cn, stmt, stmt.value))
+            else:
+                deps = dependency_expressions(stmt.value)
+                if deps: out.append({'target': stmt.target.id, 'line': stmt.lineno, 'dependencies': deps})
         elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == 'urlpatterns' and isinstance(stmt.op, ast.Add):
             out.append(collect_urlpatterns_assignment(stmt, stmt.value, True))
         elif isinstance(stmt, ast.If):
@@ -322,13 +458,21 @@ def collect_module_assignments(stmts, out):
             collect_module_assignments(stmt.body, out)
 
 
-files = json.load(sys.stdin)
+payload = json.load(sys.stdin)
+# Besides the sources, the input carries a plan of where each file may import from.
+files = payload.get('files') if isinstance(payload, dict) and isinstance(payload.get('files'), dict) else payload
+plan = (payload.get('plan') or {}) if files is not payload else {}
+PLAN_ROOTS = plan.get('roots') or {}
+PLAN_OWNERS = plan.get('owners') or {}
+PLAN_RULES = plan.get('rules') or {}
 paths = sorted(p.replace('\\\\', '/').removeprefix('./') for p in files)
 sources = {p: str(files[p]) for p in files}
 nodes, edges, unresolved, diagnostics, calls = [], [], [], [], []
 meta = {}
 by_file = {}
 root_tables = {}
+module_dirs = sorted({p.rsplit('/', 1)[0] for p in paths if '/' in p})
+module_dir_set = set(module_dirs)
 for p in paths:
     fid = 'file:' + p
     lines = sources[p].splitlines()
@@ -384,8 +528,15 @@ for p in paths:
             if decs: fn_entry['decorators'] = decs
             params = extract_params(node.args)
             if params: fn_entry['params'] = params
+            types = {}
+            for a in tuple(getattr(node.args, 'posonlyargs', ())) + tuple(node.args.args) + tuple(node.args.kwonlyargs):
+                names = type_names(a.annotation)
+                if names: types[a.arg] = names
+            if types: fn_entry['paramTypes'] = types
             ret = type_expr(node.returns)
             if ret: fn_entry['returnType'] = ret
+            returns = type_names(node.returns)
+            if returns: fn_entry['returnTypes'] = returns
             file_functions.append(fn_entry)
             if parent_kind_stack[-1] == 'class' and class_meta_stack:
                 m_entry = {'id': ident, 'name': name, 'line': node.lineno}
@@ -437,31 +588,75 @@ for p in paths:
     if file_meta: meta[p] = file_meta
     by_file[p] = {'tree': tree, 'symbols': local, 'methods': class_methods, 'scopedSymbols': scoped_symbols, 'scopeTables': scope_tables, 'declarationIds': declaration_ids, 'table': root_tables[p]}
 
-# Resolve imports against the supplied Python source tree.
-def module_name(p): return p[:-3].replace('/', '.') if p.endswith('.py') else p.replace('/', '.')
-def module_candidates(mod):
-    if not mod: return []
-    base = mod.replace('.', '/')
-    return [cand for cand in (base + '.py', base + '/__init__.py') if cand in by_file]
-def resolve_module(p, mod, level=0):
-    if level:
-        # Imports inside __init__.py are relative to that package; imports in
-        # ordinary modules are relative to their containing package.
-        parts = p.split('/')[:-1]
-        package = parts[:max(0, len(parts) - level + 1)]
-        mod = '.'.join([x for x in package if x] + ([mod] if mod else []))
-    candidates = module_candidates(mod)
-    return candidates[0] if candidates else None
-def resolve_import_member(target, name):
-    # A from-package import binds a real child module when one exists.
-    if not target or not target.endswith('/__init__.py'): return None
-    package = target[:-len('/__init__.py')]
-    for candidate in (package + '/' + name + '.py', package + '/' + name + '/__init__.py'):
-        if candidate in by_file: return candidate
+# Resolve imports. An absolute import searches the valid roots of the importing file,
+# nearest first (contract: Python import resolution); a relative import addresses the
+# importing package.
+def in_scope(source, target):
+    # A file imports from its own application, the applications enclosing it and
+    # code shared outside every application. Another application's tree is private.
+    owner = PLAN_OWNERS.get(target)
+    if owner is None: return True
+    same, kin = PLAN_RULES.get(PLAN_OWNERS.get(source) or '', (None, []))
+    return owner == same or owner in kin
+
+def module_file(base):
+    # A module beside a package of the same name wins, as in Python's FileFinder.
+    for candidate in (base + '.py', base + '/__init__.py'):
+        if candidate in sources: return candidate
     return None
+
+def namespace_dir(base):
+    # A directory of indexed modules without __init__.py (PEP 420 namespace package).
+    if not base or base + '/__init__.py' in sources: return None
+    if base in module_dir_set: return base
+    index = bisect.bisect_left(module_dirs, base + '/')
+    return base if index < len(module_dirs) and module_dirs[index].startswith(base + '/') else None
+
+def member_module(package_dir, name):
+    if not name or not name.isidentifier(): return None
+    return module_file(package_dir + '/' + name)
+
+def module_targets(source, mod, base=None):
+    # Files and namespace directories named by a module, nearest root first.
+    roots = [base] if base is not None else PLAN_ROOTS.get(source) or ['']
+    out = []
+    for root in roots:
+        path = (root + '/' if root else '') + mod.replace('.', '/')
+        target = (module_file(path) or namespace_dir(path)) if mod else (module_file(root) or namespace_dir(root))
+        if target and target not in out: out.append(target)
+    return out
+
+def relative_dir(source, level):
+    # Directory of the package a relative import addresses, None beyond the repository.
+    parts = source.split('/')[:-1]
+    keep = len(parts) - level + 1
+    return '/'.join(parts[:max(0, keep)]) if keep >= 0 else None
+
+def resolve_statement(source, mod, level):
+    # The one project module an import statement names, or why it stays unresolved.
+    if level:
+        base = relative_dir(source, level)
+        if base is None: return None, 'beyond-top-level', []
+        targets = module_targets(source, mod, base)
+    else: targets = module_targets(source, mod)
+    allowed, blocked = [], []
+    for target in targets:
+        if target.endswith('.py') and not in_scope(source, target): blocked.append(target)
+        else: allowed.append(target)
+    if len(allowed) == 1: return allowed[0], 'ok', []
+    if not targets: return None, 'not-found', []
+    # Several roots naming different modules is genuine ambiguity: none is picked.
+    return None, ('ambiguous' if allowed else 'application-scope'), allowed or blocked
 
 file_ids = {p: 'file:' + p for p in paths}
 imports_by_file = {}
+ambiguous = {}
+def unresolved_import(p, node, name, status, candidates):
+    entry = {'file': p, 'line': node.lineno, 'kind': 'import', 'name': name}
+    if status != 'not-found': entry.update(reason=status, candidates=candidates)
+    if status == 'ambiguous': ambiguous.setdefault(p, set()).update(candidates)
+    unresolved.append(entry)
+
 for p in paths:
     data = by_file[p]
     if not data or not isinstance(data, dict): continue
@@ -469,35 +664,48 @@ for p in paths:
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             for a in n.names:
-                target = resolve_module(p, a.name)
+                target, status, candidates = resolve_statement(p, a.name, 0)
                 imp_entry = {'kind': 'import', 'module': a.name, 'level': 0, 'names': [{'name': a.name, **({'asname': a.asname} if a.asname else {})}], 'line': n.lineno}
                 if target:
-                    edges.append({'source': file_ids[p], 'target': file_ids[target], 'label': 'imports', 'provenance': 'RESOLVED'})
+                    if target != p: edges.append({'source': file_ids[p], 'target': file_ids[target], 'label': 'imports', 'provenance': 'RESOLVED'})
                     imports[a.asname or a.name.split('.')[0]] = (target, '*')
                     imp_entry['resolvedFile'] = target
-                else: unresolved.append({'file': p, 'line': n.lineno, 'kind': 'import', 'name': a.name})
+                else: unresolved_import(p, n, a.name, status, candidates)
                 file_imports.append(imp_entry)
         elif isinstance(n, ast.ImportFrom):
-            target = resolve_module(p, n.module or '', n.level)
+            target, status, candidates = resolve_statement(p, n.module or '', n.level)
             names_list = []
             resolved_members = []
-            if target:
+            package_dir = None
+            if target and not target.endswith('.py'):
+                # A namespace package is a directory: only its member modules are files.
+                package_dir, target = target, None
+            if target or package_dir:
                 imported_modules = []
                 for a in n.names:
                     name_obj = {'name': a.name}
                     if a.asname: name_obj['asname'] = a.asname
-                    member_module = resolve_import_member(target, a.name) if a.name != '*' else None
-                    if member_module:
-                        imported_modules.append(member_module)
-                        imports[a.asname or a.name] = (member_module, '*')
-                        name_obj['resolvedFile'] = member_module
-                        resolved_members.append(member_module)
-                    elif a.name != '*': imports[a.asname or a.name] = (target, a.name)
+                    member = None
+                    if a.name != '*' and (package_dir or target.endswith('/__init__.py')):
+                        member = member_module(package_dir or target[:-len('/__init__.py')], a.name)
+                        # A from-package import binds a real child module when one exists.
+                        if member and not in_scope(p, member): member = None
+                    if member:
+                        imported_modules.append(member)
+                        imports[a.asname or a.name] = (member, '*')
+                        name_obj['resolvedFile'] = member
+                        resolved_members.append(member)
+                    elif target and a.name != '*': imports[a.asname or a.name] = (target, a.name)
                     names_list.append(name_obj)
                 for imported_target in dict.fromkeys(imported_modules or [target]):
-                    edges.append({'source': file_ids[p], 'target': file_ids[imported_target], 'label': 'imports', 'provenance': 'RESOLVED'})
+                    # A from-package import links the child module; its initializer is
+                    # reached through that module.
+                    if imported_target and imported_target != p:
+                        edges.append({'source': file_ids[p], 'target': file_ids[imported_target], 'label': 'imports', 'provenance': 'RESOLVED'})
+                if package_dir and not resolved_members:
+                    unresolved_import(p, n, '.' * n.level + (n.module or ''), 'namespace-package', [])
             else:
-                unresolved.append({'file': p, 'line': n.lineno, 'kind': 'import', 'name': '.' * n.level + (n.module or '')})
+                unresolved_import(p, n, '.' * n.level + (n.module or ''), status, candidates)
                 for a in n.names:
                     name_obj = {'name': a.name}
                     if a.asname: name_obj['asname'] = a.asname
@@ -520,6 +728,10 @@ for p in paths:
     tree, symbols, methods = data['tree'], data['symbols'], data['methods']
     scope = []; class_stack=[]; owner_stack=[file_ids[p]]; table_stack=[data['table']]
     meta_calls = []
+    member_calls = []
+    attribute_assignments = []
+    var_assignments = []
+    scoped_assignments = []
     flask_aliases = []
     flask_literals = {}
     def expr_path(n):
@@ -528,12 +740,45 @@ for p in paths:
             base = expr_path(n.value)
             return base + [n.attr] if base else None
         return None
-    def record_meta_call(n, owner_id, callee, force=False):
+    def handler_info(node):
+        # How an imperative registration names its handler.
+        if node is None: return {}
+        if isinstance(node, ast.Lambda):
+            return {'viewLambda': [node.lineno, node.col_offset, getattr(node, 'end_lineno', node.lineno)]}
+        if isinstance(node, ast.Call):
+            # A constructed object handles the request through __call__ or a bound method.
+            fn = dotted_path(node.func)
+            return {'handlerExpr': fn, 'constructed': True} if fn else {}
+        expr = dotted_path(node)
+        return {'handlerExpr': expr} if expr else {}
+    def api_route_entry(inner, outer, handler, owner_id, synthesized=False):
+        kw_map = {kw.arg: kw.value for kw in inner.keywords if kw.arg}
+        route_node = inner.args[0] if inner.args else kw_map.get('route') or kw_map.get('path')
+        method = (dotted_path(inner.func) or '').rsplit('.', 1)[-1].lower()
+        entry = {'scopeId': owner_id, 'line': outer.lineno, 'method': 'websocket' if method.startswith('websocket') else 'add_api_route'}
+        if synthesized: entry['routeMethod'] = method
+        if scope: entry['scope'] = '.'.join(scope)
+        receiver = expr_path(inner.func)
+        if receiver and len(receiver) > 1: entry['receiver'] = '.'.join(receiver[:-1])
+        if isinstance(route_node, ast.Constant) and isinstance(route_node.value, str):
+            entry['route'] = route_node.value[:512]
+        entry.update(handler_info(handler))
+        kwargs = call_kwargs(inner.keywords)
+        if kwargs: entry['kwargs'] = kwargs
+        return entry
+    def record_meta_call(n, owner_id, callee, force=False, tag=None):
         if len(meta_calls) >= MAX_META_CALLS_PER_FILE or not callee: return
         method = callee[-1]
         if not force and method not in FRAMEWORK_CALL_NAMES: return
+        if method == 'add_api_route':
+            kw_map = {k.arg: k.value for k in n.keywords if k.arg}
+            handler = n.args[1] if len(n.args) > 1 else kw_map.get('endpoint') or kw_map.get('handler') or kw_map.get('route')
+            entry = api_route_entry(n, n, handler, owner_id)
+            if tag: entry.update(tag)
+            meta_calls.append(entry)
+            return
         entry = {'scopeId': owner_id, 'method': method, 'line': n.lineno}
-        if method == 'add_url_rule' and scope: entry['scope'] = '.'.join(scope)
+        if scope: entry['scope'] = '.'.join(scope)
         if len(callee) > 1: entry['receiver'] = '.'.join(callee[:-1])
         # Keep positional slots for Flask's add_url_rule signature. In
         # particular, add_url_rule(rule, endpoint, view_func) commonly
@@ -554,19 +799,122 @@ for p in paths:
                 args[0] = flask_literals.get((owner_id, n.args[0].id))
         else: args = [v for v in args if v is not None]
         if args: entry['args'] = args
-        kwargs = extract_kwargs(n.keywords)
+        kwargs = call_kwargs(n.keywords)
         if kwargs: entry['kwargs'] = kwargs
         if method in ('path', 're_path', 'url'):
             pat = extract_url_pattern(n, method)
             for k in ('route', 'view', 'viewClass', 'include', 'namespace', 'name'):
                 if k in pat: entry[k] = pat[k]
+        # An inline callable stands in for a named dependency.
+        if method in ('Depends', 'Security'):
+            dep_arg = n.args[0] if n.args else next((k.value for k in n.keywords if k.arg in ('dependency', 'func')), None)
+            if isinstance(dep_arg, ast.Lambda):
+                entry['viewLambda'] = [dep_arg.lineno, dep_arg.col_offset, getattr(dep_arg, 'end_lineno', dep_arg.lineno)]
+                entry['lambdaName'] = lambda_summary(dep_arg)
+                lc = lambda_calls(dep_arg)
+                if lc: entry['lambdaCalls'] = lc
+            elif isinstance(dep_arg, ast.Call):
+                # Inline factory call: Depends(make_auth()) -> keep both factory and any inner lambda
+                factory = dotted_path(dep_arg.func)
+                if factory: entry['factoryCall'] = factory
+                inner_lam = next((a for a in dep_arg.args if isinstance(a, ast.Lambda)), None)
+                if inner_lam is not None:
+                    entry['viewLambda'] = [inner_lam.lineno, inner_lam.col_offset, getattr(inner_lam, 'end_lineno', inner_lam.lineno)]
+                    entry['lambdaName'] = lambda_summary(inner_lam)
+                    lc = lambda_calls(inner_lam)
+                    if lc: entry['lambdaCalls'] = lc
+        if tag: entry.update(tag)
         meta_calls.append(entry)
-    def scan_meta_expr(expr, owner_id):
+    def record_member_call(n, owner_id):
+        if len(member_calls) >= MAX_MEMBER_CALLS_PER_FILE: return
+        chain = value_chain(n.func)
+        if chain and len(chain) >= 2:
+            if chain[0] == 'self' and (chain[-1].startswith('assert') or chain[-1] in ('subTest', 'skipTest', 'fail')): return
+            entry = {'scopeId': owner_id, 'scope': '.'.join(scope), 'line': n.lineno, 'chain': chain, 'args': call_args(n)}
+            kwargs = call_kwargs(n.keywords)
+            if kwargs: entry['kwargs'] = kwargs
+            member_calls.append(entry)
+            return
+        # Handle chained calls/attributes/subscripts after a Call receiver such as client.get_database('alpha').users.find_one(...)
+        if isinstance(n.func, ast.Attribute):
+            cur = n.func.value
+            hops = []
+            while len(hops) < 5:
+                if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+                    hop = {'attr': cur.func.attr, 'args': call_args(cur)}
+                    hkw = call_kwargs(cur.keywords)
+                    if hkw: hop['kwargs'] = hkw
+                    hops.append(hop)
+                    cur = cur.func.value
+                    continue
+                if hops and isinstance(cur, ast.Attribute):
+                    hops.append({'prop': cur.attr})
+                    cur = cur.value
+                    continue
+                if hops and isinstance(cur, ast.Subscript):
+                    k = cur.slice.value if isinstance(cur.slice, ast.Constant) and isinstance(cur.slice.value, str) else None
+                    hops.append({'subscript': k if (k and keep_text(k)) else '?'})
+                    cur = cur.value
+                    continue
+                break
+            base_chain = value_chain(cur) if hops else None
+            if hops and base_chain:
+                hops.reverse()
+                entry = {
+                    'scopeId': owner_id, 'scope': '.'.join(scope), 'line': n.lineno,
+                    'chain': base_chain + [n.func.attr], 'baseChain': base_chain,
+                    'receiverCalls': hops, 'attr': n.func.attr, 'args': call_args(n),
+                }
+                kwargs = call_kwargs(n.keywords)
+                if kwargs: entry['kwargs'] = kwargs
+                member_calls.append(entry)
+    def assigned_value(n):
+        if n is None: return {'kind': 'other', 'chain': None}
+        awaited = isinstance(n, ast.Await)
+        if awaited: n = n.value
+        if isinstance(n, ast.Lambda):
+            return {'kind': 'other', 'chain': None, 'lambda': [n.lineno, n.col_offset, getattr(n, 'end_lineno', n.lineno)]}
+        if isinstance(n, ast.Call):
+            info = {'kind': 'await' if awaited else 'call', 'chain': value_chain(n.func)}
+            args = call_args(n)
+            if args: info['args'] = args
+            kwargs = call_kwargs(n.keywords)
+            if kwargs: info['kwargs'] = kwargs
+            return info
+        chain = value_chain(n)
+        if not chain: return {'kind': 'await' if awaited else 'other', 'chain': None}
+        kind = ('subscript' if any(x.startswith('[') for x in chain) else
+                'attribute' if len(chain) > 1 else 'name')
+        return {'kind': 'await' if awaited else kind, 'chain': chain}
+    def record_attribute_assignments(stmt, targets, value):
+        info = None
+        for target in targets:
+            if isinstance(target, ast.Name):
+                if len(var_assignments) < MAX_ATTRIBUTE_ASSIGNMENTS_PER_FILE:
+                    if info is None: info = assigned_value(value)
+                    assigned = info if len(targets) == 1 or isinstance(value, (ast.Tuple, ast.List)) else {'kind': 'other', 'chain': None}
+                    if assigned.get('kind') in ('subscript', 'call', 'await', 'attribute', 'name'):
+                        var_assignments.append({'scope': '.'.join(scope), 'scopeId': owner_stack[-1], 'line': stmt.lineno, 'target': target.id, 'value': assigned})
+                continue
+            chain = value_chain(target, literal_keys=False)
+            # A plain name is recorded in var_assignments; attribute/subscript targets go to attribute_assignments.
+            if not chain or len(chain) < 2 or len(attribute_assignments) >= MAX_ATTRIBUTE_ASSIGNMENTS_PER_FILE: continue
+            if info is None: info = assigned_value(value)
+            parts = []
+            for part in chain:
+                if part.startswith('[') and parts: parts[-1] += part
+                else: parts.append(part)
+            # Unpacking assigns no single value to any one target.
+            assigned = info if len(targets) == 1 or isinstance(value, (ast.Tuple, ast.List)) else {'kind': 'other', 'chain': None}
+            attribute_assignments.append({'scope': '.'.join(scope), 'scopeId': owner_stack[-1], 'line': stmt.lineno,
+                'target': '.'.join(parts), 'targetChain': chain, 'value': assigned})
+    def scan_meta_expr(expr, owner_id, tag=None):
         if expr is None or len(meta_calls) >= MAX_META_CALLS_PER_FILE: return
         if isinstance(expr, ast.Call):
-            record_meta_call(expr, owner_id, expr_path(expr.func))
+            record_meta_call(expr, owner_id, expr_path(expr.func), tag=tag)
+            record_member_call(expr, owner_id)
         for ch in ast.iter_child_nodes(expr):
-            scan_meta_expr(ch, owner_id)
+            scan_meta_expr(ch, owner_id, tag)
     def is_urlpatterns_stmt(n):
         if isinstance(n, ast.Assign):
             return any(isinstance(t, ast.Name) and t.id == 'urlpatterns' for t in n.targets)
@@ -593,11 +941,20 @@ for p in paths:
                 if dpath and dpath[-1] in ('get','post','put','delete','patch','route','api_route'):
                     calls.append({'route': True, 'file': p, 'from': owner_stack[-1], 'line': n.lineno})
                     edges.append({'source': file_ids[p], 'target': owner_stack[-1], 'label': 'routes', 'provenance': 'EXTRACTED'})
-                scan_meta_expr(dec, owner_stack[-1])
-            for d in n.args.defaults: scan_meta_expr(d, owner_stack[-1])
-            for d in n.args.kw_defaults: scan_meta_expr(d, owner_stack[-1])
-            for a in tuple(getattr(n.args, 'posonlyargs', ())) + tuple(n.args.args) + tuple(n.args.kwonlyargs):
-                if a.annotation: scan_meta_expr(a.annotation, owner_stack[-1])
+                # A decorator belongs to the function it declares: its calls are
+                # recorded in that function's scope, tagged as decorator wiring.
+                scan_meta_expr(dec, owner_stack[-1], {'slot': 'decorator', 'decorator': dpath[-1] if dpath else None})
+            # Tag signature calls with the parameter they annotate or default, so
+            # Depends(...) is told apart from an ordinary call in the body.
+            positional = list(getattr(n.args, 'posonlyargs', ())) + list(n.args.args)
+            first = len(positional) - len(n.args.defaults)
+            for index, d in enumerate(n.args.defaults):
+                scan_meta_expr(d, owner_stack[-1], {'slot': 'default', 'param': positional[first + index].arg})
+            for arg, d in zip(n.args.kwonlyargs, n.args.kw_defaults):
+                if d is not None: scan_meta_expr(d, owner_stack[-1], {'slot': 'default', 'param': arg.arg})
+            for a in tuple(positional) + tuple(n.args.kwonlyargs):
+                if a.annotation: scan_meta_expr(a.annotation, owner_stack[-1], {'slot': 'annotated', 'param': a.arg})
+            if n.returns: scan_meta_expr(n.returns, owner_stack[-1], {'slot': 'return'})
             if n.args.vararg and n.args.vararg.annotation: scan_meta_expr(n.args.vararg.annotation, owner_stack[-1])
             if n.args.kwarg and n.args.kwarg.annotation: scan_meta_expr(n.args.kwarg.annotation, owner_stack[-1])
             for ch in n.body: walk(ch)
@@ -605,8 +962,8 @@ for p in paths:
             scope.pop(); owner_stack.pop(); return
         if isinstance(n, ast.Call):
             callee = expr_path(n.func)
+            owner = owner_stack[-1]
             if callee:
-                owner = owner_stack[-1]
                 symbol = None
                 try:
                     entry = table_stack[-1].lookup(callee[0])
@@ -614,9 +971,21 @@ for p in paths:
                 except KeyError: pass
                 calls.append({'file': p, 'from': owner, 'callee': callee, 'line': n.lineno, 'character': max(0, getattr(n.func, 'end_col_offset', 1)-len(callee[-1].encode('utf-8'))), 'name': callee[-1], 'class': class_stack[-1] if class_stack else None, 'scope': '.'.join(scope), 'symbol': symbol})
                 record_meta_call(n, owner, callee, force=in_urlpatterns)
+            else:
+                # router.get('/x')(handler) registers an endpoint without a decorator.
+                inner = n.func
+                inner_callee = expr_path(inner.func) if isinstance(inner, ast.Call) else None
+                route_node = inner.args[0] if inner_callee and inner.args else None
+                if (inner_callee and inner_callee[-1].lower() in ROUTE_CALL_NAMES and n.args
+                        and isinstance(route_node, ast.Constant) and isinstance(route_node.value, str)
+                        and route_node.value.startswith('/')):
+                    entry = api_route_entry(inner, n, n.args[0], owner, True)
+                    if len(meta_calls) < MAX_META_CALLS_PER_FILE: meta_calls.append(entry)
+            record_member_call(n, owner)
         if isinstance(n, (ast.Assign, ast.AnnAssign)):
             value = n.value
             targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            record_attribute_assignments(n, targets, value)
             for target in targets:
                 if isinstance(target, ast.Name):
                     key = (owner_stack[-1], target.id)
@@ -627,6 +996,9 @@ for p in paths:
                     call_name = dotted_path(value.func)
                     if call_name and call_name.endswith('.as_view'):
                         flask_aliases.append({'target': target.id, 'expr': call_name[:-len('.as_view')], 'scope': '.'.join(scope), 'line': n.lineno})
+                    # Objects constructed inside a function: routers, applications, views.
+                    elif scope and call_name and call_name.rsplit('.', 1)[-1][:1].isupper() and len(scoped_assignments) < MAX_META_ASSIGNMENTS_PER_FILE:
+                        scoped_assignments.append(dict(call_assignment(target.id, call_name, n, value), scope='.'.join(scope), scopeId=owner_stack[-1]))
                 elif isinstance(target, ast.Attribute) and target.attr == 'view_class':
                     target_name = dotted_path(target)
                     value_name = dotted_path(value)
@@ -635,10 +1007,14 @@ for p in paths:
         child_urlpatterns = in_urlpatterns or is_urlpatterns_stmt(n)
         for ch in ast.iter_child_nodes(n): walk(ch, child_urlpatterns)
     walk(tree)
-    if meta_calls:
-        meta.setdefault(p, {})['calls'] = meta_calls
-    if flask_aliases:
-        meta.setdefault(p, {})['flaskAliases'] = flask_aliases
+    file_meta = meta.get(p) if isinstance(meta.get(p), dict) else None
+    if not file_meta: file_meta = {}; meta[p] = file_meta
+    if meta_calls: file_meta['calls'] = meta_calls
+    if member_calls: file_meta['memberCalls'] = member_calls
+    if attribute_assignments: file_meta['attributeAssignments'] = attribute_assignments
+    if var_assignments: file_meta['varAssignments'] = var_assignments
+    if scoped_assignments: file_meta['scopedAssignments'] = scoped_assignments
+    if flask_aliases: file_meta['flaskAliases'] = flask_aliases
 
 # Resolve local functions, class methods, imported functions, and imported classes.
 for c in calls:
@@ -683,18 +1059,111 @@ for c in calls:
         unresolved.append({'file': p, 'line': c['line'], 'kind': 'call', 'name': '.'.join(callee), 'from': c['from']})
 
 # symtable validates module-level symbol tables and helps keep syntax failures explicit.
-result={'nodes':nodes,'edges':edges,'unresolved':unresolved,'diagnostics':diagnostics,'pyrightQueries':[c for c in calls if not c.get('route') and len(c.get('callee',[])) > 1][:120],'meta':meta}
-print(json.dumps(result, allow_nan=False))
+result={'nodes':nodes,'edges':edges,'unresolved':unresolved,'diagnostics':diagnostics,'pyrightQueries':[c for c in calls if not c.get('route') and len(c.get('callee',[])) > 1][:120],'ambiguous':{f: sorted(v) for f, v in ambiguous.items()},'meta':meta}
+print(json.dumps(result, allow_nan=False, separators=(',', ':')))
 `;
 
 const timeout = (ms, message) => new Promise((_, reject) => { const timer = setTimeout(() => reject(new Error(message)), ms); timer.unref?.(); });
 
-function runPythonBinary(executable, files, ms = 25000) {
+const dirOf = (file) => { const index = file.lastIndexOf('/'); return index < 0 ? '' : file.slice(0, index); };
+const isUnder = (root, file) => root === '' || file === root || file.startsWith(`${root}/`);
+const cleanRoot = (root) => String(root ?? '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\.$/, '');
+
+/**
+ * Where each Python file may import from (contract, "Python import resolution").
+ *
+ * `roots[file]` lists the valid import roots among the file's ancestor directories,
+ * nearest first: the repository root, an application root, a `pythonRoots` entry of
+ * the owning application, or a directory that is neither a package nor enclosed by
+ * one. A file imports from its own application, the applications enclosing it and
+ * code shared outside every application; the tree of any other application is private.
+ */
+export function pythonImportModel(files, applications) {
+  const paths = Object.keys(files);
+  const apps = (applications?.applications ?? [])
+    .filter((app) => app && typeof app.root === 'string')
+    .map((app) => ({ ...app, root: cleanRoot(app.root) }));
+  const ownerByFile = applications?.ownerByFile ?? {};
+  const packages = new Set(paths.filter((file) => file.slice(file.lastIndexOf('/') + 1) === '__init__.py').map(dirOf));
+  const enclosed = (dir) => {
+    for (let current = dirOf(dir); current; current = dirOf(current)) if (packages.has(current)) return true;
+    return false;
+  };
+  const appRoots = new Set(apps.map((app) => app.root));
+  // Units of one boundary share its directory; any other owner spells it out in its id.
+  const rootByOwner = new Map();
+  for (const app of apps) {
+    for (const id of [app.id, app.id.split('#')[0]]) if (!rootByOwner.has(id)) rootByOwner.set(id, app.root);
+  }
+  const boundaryRootOf = (owner) => rootByOwner.get(owner)
+    ?? /^app:(.+)$/.exec(owner ?? '')?.[1].split('#')[0].replace(/^\.$/, '') ?? null;
+
+  // `rules[owner]` = [the owner itself, owners whose code it may import].
+  const owners = [...new Set(paths.map((file) => ownerByFile[file] ?? null))];
+  const libraryRoots = new Set(apps.filter((app) => app.kind === 'library').map((app) => app.root));
+  const rules = {};
+  for (const owner of owners) {
+    const root = owner === null ? null : boundaryRootOf(owner);
+    const kin = owners.filter((other) => {
+      const otherRoot = boundaryRootOf(other);
+      return other !== null && other !== owner && otherRoot !== null
+        && (libraryRoots.has(otherRoot) || (root !== null && isUnder(otherRoot, root)));
+    });
+    rules[owner ?? ''] = [owner, kin.sort()];
+  }
+
+  const cache = new Map();
+  const rootsFor = (file) => {
+    let owner = null;
+    for (const app of apps) if (isUnder(app.root, file) && (!owner || app.root.length > owner.root.length)) owner = app;
+    const key = `${dirOf(file)}\n${owner?.root ?? ''}`;
+    if (!cache.has(key)) {
+      const pythonRoots = new Set(apps.filter((app) => app.root === owner?.root)
+        .flatMap((app) => (Array.isArray(app.pythonRoots) ? app.pythonRoots.map(cleanRoot) : [])));
+      const roots = [];
+      for (let dir = dirOf(file); ; dir = dirOf(dir)) {
+        if (dir === '' || appRoots.has(dir) || pythonRoots.has(dir) || (!packages.has(dir) && !enclosed(dir))) roots.push(dir);
+        if (dir === '') break;
+      }
+      cache.set(key, roots);
+    }
+    return cache.get(key);
+  };
+  const roots = {};
+  for (const file of paths) roots[file] = rootsFor(file);
+  const allows = (file, target) => {
+    const [same, kin] = rules[ownerByFile[file] ?? ''] ?? [null, []];
+    const owner = ownerByFile[target] ?? null;
+    return owner === null || owner === same || kin.includes(owner);
+  };
+  return {
+    roots,
+    // Whether `file` may link to `target` under the application scope rules.
+    allows,
+    // The plan hands the same roots and rules to the helper that resolves imports.
+    plan: { roots, owners: Object.fromEntries(paths.map((file) => [file, ownerByFile[file] ?? null])), rules },
+  };
+}
+
+/** Pyright execution environments mirroring the import roots: one per nearest root. */
+function pyrightEnvironments(paths, roots) {
+  const extraByRoot = new Map();
+  for (const file of paths) {
+    const [nearest, ...farther] = roots[file];
+    if (!extraByRoot.has(nearest)) extraByRoot.set(nearest, new Set());
+    for (const root of farther) extraByRoot.get(nearest).add(root);
+  }
+  // Pyright takes the first environment whose root prefixes a file, so longer roots come first.
+  return [...extraByRoot].sort((a, b) => b[0].length - a[0].length)
+    .map(([root, extra]) => ({ root: root || '.', extraPaths: [...extra].sort().map((item) => item || '.') }));
+}
+
+function runPythonBinary(executable, payload, ms = 25000) {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, ['-I', '-c', PYTHON_HELPER], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PATH: process.env.PATH ?? '/usr/bin:/bin' } });
     let stdout = '', stderr = '', finished = false;
     const timer = setTimeout(() => { finished = true; child.kill('SIGKILL'); reject(new Error('Python AST analysis timed out')); }, ms);
-    child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; if (stdout.length > 64_000_000) { finished = true; child.kill('SIGKILL'); reject(new Error('Python AST analysis output exceeded 64 MB')); } });
+    child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; if (stdout.length > 160_000_000) { finished = true; child.kill('SIGKILL'); reject(new Error('Python AST analysis output exceeded 160 MB')); } });
     child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; if (stderr.length > 100_000) child.kill('SIGKILL'); });
     child.on('error', (e) => { if (!finished) { finished = true; clearTimeout(timer); reject(e); } });
     child.stdin.on('error', (e) => { if (!finished && e.code !== 'EPIPE') { finished = true; clearTimeout(timer); child.kill('SIGKILL'); reject(e); } });
@@ -704,15 +1173,16 @@ function runPythonBinary(executable, files, ms = 25000) {
       if (code !== 0) return reject(new Error(`Python AST helper exited ${code}: ${stderr.slice(0, 500)}`));
       try { resolve(JSON.parse(stdout)); } catch (e) { reject(new Error(`Invalid Python AST response: ${e.message}`)); }
     });
-    child.stdin.end(JSON.stringify(files));
+    child.stdin.end(JSON.stringify(payload));
   });
 }
 
-async function runPython(files, ms = 25000) {
-  try { return await runPythonBinary('python3', files, ms); }
+async function runPython(files, plan, ms = 25000) {
+  const payload = { files, plan };
+  try { return await runPythonBinary('python3', payload, ms); }
   catch (error) {
     if (error?.code !== 'ENOENT') throw error;
-    return runPythonBinary('python', files, ms);
+    return runPythonBinary('python', payload, ms);
   }
 }
 
@@ -745,11 +1215,15 @@ function lspReader(child) {
   };
 }
 
-async function resolveWithPyright(files, facts, overallMs = 12000) {
+async function resolveWithPyright(files, facts, model, overallMs = 12000) {
   const langserver = PYRIGHT_LANGSERVER;
   const root = await mkdtemp(path.join(tmpdir(), 'weavex-python-'));
   let child;
   try {
+    // Definition lookup resolves imports the way the files do: from the roots of the
+    // application that owns each file, then the enclosing ones.
+    const environments = pyrightEnvironments(Object.keys(files), model.roots);
+    if (environments.length) await writeFile(path.join(root, 'pyrightconfig.json'), JSON.stringify({ executionEnvironments: environments }), { mode: 0o600 });
     for (const [name, source] of Object.entries(files)) {
       const destination = path.resolve(root, name);
       if (!destination.startsWith(root + path.sep)) continue;
@@ -786,6 +1260,8 @@ async function resolveWithPyright(files, facts, overallMs = 12000) {
         let dest; try { dest = decodeURIComponent(new URL(loc.uri).pathname); } catch { continue; }
         if (!dest.startsWith(root + path.sep)) continue;
         const name = path.relative(root, dest).split(path.sep).join('/');
+        // A semantic result obeys the same scope and ambiguity rules as an import.
+        if (!model.allows(r.q.file, name) || facts.ambiguous?.[r.q.file]?.includes(name)) continue;
         const target = nodeByFileLine.get(`${name}:${loc.range?.start?.line + 1}`);
         if (target && target !== r.q.from) out.push({ source: r.q.from, target, label: 'calls', provenance: 'RESOLVED' });
       }
@@ -798,7 +1274,7 @@ async function resolveWithPyright(files, facts, overallMs = 12000) {
 }
 
 /** Analyze an in-memory set of Python files without importing or executing them. */
-export async function analyzePython(files) {
+export async function analyzePython(files, { applications } = {}) {
   const input = Object.create(null);
   for (const [rawPath, source] of Object.entries(files ?? {})) {
     const file = String(rawPath).replace(/\\/g, '/').replace(/^\.\//, '');
@@ -806,14 +1282,15 @@ export async function analyzePython(files) {
     if (file.startsWith('/') || file.split('/').includes('..')) continue;
     input[file] = String(source);
   }
+  const model = pythonImportModel(input, applications);
   let facts;
-  try { facts = await runPython(input); }
+  try { facts = await runPython(input, model.plan); }
   catch (error) { return { nodes: [], edges: [], unresolved: [], diagnostics: [{ message: error.message }], meta: {} }; }
   let semanticEdges = [];
   const diagnostics = [...facts.diagnostics];
   if (facts.pyrightQueries?.length && PYRIGHT_LANGSERVER) {
     try {
-      const pyright = await Promise.race([resolveWithPyright(input, facts), timeout(13000, 'Pyright timed out')]);
+      const pyright = await Promise.race([resolveWithPyright(input, facts, model), timeout(13000, 'Pyright timed out')]);
       semanticEdges = pyright.edges;
       if (pyright.failedQueries) diagnostics.push({ message: `Pyright skipped ${pyright.failedQueries} definition queries after lookup timeouts or errors` });
     } catch (error) { diagnostics.push({ message: `Pyright semantic fallback: ${error.message}` }); }

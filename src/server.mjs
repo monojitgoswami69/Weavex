@@ -580,6 +580,7 @@ function createGraphTools(graph, { loadRevision, listRevisions }) {
           depth: args.depth ?? 4,
           edges: args.edges,
           tests: args.tests,
+          scope: args.scope,
         });
       } catch (err) {
         return { found: false, error: err.message, results: [] };
@@ -587,18 +588,33 @@ function createGraphTools(graph, { loadRevision, listRevisions }) {
       try {
         const allResults = impact(graph, resolvedId, opts);
         const sliced = allResults.slice(0, MAX_TOOL_ITEMS);
+        // How the blast radius spreads over the applications of the repository.
+        const perApplication = new Map();
+        for (const result of allResults) {
+          if (result.application) perApplication.set(result.application, (perApplication.get(result.application) ?? 0) + 1);
+        }
+        const applications = [...perApplication]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, 12)
+          .map(([id, count]) => ({ id, name: byId.get(id)?.name ?? id, count }));
         return sanitizeValue({
           found: true,
           symbol: resolvedId,
           target: summarizeNode(byId.get(resolvedId)),
+          scope: opts.scope,
           total: allResults.length,
           count: sliced.length,
+          crossService: allResults.some(r => r.crossService),
+          applications,
           results: sliced.map(r => ({
             ...summarizeNode(r.node),
             hops: r.hops,
             direct: r.direct,
             confidence: r.confidence,
             isTest: r.isTest,
+            context: r.context,
+            application: r.application,
+            crossService: r.crossService,
             path: r.path.filter(id => byId.has(id)),
           })),
         });
@@ -859,7 +875,7 @@ const TOOL_SCHEMAS = [
     type: 'function',
     function: {
       name: 'get_impact',
-      description: 'Compute relationship-aware blast radius for a symbol.',
+      description: 'Compute relationship-aware blast radius for a symbol, an endpoint or a whole application. Each result names its owning application and whether the path crosses an application boundary.',
       parameters: {
         type: 'object',
         properties: {
@@ -867,6 +883,7 @@ const TOOL_SCHEMAS = [
           depth: { type: 'integer', minimum: 1, maximum: 10 },
           edges: { type: 'array', items: { type: 'string' } },
           tests: { type: 'boolean' },
+          scope: { type: 'string', enum: ['all', 'production'], description: '"production" leaves out test, fixture, mock and script files' },
         },
         required: ['symbol'],
       },
@@ -1379,6 +1396,7 @@ export async function startServer({
             depth: reqUrl.searchParams.get('depth'),
             edges: reqUrl.searchParams.get('edges'),
             tests: reqUrl.searchParams.get('tests'),
+            scope: reqUrl.searchParams.get('scope'),
           });
         } catch (err) {
           sendJson(res, 400, { error: err.message });
@@ -1391,6 +1409,7 @@ export async function startServer({
           sendJson(res, 200, {
             symbol,
             revision,
+            scope: opts.scope,
             count: results.length,
             results: results.map(r => ({
               id: r.node.id,
@@ -1402,6 +1421,9 @@ export async function startServer({
               direct: r.direct,
               confidence: r.confidence,
               isTest: r.isTest,
+              context: r.context,
+              application: r.application,
+              crossService: r.crossService,
               path: r.path,
               relations: r.relations,
             })),

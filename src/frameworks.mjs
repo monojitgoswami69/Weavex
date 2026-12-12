@@ -1,8 +1,13 @@
 import path from 'node:path';
 import ts from 'typescript';
+import { applicationModel } from './applications.mjs';
 import { programFor } from './typescript.mjs';
 
 const clean = (file) => String(file).replace(/\\/g, '/').replace(/^\.\//, '');
+const joinUrlPath = (...parts) => {
+  const cleaned = parts.flatMap((part) => String(part ?? '').split('/')).filter(Boolean);
+  return '/' + cleaned.join('/');
+};
 const extensions = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 const methods = new Map([
   ['get', 'GET'], ['head', 'HEAD'], ['post', 'POST'], ['put', 'PUT'],
@@ -13,6 +18,8 @@ const methods = new Map([
 export function addFrameworks(files, graph) {
   if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) return graph;
   const input = Object.fromEntries(Object.entries(files ?? {}).map(([file, source]) => [clean(file), String(source)]));
+  const appModel = applicationModel(input, graph);
+  const nextApps = Array.isArray(appModel?.nextApps) ? appModel.nextApps : [];
   const program = programFor(graph);
   if (!program) return graph;
   const checker = program.getTypeChecker();
@@ -50,24 +57,44 @@ export function addFrameworks(files, graph) {
     }
     return null;
   };
+  const resolveSymbolTarget = (startSymbol) => {
+    let symbol = startSymbol;
+    const seen = new Set();
+    while (symbol && (symbol.flags & ts.SymbolFlags.Alias) && !seen.has(symbol)) {
+      seen.add(symbol);
+      try { symbol = checker.getAliasedSymbol(symbol); } catch { break; }
+    }
+    if (!symbol) return null;
+    const decl = symbol.valueDeclaration ?? symbol.declarations?.find((item) =>
+      ts.isFunctionDeclaration(item) || ts.isMethodDeclaration(item) || ts.isArrowFunction(item) ||
+      ts.isFunctionExpression(item) || ts.isVariableDeclaration(item));
+    if (!decl) return null;
+    const direct = graphFunction(decl);
+    if (direct) return direct;
+    if (ts.isVariableDeclaration(decl) && decl.initializer) {
+      if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) {
+        return graphFunction(decl.initializer);
+      }
+      if (ts.isIdentifier(decl.initializer) || ts.isPropertyAccessExpression(decl.initializer)) {
+        return symbolFunction(decl.initializer);
+      }
+    }
+    return null;
+  };
   const symbolFunction = (expression) => {
     if (!expression) return null;
-    let symbol = checker.getSymbolAtLocation(expression);
-    if (!symbol) return null;
-    if (symbol.flags & ts.SymbolFlags.Alias) {
-      try { symbol = checker.getAliasedSymbol(symbol); } catch { return null; }
-    }
-    const decl = symbol.valueDeclaration ?? symbol.declarations?.find((item) =>
-      ts.isFunctionDeclaration(item) || ts.isMethodDeclaration(item) || ts.isArrowFunction(item) || ts.isFunctionExpression(item));
-    return graphFunction(decl);
+    const symbol = checker.getSymbolAtLocation(expression);
+    return symbol ? resolveSymbolTarget(symbol) : null;
   };
   const routeRecords = new Map();
-  const addRoute = (file, method, routePath, sourceNode, handlers, ownerKey = '', version = '') => {
-    const targets = [...new Set(handlers.map((handler) => {
+  const addRoute = (file, method, routePath, sourceNode, handlers, ownerKey = '', version = '', explicitTargets = null) => {
+    const targets = explicitTargets ?? [...new Set(handlers.map((handler) => {
       if (ts.isMethodDeclaration(handler) || ts.isFunctionDeclaration(handler)) return graphFunction(handler);
       return symbolFunction(handler);
     }).filter(Boolean).map((node) => node.id))];
-    const line = sourceNode.getSourceFile().getLineAndCharacterOfPosition(sourceNode.getStart()).line + 1;
+    const sf = sourceNode.getSourceFile();
+    const pos = typeof sourceNode.getStart === 'function' ? sourceNode.getStart(sf) : sourceNode.pos ?? 0;
+    const line = sf.getLineAndCharacterOfPosition(pos).line + 1;
     const pathId = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
     const baseId = version ? `${pathId}:version:${encodeURIComponent(version)}` : pathId;
     const recordKey = `${baseId}\0${ownerKey}`;
@@ -81,31 +108,117 @@ export function addFrameworks(files, graph) {
     for (const target of targets) record.targets.add(target);
   };
 
+  const matchNextAppRoute = (normalizedFile) => {
+    if (!/\/route\.(?:[cm]?[jt]sx?)$/i.test(`/${normalizedFile}`)) return null;
+    for (const app of nextApps) {
+      if (app.appDir) {
+        const prefix = clean(app.appDir);
+        const exact = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:/(.*))?/route\\.(?:[cm]?[jt]sx?)$`, 'i');
+        const m = exact.exec(normalizedFile);
+        if (m) {
+          const segments = (m[1] ?? '').split('/').filter((part) => part && !/^\(.*\)$/.test(part) && !part.startsWith('@'));
+          return { routePath: joinUrlPath(app.basePath ?? '', ...segments) };
+        }
+      }
+      if (app.pagesDir) {
+        // Pages Router API routes use default exports rather than HTTP method exports; handled below.
+      }
+    }
+    const rootMatch = normalizedFile.match(/^(?:src\/)?app\/(.*)\/route\.(?:[cm]?[jt]sx?)$/i) ??
+      normalizedFile.match(/^(?:src\/)?app\/route\.(?:[cm]?[jt]sx?)$/i);
+    if (rootMatch) {
+      const rawSegments = (rootMatch[1] ?? '').split('/').filter(Boolean);
+      const segments = rawSegments.filter((part) => !/^\(.*\)$/.test(part) && !part.startsWith('@'));
+      return { routePath: joinUrlPath(...segments) };
+    }
+    return null;
+  };
+
+  const matchNextPagesApi = (normalizedFile) => {
+    for (const app of nextApps) {
+      if (!app.pagesDir) continue;
+      const prefix = `${clean(app.pagesDir)}/api`;
+      const exact = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:/(.*))?\\.(?:[cm]?[jt]sx?)$`, 'i');
+      const m = exact.exec(normalizedFile);
+      if (m) {
+        const stem = (m[1] ?? '').replace(/\/index$/i, '');
+        const segments = stem === 'index' ? [] : stem.split('/').filter(Boolean);
+        return { routePath: joinUrlPath(app.basePath ?? '', 'api', ...segments) };
+      }
+    }
+    return null;
+  };
+
+  const registrationNodeForExport = (sf, expName, expSymbol) => {
+    const valueDecl = expSymbol.valueDeclaration;
+    if (valueDecl && valueDecl.getSourceFile?.() === sf) return valueDecl;
+    for (const decl of expSymbol.declarations ?? []) {
+      if (decl.getSourceFile?.() === sf) return decl;
+    }
+    for (const statement of sf.statements) {
+      if (ts.isExportDeclaration(statement)) {
+        if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+          const spec = statement.exportClause.elements.find((el) => el.name.text === expName);
+          if (spec) return spec;
+        } else if (!statement.exportClause) {
+          return statement;
+        }
+      }
+    }
+    return sf.statements[0] ?? sf;
+  };
+
   for (const [file] of Object.entries(input)) {
     if (!extensions.has(path.posix.extname(file).toLowerCase()) || file.toLowerCase().endsWith('.py')) continue;
     const sf = program.getSourceFile(path.resolve(process.cwd(), file));
     if (!sf) continue;
     const normalized = file.replace(/^\.\//, '');
-    const appMatch = normalized.match(/^(?:src\/)?app\/(.*)\/route\.(?:[cm]?[jt]sx?)$/i) ??
-      normalized.match(/^(?:src\/)?app\/route\.(?:[cm]?[jt]sx?)$/i);
-    if (appMatch) {
-      const rawSegments = (appMatch[1] ?? '').split('/').filter(Boolean);
-      const routePath = '/' + rawSegments.filter((part) => !/^\(.*\)$/.test(part) && !part.startsWith('@')).join('/');
+    const appRoute = matchNextAppRoute(normalized);
+    if (appRoute) {
+      const routePath = appRoute.routePath || '/';
+      const emittedMethods = new Set();
+      const moduleSymbol = checker.getSymbolAtLocation(sf);
+      if (moduleSymbol) {
+        for (const exp of checker.getExportsOfModule(moduleSymbol)) {
+          const rawName = exp.getName();
+          const method = methods.get(rawName.toLowerCase());
+          if (!method || rawName !== rawName.toUpperCase()) continue;
+          const regNode = registrationNodeForExport(sf, rawName, exp);
+          const resolved = resolveSymbolTarget(exp);
+          emittedMethods.add(method);
+          addRoute(file, method, routePath, regNode, [], '', '', resolved ? [resolved.id] : []);
+        }
+      }
       for (const statement of sf.statements) {
         if (!hasExportModifier(statement)) continue;
         if (ts.isFunctionDeclaration(statement) && statement.name && methods.has(statement.name.text.toLowerCase())) {
           const method = statement.name.text.toUpperCase();
-          if (methods.has(method.toLowerCase())) addRoute(file, method, routePath || '/', statement, [statement.name]);
+          if (methods.has(method.toLowerCase()) && !emittedMethods.has(method)) {
+            addRoute(file, method, routePath, statement, [statement.name]);
+          }
         } else if (ts.isVariableStatement(statement)) {
           for (const declaration of statement.declarationList.declarations) {
             if (!ts.isIdentifier(declaration.name) || !methods.has(declaration.name.text.toLowerCase())) continue;
-            if (!declaration.initializer || !(ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer))) continue;
             const method = declaration.name.text.toUpperCase();
-            addRoute(file, method, routePath || '/', declaration, [declaration.name]);
+            if (!emittedMethods.has(method)) {
+              const target = symbolFunction(declaration.name) ?? (declaration.initializer ? symbolFunction(declaration.initializer) : null);
+              addRoute(file, method, routePath, declaration, [], '', '', target ? [target.id] : []);
+            }
           }
         }
       }
       continue;
+    }
+    const pagesApi = matchNextPagesApi(normalized);
+    if (pagesApi) {
+      const moduleSymbol = checker.getSymbolAtLocation(sf);
+      const defExp = moduleSymbol ? checker.getExportsOfModule(moduleSymbol).find((e) => e.getName() === 'default') : null;
+      if (defExp) {
+        const regNode = registrationNodeForExport(sf, 'default', defExp);
+        const resolved = resolveSymbolTarget(defExp);
+        addRoute(file, 'ALL', pagesApi.routePath || '/api', regNode, [], '', '', resolved ? [resolved.id] : []);
+        continue;
+      }
     }
     const nestDecorators = new Map();
     for (const statement of sf.statements) {

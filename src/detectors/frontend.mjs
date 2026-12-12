@@ -1,5 +1,6 @@
 import path from 'node:path';
 import ts from 'typescript';
+import { applicationModel, ownerOf } from '../applications.mjs';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
 import { programFor } from '../typescript.mjs';
 
@@ -375,6 +376,41 @@ export function detectFrontend(files, graph, builder, options = {}) {
     return edge;
   };
 
+  const appModel = applicationModel(input, graph);
+  const nextApps = Array.isArray(appModel?.nextApps) ? appModel.nextApps : [];
+  const nextMatchFor = (file) => {
+    const clean = cleanPath(file);
+    for (const app of nextApps) {
+      if (app.appDir) {
+        const prefix = cleanPath(app.appDir);
+        const pageRe = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:/(.*))?/page\\.(?:[jt]sx?)$`, 'i');
+        const pageM = pageRe.exec(clean);
+        if (pageM) {
+          const segs = (pageM[1] ?? '').split('/').filter(Boolean);
+          return { kind: 'app-page', appId: app.id, segs, basePath: app.basePath ?? '' };
+        }
+        const layoutRe = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:/(.*))?/layout\\.(?:[jt]sx?)$`, 'i');
+        const layoutM = layoutRe.exec(clean);
+        if (layoutM) {
+          const segs = (layoutM[1] ?? '').split('/').filter(Boolean);
+          return { kind: 'app-layout', appId: app.id, segs, basePath: app.basePath ?? '' };
+        }
+      }
+      if (app.pagesDir) {
+        const prefix = cleanPath(app.pagesDir);
+        const pagesRe = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/(.+)\\.(?:[jt]sx?)$`, 'i');
+        const pagesM = pagesRe.exec(clean);
+        if (pagesM) return { kind: 'pages', appId: app.id, rel: pagesM[1], basePath: app.basePath ?? '' };
+      }
+    }
+    const appPageMatch = clean.match(/^(?:src\/)?app\/(.*)\/page\.(?:[jt]sx?)$/i) ?? clean.match(/^(?:src\/)?app\/page\.(?:[jt]sx?)$/i);
+    if (appPageMatch) return { kind: 'app-page', appId: ownerOf(appModel, clean), segs: (appPageMatch[1] ?? '').split('/').filter(Boolean), basePath: '' };
+    const appLayoutMatch = clean.match(/^(?:src\/)?app\/(.*)\/layout\.(?:[jt]sx?)$/i) ?? clean.match(/^(?:src\/)?app\/layout\.(?:[jt]sx?)$/i);
+    if (appLayoutMatch) return { kind: 'app-layout', appId: ownerOf(appModel, clean), segs: (appLayoutMatch[1] ?? '').split('/').filter(Boolean), basePath: '' };
+    const pagesMatch = clean.match(/^(?:src\/)?pages\/(.+)\.(?:[jt]sx?)$/i);
+    if (pagesMatch) return { kind: 'pages', appId: ownerOf(appModel, clean), rel: pagesMatch[1], basePath: '' };
+    return null;
+  };
   // Track architectural symbols across passes.
   const fileBoundaries = new Map();       // file -> 'client' | 'server'
   const fileSourceFiles = new Map();      // file -> ts.SourceFile
@@ -528,13 +564,15 @@ export function detectFrontend(files, graph, builder, options = {}) {
       defaultExportNodeByFile.set(file, defList[0]);
     }
 
-    // 3. Next.js App Router pages & layouts
-    const appPageMatch =
-      file.match(/^(?:src\/)?app\/(.*)\/page\.(?:[jt]sx?)$/i) ??
-      file.match(/^(?:src\/)?app\/page\.(?:[jt]sx?)$/i);
-    if (appPageMatch) {
-      const rawSegs = (appPageMatch[1] ?? '').split('/').filter(Boolean);
-      const routePath = normalizeAppRoute(rawSegs);
+    // 3. Next.js App Router pages & layouts & Pages Router pages
+    const nextMatch = nextMatchFor(file);
+    const withBasePath = (bp, rp) => {
+      if (!bp) return rp;
+      const cleanBp = '/' + bp.split('/').filter(Boolean).join('/');
+      return rp === '/' ? cleanBp : `${cleanBp}${rp}`;
+    };
+    if (nextMatch?.kind === 'app-page') {
+      const routePath = withBasePath(nextMatch.basePath, normalizeAppRoute(nextMatch.segs));
       const appDir = path.posix.dirname(file);
       const id = `page:${file}`;
       builder.addNode({
@@ -544,21 +582,15 @@ export function detectFrontend(files, graph, builder, options = {}) {
         file,
         line: 1,
         tags: ['nextjs', 'app', ...(boundary ? [`use-${boundary}`] : [])],
-        metadata: { routePath, router: 'app', ...(boundary ? { boundary } : {}) },
+        metadata: { routePath, router: 'app', ...(nextMatch.basePath ? { basePath: nextMatch.basePath } : {}), ...(boundary ? { boundary } : {}) },
       });
       emitEdge(`file:${file}`, id, 'routes', PROVENANCE.EXTRACTED, file, 1, 'nextjs-app-page', `App Router page ${routePath}`);
       const handler = defaultExportNodeByFile.get(file);
       emitEdge(id, handler ? handler.id : `file:${file}`, 'handles', PROVENANCE.EXTRACTED, file, handler?.line ?? 1, 'nextjs-app-page-handler', `Page handler for ${routePath}`);
-      pageEntries.push({ id, file, dir: appDir, routePath, router: 'app' });
+      pageEntries.push({ id, file, dir: appDir, routePath, router: 'app', appId: nextMatch.appId });
       counts.pages += 1;
-    }
-
-    const appLayoutMatch =
-      file.match(/^(?:src\/)?app\/(.*)\/layout\.(?:[jt]sx?)$/i) ??
-      file.match(/^(?:src\/)?app\/layout\.(?:[jt]sx?)$/i);
-    if (appLayoutMatch) {
-      const rawSegs = (appLayoutMatch[1] ?? '').split('/').filter(Boolean);
-      const routePath = normalizeAppRoute(rawSegs);
+    } else if (nextMatch?.kind === 'app-layout') {
+      const routePath = withBasePath(nextMatch.basePath, normalizeAppRoute(nextMatch.segs));
       const appDir = path.posix.dirname(file);
       const id = `layout:${file}`;
       builder.addNode({
@@ -568,25 +600,21 @@ export function detectFrontend(files, graph, builder, options = {}) {
         file,
         line: 1,
         tags: ['nextjs', 'app', ...(boundary ? [`use-${boundary}`] : [])],
-        metadata: { routePath, router: 'app', ...(boundary ? { boundary } : {}) },
+        metadata: { routePath, router: 'app', ...(nextMatch.basePath ? { basePath: nextMatch.basePath } : {}), ...(boundary ? { boundary } : {}) },
       });
       emitEdge(`file:${file}`, id, 'routes', PROVENANCE.EXTRACTED, file, 1, 'nextjs-app-layout', `App Router layout ${routePath}`);
       const handler = defaultExportNodeByFile.get(file);
       emitEdge(id, handler ? handler.id : `file:${file}`, 'handles', PROVENANCE.EXTRACTED, file, handler?.line ?? 1, 'nextjs-app-layout-handler', `Layout handler for ${routePath}`);
-      layoutEntries.push({ id, file, dir: appDir, routePath });
+      layoutEntries.push({ id, file, dir: appDir, routePath, appId: nextMatch.appId });
       counts.layouts += 1;
-    }
-
-    // 4. Next.js Pages Router pages (exclude _app, _document, _error, api/)
-    const pagesMatch = file.match(/^(?:src\/)?pages\/(.+)\.(?:[jt]sx?)$/i);
-    if (pagesMatch) {
-      const rel = pagesMatch[1];
+    } else if (nextMatch?.kind === 'pages') {
+      const rel = nextMatch.rel;
       const base = path.posix.basename(rel);
       const isExcluded =
         rel.startsWith('api/') || rel === 'api' ||
         base === '_app' || base === '_document' || base === '_error' || base === '_middleware';
       if (!isExcluded) {
-        const routePath = normalizePagesRoute(rel);
+        const routePath = withBasePath(nextMatch.basePath, normalizePagesRoute(rel));
         const id = `page:${file}`;
         builder.addNode({
           id,
@@ -595,12 +623,12 @@ export function detectFrontend(files, graph, builder, options = {}) {
           file,
           line: 1,
           tags: ['nextjs', 'pages', ...(boundary ? [`use-${boundary}`] : [])],
-          metadata: { routePath, router: 'pages', ...(boundary ? { boundary } : {}) },
+          metadata: { routePath, router: 'pages', ...(nextMatch.basePath ? { basePath: nextMatch.basePath } : {}), ...(boundary ? { boundary } : {}) },
         });
         emitEdge(`file:${file}`, id, 'routes', PROVENANCE.EXTRACTED, file, 1, 'nextjs-pages-route', `Pages Router page ${routePath}`);
         const handler = defaultExportNodeByFile.get(file);
         emitEdge(id, handler ? handler.id : `file:${file}`, 'handles', PROVENANCE.EXTRACTED, file, handler?.line ?? 1, 'nextjs-pages-handler', `Page handler for ${routePath}`);
-        pageEntries.push({ id, file, dir: path.posix.dirname(file), routePath, router: 'pages' });
+        pageEntries.push({ id, file, dir: path.posix.dirname(file), routePath, router: 'pages', appId: nextMatch.appId });
         counts.pages += 1;
       }
     }
@@ -754,10 +782,11 @@ export function detectFrontend(files, graph, builder, options = {}) {
   // -------------------------------------------------------------------------
   // Pass 2: Next.js App Router layout hierarchy (parent layout -> child layout/page)
   // -------------------------------------------------------------------------
-  const findNearestParentLayout = (childDir, selfId = null) => {
+  const findNearestParentLayout = (childDir, selfId = null, appId = null) => {
     let best = null;
     for (const layout of layoutEntries) {
       if (layout.id === selfId) continue;
+      if (appId && layout.appId && layout.appId !== appId) continue;
       if (layout.dir === childDir) {
         if (!best || layout.dir.length > best.dir.length) best = layout;
       } else if (childDir.startsWith(layout.dir + '/')) {
@@ -770,14 +799,14 @@ export function detectFrontend(files, graph, builder, options = {}) {
   for (const layout of layoutEntries) {
     const parentDir = path.posix.dirname(layout.dir);
     if (parentDir === '.' || parentDir === layout.dir) continue;
-    const parent = findNearestParentLayout(parentDir, layout.id);
+    const parent = findNearestParentLayout(parentDir, layout.id, layout.appId);
     if (parent) {
       emitEdge(parent.id, layout.id, 'contains', PROVENANCE.EXTRACTED, layout.file, 1, 'nextjs-layout-hierarchy', `Layout ${parent.routePath} wraps ${layout.routePath}`);
     }
   }
   for (const page of pageEntries) {
     if (page.router !== 'app') continue;
-    const parent = findNearestParentLayout(page.dir);
+    const parent = findNearestParentLayout(page.dir, null, page.appId);
     if (parent) {
       emitEdge(parent.id, page.id, 'contains', PROVENANCE.EXTRACTED, page.file, 1, 'nextjs-layout-hierarchy', `Layout ${parent.routePath} wraps page ${page.routePath}`);
     }
@@ -787,11 +816,14 @@ export function detectFrontend(files, graph, builder, options = {}) {
   // Pass 3: Relationships (renders, uses_hook, provides_context,
   //         consumes_context, uses_store, navigates_to, invokes_action)
   // -------------------------------------------------------------------------
-  const findMatchingPage = (targetPath) => {
+  const findMatchingPage = (targetPath, fromAppId = null) => {
     if (!targetPath || !targetPath.startsWith('/')) return null;
+    const candidates = fromAppId && nextApps.length > 1
+      ? pageEntries.filter((p) => !p.appId || p.appId === fromAppId)
+      : pageEntries;
     let exactMatch = null;
     let dynamicMatch = null;
-    for (const page of pageEntries) {
+    for (const page of candidates) {
       const m = matchRoutePattern(targetPath, page.routePath);
       if (m.matched && m.exact) {
         exactMatch = page;

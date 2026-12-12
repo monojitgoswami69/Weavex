@@ -13,8 +13,16 @@ export const EXTRA_EXTENSIONS = new Set([
 
 export const SAFE_BASENAMES = new Set([
   'package.json', 'tsconfig.json', 'jsconfig.json', 'pyproject.toml',
-  'pnpm-workspace.yaml', 'requirements.txt', 'Dockerfile', 'Makefile',
+  'pnpm-workspace.yaml', 'requirements.txt', 'Dockerfile', 'Makefile', 'Containerfile',
   'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml',
+]);
+
+// Process, deployment and workspace definitions that describe how a repository is
+// built and run. Only commands, ports and paths are ever derived from them.
+export const DEFINITION_BASENAMES = new Set([
+  'Procfile', 'vercel.json', 'now.json', 'netlify.toml', 'fly.toml', 'render.yaml',
+  'railway.json', 'railway.toml', 'app.yaml', 'serverless.yml', 'serverless.yaml',
+  'turbo.json', 'nx.json', 'lerna.json', 'rush.json',
 ]);
 
 export const SKIP_DIRS = new Set([
@@ -94,8 +102,10 @@ export function isEligibleFile(relPath, extraIgnoreRules = []) {
   if (ENV_SAFE_SAMPLE_RE.test(base)) return true;
   if (
     SAFE_BASENAMES.has(base) ||
+    DEFINITION_BASENAMES.has(base) ||
     /^requirements[-_].+\.txt$/i.test(base) ||
     /^Dockerfile\./i.test(base) ||
+    /\.Dockerfile$/i.test(base) ||
     /^tsconfig\..+\.json$/i.test(base)
   ) {
     return true;

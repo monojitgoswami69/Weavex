@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import ts from 'typescript';
 import { Language, Parser } from 'web-tree-sitter';
 
 const require = createRequire(import.meta.url);
 const WASM_ROOT = path.dirname(require.resolve('tree-sitter-wasms/package.json'));
 const EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'];
-const VERSION = 2;
+const VERSION = 3;
 const TREE_CACHE_LIMIT = 48;
 const disposeTrees = new FinalizationRegistry(tree => tree.delete());
 const hash = (source) => createHash('sha256').update(source).digest('hex');
@@ -14,12 +15,120 @@ const cleanPath = (value) => String(value).replace(/\\/g, '/').replace(/^\.\//, 
 const isPython = (file) => file.toLowerCase().endsWith('.py');
 const languageFor = (file) => {
   const lower = file.toLowerCase();
-  if (lower.endsWith('.tsx')) return 'tsx';
+  if (lower.endsWith('.tsx') || lower.endsWith('.jsx')) return 'tsx';
   if (/\.(ts|mts|cts)$/.test(lower)) return 'typescript';
   if (isPython(file)) return 'python';
-  if (/\.(js|jsx|mjs|cjs)$/.test(lower)) return 'javascript';
+  if (/\.(js|mjs|cjs)$/.test(lower)) return 'javascript';
   return null;
 };
+
+function scriptKindFor(file) {
+  const lower = file.toLowerCase();
+  if (lower.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (lower.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  if (/\.(ts|mts|cts)$/.test(lower)) return ts.ScriptKind.TS;
+  return ts.ScriptKind.JS;
+}
+
+function recoverWithTypeScript(file, source, rawErrors) {
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, scriptKindFor(file));
+  if ((sf.parseDiagnostics ?? []).length > 0) return null;
+  const definitions = [];
+  const imports = [];
+  const identities = new Map();
+  const fileId = `file:${file}`;
+  const lineOf = (pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+  const propName = (node) => {
+    if (!node) return null;
+    if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) return node.text;
+    if (ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return node.text;
+    return node.getText(sf).replace(/^['"]|['"]$/g, '') || null;
+  };
+  const visit = (node, parentId, scopeNames, className) => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      imports.push({ specifier: node.moduleSpecifier.text, python: false });
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if ((callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')) &&
+          node.arguments.length >= 1 && ts.isStringLiteral(node.arguments[0])) {
+        imports.push({ specifier: node.arguments[0].text, python: false });
+      }
+    }
+
+    let declName = null;
+    let declType = null;
+    let declNode = node;
+    let assigned = null;
+
+    const hasDefaultModifier = Boolean(node.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword));
+    if (ts.isFunctionDeclaration(node) && (node.name || hasDefaultModifier)) {
+      declName = node.name?.text ?? 'default';
+      declType = 'function';
+    } else if (ts.isClassDeclaration(node) && (node.name || hasDefaultModifier)) {
+      declName = node.name?.text ?? 'default';
+      declType = 'class';
+    } else if ((ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) && node.body) {
+      declName = propName(node.name);
+      declType = 'function';
+    } else if (ts.isConstructorDeclaration(node) && node.body) {
+      declName = 'constructor';
+      declType = 'function';
+    } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))) {
+      declName = node.name.text;
+      declType = 'function';
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        (ts.isArrowFunction(node.right) || ts.isFunctionExpression(node.right))) {
+      const leftText = node.left.getText(sf).trim();
+      if (/^(?:[\w$]+\.)*[\w$]+$/.test(leftText)) {
+        assigned = leftText;
+        declName = leftText.split('.').at(-1);
+        declType = 'function';
+      }
+    } else if ((ts.isFunctionExpression(node) || ts.isArrowFunction(node)) && ts.isExportAssignment(node.parent)) {
+      declName = 'default';
+      declType = 'function';
+    }
+
+    let currentId = parentId;
+    let nextScopes = scopeNames;
+    let nextClass = className;
+    if (declName && declType) {
+      const qualified = [...scopeNames, assigned ?? declName].filter(Boolean).join('.');
+      const key = `${declType}:${file}:${qualified}`;
+      const count = identities.get(key) ?? 0;
+      identities.set(key, count + 1);
+      const id = `${key}${count ? `#${count + 1}` : ''}`;
+      const record = {
+        id, name: declName, type: declType, file,
+        line: lineOf(declNode.getStart(sf)),
+        endLine: lineOf(declNode.getEnd()),
+        _parent: parentId,
+      };
+      if (className && declType === 'function') record.className = className;
+      definitions.push(record);
+      currentId = id;
+      nextScopes = [...scopeNames, assigned ?? declName];
+      if (declType === 'class') nextClass = declName;
+    }
+    ts.forEachChild(node, (child) => visit(child, currentId, nextScopes, nextClass));
+  };
+  visit(sf, fileId, [], null);
+  return {
+    facts: { definitions, imports },
+    errors: [{
+      line: rawErrors[0]?.line ?? 1,
+      column: rawErrors[0]?.column ?? 1,
+      kind: 'recovered',
+      severity: 'info',
+      engine: 'typescript-fallback',
+      grammarErrors: rawErrors.length,
+      recoveredDefinitions: definitions.length,
+      recoveredImports: imports.length,
+      message: 'Tree-sitter grammar failed; syntax verified and AST recovered via TypeScript parser',
+    }],
+  };
+}
 
 let runtimePromise;
 const parsers = new Map();
@@ -227,6 +336,10 @@ function extract(file, source, root, language) {
     for (const child of node.namedChildren) visit(child, currentId, nextScopes, nextClass);
   };
   visit(root, fileId, [], null);
+  if (errors.length && !python) {
+    const recovered = recoverWithTypeScript(file, source, errors);
+    if (recovered) return recovered;
+  }
   return { facts: { definitions, imports }, errors };
 }
 

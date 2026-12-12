@@ -1,5 +1,7 @@
 import path from 'node:path';
 import ts from 'typescript';
+import { makeEvidence } from './schema.mjs';
+import { computeContexts, contextsOf, entryReach, runtimeCompatible } from './contexts.mjs';
 
 // Keep compiler objects out of serialized graph snapshots.
 const programs = new WeakMap();
@@ -9,6 +11,13 @@ export function programFor(graph) {
 export function attachProgram(graph, program) {
   if (graph && program) programs.set(graph, program);
 }
+
+const OVERRIDE_DETECTOR = 'typescript';
+const OVERRIDE_KIND = 'test-override';
+const MAX_OVERRIDE_CANDIDATES = 50;
+const GLOBAL_OBJECTS = new Set(['globalThis', 'window', 'global', 'self', 'top', 'frames', 'parent']);
+const MODULE_OBJECTS = new Set(['module', 'exports']);
+const GLOBAL_CALLEE_RE = /^(?:globalThis|window|global|self)[.](\w+)$/;
 
 const clean = (value) => String(value).replace(/\\/g, '/').replace(/^\.\//, '');
 const isFunctionLike = (node) => ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) ||
@@ -119,31 +128,37 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     const sf = decl.getSourceFile();
     const fileName = clean(path.relative(cwd, sf.fileName));
     if (!input[fileName]) return null;
+    const assignedName = () => {
+      const parent = decl.parent;
+      if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
+      if (ts.isBinaryExpression(parent) && parent.right === decl && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const left = parent.left;
+        if (ts.isPropertyAccessExpression(left)) return left.name.text;
+        if (ts.isIdentifier(left)) return left.text;
+        if (ts.isElementAccessExpression(left) && left.argumentExpression &&
+          (ts.isStringLiteral(left.argumentExpression) || ts.isNumericLiteral(left.argumentExpression))) {
+          return left.argumentExpression.text;
+        }
+      }
+      return null;
+    };
     let name = decl.name && (ts.isIdentifier(decl.name) || ts.isStringLiteral(decl.name) ? decl.name.text : null);
     if (ts.isConstructorDeclaration(decl)) name = 'constructor';
     if (!name && ts.isClassLike(decl)) name = 'default';
     if (!name && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name)) name = decl.name.text;
     if (!name && (ts.isFunctionExpression(decl) || ts.isArrowFunction(decl))) {
-      const parent = decl.parent;
-      if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) name = parent.name.text;
-      else if (ts.isBinaryExpression(parent) && parent.right === decl && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-        // Structural extraction records function-valued assignments as the
-        // assigned property/function name (for example `app.listen = () =>`).
-        // Map the checker declaration back to that same graph node.
-        const left = parent.left;
-        if (ts.isPropertyAccessExpression(left)) name = left.name.text;
-        else if (ts.isElementAccessExpression(left) && left.argumentExpression &&
-          (ts.isStringLiteral(left.argumentExpression) || ts.isNumericLiteral(left.argumentExpression))) {
-          name = left.argumentExpression.text;
-        }
-      }
+      name = assignedName();
     }
     if (!name) return null;
     const mappedDecl = (ts.isFunctionExpression(decl) || ts.isArrowFunction(decl)) &&
       (ts.isVariableDeclaration(decl.parent) || (ts.isBinaryExpression(decl.parent) && decl.parent.right === decl))
       ? decl.parent : decl;
     const line = sf.getLineAndCharacterOfPosition(mappedDecl.getStart(sf)).line + 1;
-    const candidates = graphDecls.get(`${fileName}\0${line}\0${name}`) ?? [];
+    let candidates = graphDecls.get(`${fileName}\0${line}\0${name}`) ?? [];
+    if (!candidates.length && ts.isFunctionExpression(decl)) {
+      const lhsName = assignedName();
+      if (lhsName && lhsName !== name) candidates = graphDecls.get(`${fileName}\0${line}\0${lhsName}`) ?? [];
+    }
     if (!candidates.length) return null;
     if (ts.isClassLike(decl)) return candidates.find((n) => n.type === 'class') ?? candidates[0];
     if (decl.parent && ts.isClassLike(decl.parent) && decl.parent.name) {
@@ -162,6 +177,63 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
   const exportAliasesByFile = new Map();
   const moduleExportsExpression = (node) => ts.isPropertyAccessExpression(node) &&
     ts.isIdentifier(node.expression) && node.expression.text === 'module' && node.name.text === 'exports';
+  const lineOf = (node, sf) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+  const fileOf = (sf) => clean(path.relative(cwd, sf.fileName));
+  // A local binding initialised from another module (`const mod = require('./x')`,
+  // `import('./x')`) exposes that module's surface.
+  const requiresModule = (decl) => {
+    for (let node = decl; node && !ts.isSourceFile(node); node = node.parent) {
+      if (ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer)) {
+        const callee = node.initializer.expression;
+        return callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require');
+      }
+      if (!ts.isBindingElement(node) && !ts.isObjectBindingPattern(node)) break;
+    }
+    return false;
+  };
+  // Where the root object of a replaced member comes from: 'global' for an ambient
+  // or undeclared name, 'imported' for another module's export, null for an object
+  // the file declares itself (`exports` included). Only binding declarations count:
+  // in JavaScript files the checker also records the assignment itself as one.
+  const BINDING_KINDS = new Set([
+    ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.Parameter, ts.SyntaxKind.BindingElement, ts.SyntaxKind.FunctionDeclaration,
+    ts.SyntaxKind.ClassDeclaration, ts.SyntaxKind.ImportClause, ts.SyntaxKind.ImportSpecifier, ts.SyntaxKind.NamespaceImport,
+    ts.SyntaxKind.ImportEqualsDeclaration, ts.SyntaxKind.ModuleDeclaration, ts.SyntaxKind.EnumDeclaration,
+  ]);
+  const originOf = (identifier, expr, sf, aliases) => {
+    const symbol = identifier ? checker.getSymbolAtLocation(identifier) : checker.getSymbolAtLocation(expr);
+    const bindings = (symbol?.getDeclarations() ?? []).filter((decl) => BINDING_KINDS.has(decl.kind));
+    if (identifier && MODULE_OBJECTS.has(identifier.text) && !bindings.some((decl) => decl.getSourceFile() === sf)) return null;
+    if (symbol && aliases.has(symbol)) return null;
+    if (!symbol) return 'global';
+    if (symbol.flags & ts.SymbolFlags.Alias) return 'imported';
+    const local = bindings.filter((decl) => decl.getSourceFile() === sf);
+    if (!local.length) return bindings.some((decl) => virtualFiles.has(normalize(decl.getSourceFile().fileName))) ? 'imported' : 'global';
+    return local.some(requiresModule) ? 'imported' : null;
+  };
+  // Describes a replacement of a function the assigning file does not own: an
+  // ambient or global function, a member of an imported object, or a method reached
+  // through a prototype. `member` is given for Object.defineProperty-style forms.
+  const replacedSurface = (expr, sf, aliases, member = null) => {
+    let object = expr;
+    let name = member;
+    if (!name) {
+      if (ts.isPropertyAccessExpression(expr)) { name = expr.name.text; object = expr.expression; }
+      else if (ts.isElementAccessExpression(expr) && ts.isStringLiteral(expr.argumentExpression)) { name = expr.argumentExpression.text; object = expr.expression; }
+      else if (ts.isIdentifier(expr)) { name = expr.text; object = null; }
+      else return null;
+    }
+    const chain = [];
+    while (object && !ts.isIdentifier(object)) {
+      if (ts.isPropertyAccessExpression(object)) { chain.push(object.name.text); object = object.expression; }
+      else if (ts.isElementAccessExpression(object) || ts.isParenthesizedExpression(object)) object = object.expression;
+      else return null;
+    }
+    if (object && !ts.isIdentifier(object)) return null;
+    const origin = originOf(object, expr, sf, aliases);
+    if (!origin) return null;
+    return { name, form: chain.includes('prototype') ? 'prototype' : origin, symbol: member ? null : checker.getSymbolAtLocation(expr) };
+  };
   const localFileForSpecifier = (fromFile, specifier) => {
     if (!specifier.startsWith('.')) return null;
     const resolved = ts.resolveModuleName(specifier, fromFile, options, host).resolvedModule?.resolvedFileName;
@@ -222,9 +294,23 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     if (ts.isIdentifier(node)) return node.text === 'exports' || aliases.has(checker.getSymbolAtLocation(node));
     return false;
   };
+  const assignedFunctions = [];
+  const definedReplacements = [];
   for (const sf of moduleFiles) {
     const aliases = exportAliasesByFile.get(sf.fileName) ?? new Set();
     const scan = (node) => {
+      if (ts.isCallExpression(node) && node.arguments.length === 3 && ts.isStringLiteral(node.arguments[1]) &&
+          ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
+        const object = node.expression.expression.text;
+        const method = node.expression.name.text;
+        const descriptor = ts.isObjectLiteralExpression(node.arguments[2]) ? node.arguments[2] : null;
+        const value = descriptor
+          ? descriptor.properties.find((property) => ts.isPropertyAssignment(property) && property.name.getText(sf).replace(/['"]/g, '') === 'value')?.initializer
+          : node.arguments[2];
+        if (value && ((method === 'defineProperty' && (object === 'Object' || object === 'Reflect')) || (method === 'set' && object === 'Reflect'))) {
+          definedReplacements.push({ object: node.arguments[0], name: node.arguments[1].text, value, sf });
+        }
+      }
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
         ts.isCallExpression(node.initializer) && ts.isIdentifier(node.initializer.expression) &&
         node.initializer.expression.text === 'require' && node.initializer.arguments.length === 1 &&
@@ -255,6 +341,8 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
             assignedFunctionTargets.set(symbol, targets);
           }
         }
+        if (target) assignedFunctions.push({ node, sf, target });
+        else if (ts.isIdentifier(node.left) && (ts.isFunctionExpression(node.right) || ts.isArrowFunction(node.right))) assignedFunctions.push({ node, sf, target });
         if (moduleExportsExpression(node.left)) addExport(sf.fileName, 'default', target);
         if (ts.isPropertyAccessExpression(node.left)) {
           const owner = node.left.expression;
@@ -266,6 +354,57 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     };
     scan(sf);
   }
+
+  // A replacement that lives outside production — in a test, fixture, mock or
+  // script — never stands in for the function it replaces on behalf of production
+  // callers. Each one is recorded together with the call sites it would have
+  // captured; linkTestOverrides decides which callers an entry process lets it reach.
+  const contexts = contextsOf(graph);
+  if (!Object.keys(contexts).length) {
+    Object.defineProperty(graph, '_contexts', { value: computeContexts(input, graph), configurable: true, writable: true });
+  }
+  const categories = contextsOf(graph);
+  const excludedOverrides = new Map();
+  const overrideTargets = new Map();
+  const overrideRecords = new Map();
+  const addOverride = (record) => {
+    const key = record.id ?? `${record.file}\0${record.line}\0${record.name}`;
+    if (overrideRecords.has(key)) return;
+    overrideRecords.set(key, record);
+    if (!record.id) return;
+    excludedOverrides.set(record.id, record);
+    if (record.symbol) {
+      const targets = overrideTargets.get(record.symbol) ?? new Set();
+      targets.add(record);
+      overrideTargets.set(record.symbol, targets);
+    }
+  };
+  for (const { node, sf, target } of assignedFunctions) {
+    const file = fileOf(sf);
+    const context = categories[file];
+    if (!context || context.category === 'production') continue;
+    const surface = replacedSurface(node.left, sf, exportAliasesByFile.get(sf.fileName) ?? new Set());
+    if (!surface) continue;
+    const line = lineOf(node.left, sf);
+    // The structural pass records a bare assignment to a global (`fetch = function () {}`)
+    // under the assigned name.
+    const own = !target && ts.isIdentifier(node.left)
+      ? graphDecls.get(`${file}\0${line}\0${node.left.text}`)?.find((candidate) => candidate.type === 'function') : null;
+    addOverride({ id: target?.id ?? own?.id ?? null, file, line, name: surface.name, form: surface.form, symbol: surface.symbol });
+  }
+  for (const { object, name, value, sf } of definedReplacements) {
+    const file = fileOf(sf);
+    const context = categories[file];
+    if (!context || context.category === 'production') continue;
+    const surface = replacedSurface(object, sf, exportAliasesByFile.get(sf.fileName) ?? new Set(), name);
+    if (!surface) continue;
+    const target = ts.isIdentifier(value) ? nodeForDeclaration(checker.getSymbolAtLocation(value)?.valueDeclaration) : null;
+    addOverride({ id: target?.id ?? null, file, line: lineOf(object, sf), name, form: surface.form, symbol: null });
+  }
+
+  // Set when the callee of the call expression being resolved is a function that a
+  // file outside production replaces.
+  let overrideHit = null;
   const resolveTarget = (node) => {
     let decl = null;
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
@@ -294,7 +433,10 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const symbol = ts.isCallExpression(node) ? checker.getSymbolAtLocation(node.expression) : null;
       const targets = symbol && assignedFunctionTargets.get(symbol);
-      if (targets?.size === 1) return targets.values().next().value;
+      const real = targets && [...targets].filter((target) => !excludedOverrides.has(target.id));
+      const replacements = symbol && overrideTargets.get(symbol);
+      overrideHit = replacements?.size ? [...replacements] : null;
+      if (real?.length === 1) return real[0];
       let bindingNode = null;
       let exportName = null;
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) bindingNode = node.expression;
@@ -341,15 +483,19 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
       const isIntrinsicJsx = (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
         ts.isIdentifier(node.tagName) && /^[a-z]/.test(node.tagName.text);
       if (isCall && !isIntrinsicJsx) {
+        overrideHit = null;
         const target = resolveTarget(node);
         const source = callerStack.at(-1)?.id ?? `file:${file}`;
+        const describe = () => ({ source, file, line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1, callee: (node.expression ?? node.tagName).getText(sf) });
+        // A call site that a replacement outside production would have resolved to
+        // is listed against that replacement so that nothing is dropped silently.
+        const sites = (overrideHit ?? []).filter((override) => override.id !== source)
+          .map((override) => ({ ...describe(), kind: OVERRIDE_KIND, override: override.id }));
         if (target && source !== target.id) {
           resolvedEdges.push({ source, target: target.id, label: 'calls', provenance: 'RESOLVED' });
-        } else if (!target) {
-          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-          const expr = node.expression ?? node.tagName;
-          unresolved.push({ source, file, line, callee: expr.getText(sf) });
-        }
+          unresolved.push(...sites);
+        } else if (!target) unresolved.push(...(sites.length ? sites : [describe()]));
+        else unresolved.push(...sites);
       }
       ts.forEachChild(node, walk);
       if (declaration) callerStack.pop();
@@ -359,6 +505,108 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
   const nonCalls = graph.edges.filter((edge) => edge.label !== 'calls');
   const unique = new Map([...nonCalls, ...resolvedEdges].map((edge) => [JSON.stringify(edge), edge]));
   graph.edges = [...unique.values()];
-  graph.unresolved = unresolved;
+  // The replacement records lead the list so that clients showing the first entries see them.
+  graph.unresolved = [...overrideRecords.values()].map((record) => ({
+    kind: OVERRIDE_KIND, source: record.id, file: record.file, line: record.line, callee: record.name, form: record.form,
+  })).concat(unresolved);
+  linkTestOverrides(graph, input);
   return graph;
+}
+
+/**
+ * Link replacements outside production to the callers they can provably affect.
+ *
+ * Every replacement and each call site it would have captured is listed in
+ * `graph.unresolved` as a `test-override` entry. A caller that runs in the same
+ * runtime and that one entry process can load together with the replacement
+ * receives a `patches` edge from it; the remaining call sites stay counted on the
+ * replacement's entry. Running this again replaces earlier output, so a later
+ * call with fuller information (every manifest, the final contexts) wins.
+ *
+ * @param {object} graph Graph holding the `test-override` entries and contexts
+ * @param {Record<string, string>} files Map of repo-relative file path to text content
+ * @param {object} [builder] Live GraphBuilder; without one the graph's edges are edited directly
+ * @returns {{ patches: number, unlinked: number }}
+ */
+export function linkTestOverrides(graph, files, builder = null) {
+  const entries = Array.isArray(graph?.unresolved) ? graph.unresolved : [];
+  const records = entries.filter((entry) => entry.kind === OVERRIDE_KIND && typeof entry.override !== 'string');
+  if (!records.length) return { patches: 0, unlinked: 0 };
+  const isPatch = (edge) => edge.label === 'patches' && edge.detector === OVERRIDE_DETECTOR;
+  if (builder) {
+    for (const key of [...builder.edges.keys()]) if (isPatch(builder.edges.get(key))) builder.edges.delete(key);
+  } else graph.edges = graph.edges.filter((edge) => !isPatch(edge));
+
+  const contexts = contextsOf(graph);
+  const reach = entryReach(files, graph, contexts, builder ? [...builder.edges.values()] : graph.edges);
+  const sitesByOverride = new Map();
+  for (const entry of entries) {
+    if (entry.kind === OVERRIDE_KIND && typeof entry.override === 'string') {
+      if (!sitesByOverride.has(entry.override)) sitesByOverride.set(entry.override, []);
+      sitesByOverride.get(entry.override).push(entry);
+    }
+  }
+  const namedCalls = entries.filter((entry) => entry.kind !== OVERRIDE_KIND && typeof entry.callee === 'string');
+  let patches = 0;
+  let unlinked = 0;
+  for (const record of records) {
+    const unit = reach.unitOf(record.file);
+    const sites = record.source ? sitesByOverride.get(record.source) ?? [] : [];
+    delete record.match;
+    // Without a compiler match (a stub built by a call, Object.defineProperty) the
+    // calls to the replaced global are known by name only.
+    if (!sites.length && record.form === 'global') {
+      for (const call of namedCalls) {
+        const global = GLOBAL_CALLEE_RE.exec(call.callee)?.[1];
+        if (call.callee !== record.callee && global !== record.callee) continue;
+        sites.push({ ...call, override: null });
+      }
+      if (sites.length) record.match = 'name';
+    }
+    const reasons = {};
+    const linked = new Map();
+    const candidates = new Set();
+    let linkedCalls = 0;
+    for (const site of sites) {
+      if (reach.unitOf(site.file) !== unit) continue;
+      candidates.add(site.source);
+      const result = reach.link(record.file, site.file);
+      if (!record.source || !result.ok) {
+        const reason = record.source ? result.reason : 'replacement-without-function';
+        reasons[reason] = (reasons[reason] ?? 0) + 1;
+      } else {
+        const info = linked.get(site.source) ?? { calls: 0, via: result.via, file: site.file, line: site.line };
+        info.calls += 1;
+        linked.set(site.source, info);
+        linkedCalls += 1;
+      }
+    }
+    // Call sites, the callers that contain them, and how many of each remain unexplained.
+    record.sites = sites.length;
+    record.callers = candidates.size;
+    record.linked = linkedCalls;
+    record.candidateCount = candidates.size - linked.size;
+    for (const caller of linked.keys()) candidates.delete(caller);
+    if (candidates.size) record.candidates = [...candidates].sort().slice(0, MAX_OVERRIDE_CANDIDATES);
+    else delete record.candidates;
+    if (Object.keys(reasons).length) record.reasons = reasons;
+    else delete record.reasons;
+    unlinked += record.candidateCount;    for (const [caller, info] of linked) {
+      // One module is certain; across modules the shared entry process is a convention.
+      const provenance = info.via === 'same-file' ? 'RESOLVED' : 'INFERRED';
+      const edge = {
+        source: record.source, target: caller, label: 'patches', provenance, detector: OVERRIDE_DETECTOR,
+        file: record.file, line: record.line, confidence: provenance === 'RESOLVED' ? 0.9 : 0.6,
+        metadata: { name: record.callee, link: info.via, calls: info.calls },
+        evidence: [makeEvidence({
+          file: info.file, line: info.line, detector: OVERRIDE_DETECTOR, method: `override-${info.via}`, provenance,
+          detail: `replaces ${record.callee} for ${info.calls} call${info.calls === 1 ? '' : 's'}`,
+        })],
+      };
+      if (builder) builder.addEdge(edge);
+      else graph.edges.push(edge);
+      patches += 1;
+    }
+  }
+  return { patches, unlinked };
 }

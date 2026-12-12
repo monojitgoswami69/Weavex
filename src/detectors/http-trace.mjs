@@ -1,5 +1,7 @@
 import path from 'node:path';
 import ts from 'typescript';
+import { applicationModel, ownerOf } from '../applications.mjs';
+import { parseComposeLaunch, parseJsonLenient } from '../app-manifests.mjs';
 import { programFor } from '../typescript.mjs';
 import { normalizeRoutePath } from './backend.mjs';
 import { PROVENANCE } from '../schema.mjs';
@@ -63,9 +65,12 @@ function parseSafeUrlParts(rawUrl) {
   try {
     const safe = rawUrl.replace(/\$\{\}/g, 'weavex_param');
     const u = new URL(safe);
+    const port = u.port ? Number(u.port) : null;
     return {
       origin: hostDynamic ? null : sanitizeUrl(u.origin).replace(/\/+$/, ''),
+      protocol: u.protocol ? u.protocol.toLowerCase() : null,
       hostname: hostDynamic ? '${}' : u.hostname.toLowerCase(),
+      port: Number.isInteger(port) ? port : null,
       pathname: u.pathname.replaceAll('weavex_param', '${}') || '/',
       hostDynamic,
     };
@@ -984,13 +989,116 @@ export function detectHttpTraces(files, graph, builder) {
     }
   }
 
-  // 3. Monorepo service & workspace scoping maps
+  // 3. Monorepo application & workspace scoping maps
+  const appModel = applicationModel(input, graph);
+  const portsByAppId = new Map(); // appId -> Set<port> (host-visible or container ports)
+  const publishedPortsByAppId = new Map(); // appId -> Set<port>
+  const internalPortsByAppId = new Map(); // appId -> Set<port>
+  const protocolsByAppId = new Map(); // appId -> Set<protocol>
+  const appsByHostSlug = new Map(); // normalized host/service name -> Set<appId>
+
+  const addToMapSet = (map, key, value) => {
+    if (!key || !value) return;
+    let set = map.get(key);
+    if (!set) map.set(key, set = new Set());
+    set.add(value);
+  };
+
+  for (const app of appModel?.applications ?? []) {
+    if (Array.isArray(app.metadata?.ports) && app.metadata.ports.length) {
+      for (const p of app.metadata.ports) {
+        addToMapSet(portsByAppId, app.id, p);
+        addToMapSet(internalPortsByAppId, app.id, p);
+      }
+    }
+    if (app.name && /^[a-z0-9][a-z0-9._-]*$/i.test(app.name)) {
+      addToMapSet(appsByHostSlug, app.name.toLowerCase(), app.id);
+    }
+    if (app.metadata?.root && app.metadata.root !== '.') {
+      const baseSlug = path.posix.basename(app.metadata.root).toLowerCase();
+      if (/^[a-z0-9][a-z0-9._-]*$/i.test(baseSlug)) {
+        addToMapSet(appsByHostSlug, baseSlug, app.id);
+      }
+    }
+    for (const dep of app.metadata?.deployments ?? []) {
+      if (dep.kind === 'compose' && dep.name) {
+        addToMapSet(appsByHostSlug, dep.name.toLowerCase(), app.id);
+      }
+    }
+    for (const rawOrigin of [app.metadata?.origin, app.metadata?.url]) {
+      const parts = typeof rawOrigin === 'string' ? parseSafeUrlParts(rawOrigin) : null;
+      if (parts?.protocol) addToMapSet(protocolsByAppId, app.id, parts.protocol);
+      if (parts?.hostname && !isLoopbackHost(parts.hostname)) addToMapSet(appsByHostSlug, parts.hostname, app.id);
+      if (parts?.port) addToMapSet(portsByAppId, app.id, parts.port);
+    }
+  }
+
+  // Augment Compose service hostnames, published host ports, and container internal ports
+  for (const [file, content] of Object.entries(input)) {
+    const base = path.posix.basename(file).toLowerCase();
+    if (!/^(?:docker-)?compose(?:\.[^/]+)?\.ya?ml$/.test(base)) continue;
+    for (const svc of parseComposeLaunch(content)) {
+      const svcName = String(svc.name ?? '').toLowerCase();
+      if (!svcName) continue;
+      for (const app of appModel?.applications ?? []) {
+        const matched = (app.metadata?.deployments ?? []).some(
+          (d) => d.kind === 'compose' && d.file === file && String(d.name ?? '').toLowerCase() === svcName
+        );
+        if (!matched) continue;
+        addToMapSet(appsByHostSlug, svcName, app.id);
+        for (const binding of svc.portBindings ?? []) {
+          if (binding.published != null) {
+            addToMapSet(portsByAppId, app.id, binding.published);
+            addToMapSet(publishedPortsByAppId, app.id, binding.published);
+          }
+          if (binding.container != null) {
+            addToMapSet(portsByAppId, app.id, binding.container);
+            addToMapSet(internalPortsByAppId, app.id, binding.container);
+          }
+        }
+      }
+    }
+  }
+
+  // Extract dev-server / package.json proxies (Vite server.proxy & CRA "proxy") as rewrites
+  for (const [file, content] of Object.entries(input)) {
+    const base = path.posix.basename(file).toLowerCase();
+    if (base === 'package.json') {
+      const pkg = parseJsonLenient(content);
+      if (typeof pkg?.proxy === 'string' && /^https?:\/\//i.test(pkg.proxy)) {
+        const id = `proxy:${file}:*`;
+        builder.addNode({ id, name: `* -> ${sanitizeUrl(pkg.proxy)}`, type: 'proxy', file, metadata: { prefix: '/api', target: sanitizeUrl(pkg.proxy) } });
+        rewrites.push({ source: normalizeServerPattern('/api/:path*'), destination: `${pkg.proxy.replace(/\/+$/, '')}/api/:path*`, node: builder.getNode(id), baseFile: file });
+      }
+    } else if (/^vite\.config\.[cm]?[jt]s$/i.test(base)) {
+      const proxyBlock = content.match(/\bproxy\s*:\s*\{([\s\S]{0,1200}?)\}/);
+      if (proxyBlock) {
+        for (const m of proxyBlock[1].matchAll(/['"]([^'"]+)['"]\s*:\s*(?:\{[^}]*?\btarget\s*:\s*['"]([^'"]+)['"][^}]*?\}|['"]([^'"]+)['"])/g)) {
+          const prefix = normalizeServerPattern(m[1]);
+          const target = m[2] ?? m[3];
+          if (!target) continue;
+          const id = `proxy:${file}:${prefix}`;
+          const destBase = target.replace(/\/+$/, '');
+          builder.addNode({ id, name: `${prefix} -> ${sanitizeUrl(target)}`, type: 'proxy', file, metadata: { prefix, target: sanitizeUrl(target) } });
+          rewrites.push({
+            source: prefix === '/' ? '/:path*' : `${prefix}/:path*`,
+            destination: prefix === '/' ? `${destBase}/:path*` : `${destBase}${prefix}/:path*`,
+            node: builder.getNode(id),
+            baseFile: file,
+          });
+        }
+      }
+    }
+  }
+
+  const crossServiceTraffic = new Map(); // `${fromApp}\0${toApp}` -> count
+
   const serviceByFile = new Map();
   const workspaceByFile = new Map();
   for (const edge of builder.edges.values()) {
     if (edge.label !== 'belongs_to' || !edge.target.startsWith('file:')) continue;
     const f = edge.target.slice(5);
-    if (edge.source.startsWith('service:')) serviceByFile.set(f, edge.source);
+    if (edge.source.startsWith('app:') || edge.source.startsWith('service:')) serviceByFile.set(f, edge.source);
     else if (edge.source.startsWith('workspace:')) workspaceByFile.set(f, edge.source);
   }
 
@@ -1000,8 +1108,11 @@ export function detectHttpTraces(files, graph, builder) {
   const internalServiceHosts = parseComposeServiceNames(input);
 
   for (const node of builder.nodes.values()) {
-    if (node.type === 'service') {
-      if (node.metadata?.path) serviceDirs.push({ id: node.id, path: node.metadata.path });
+    if (node.type === 'service' || node.type === 'application') {
+      if (node.metadata?.path != null || node.metadata?.root != null) {
+        const rootPath = node.metadata.path ?? node.metadata.root;
+        if (rootPath && rootPath !== '.') serviceDirs.push({ id: node.id, path: rootPath });
+      }
       if (node.name && /^[a-z0-9][a-z0-9-]*$/i.test(node.name)) {
         internalServiceHosts.add(node.name.toLowerCase());
       }
@@ -1018,7 +1129,7 @@ export function detectHttpTraces(files, graph, builder) {
 
   const scopeForFile = (file) => {
     if (!file) return { service: null, workspace: null };
-    let svc = serviceByFile.get(file) ?? null;
+    let svc = ownerOf(appModel, file) ?? serviceByFile.get(file) ?? null;
     if (!svc) {
       const hit = serviceDirs.find(s => file === s.path || file.startsWith(`${s.path}/`));
       svc = hit ? hit.id : null;
@@ -1039,52 +1150,161 @@ export function detectHttpTraces(files, graph, builder) {
     return false;
   };
 
+  const appIds = new Set((appModel?.applications ?? []).map(a => a.id));
+
+  // Stage 1: Determine compatible destination applications from destination metadata.
+  // Never let an exact route in an incompatible application beat a valid target app.
+  const resolveDestination = (urlInfo, callerFile) => {
+    const callerScope = scopeForFile(callerFile);
+    const kind = urlInfo.originKind;
+
+    const protocolCompatible = (appId) => {
+      if (!urlInfo.protocol) return true;
+      const protos = protocolsByAppId.get(appId);
+      return !protos || protos.size === 0 || protos.has(urlInfo.protocol);
+    };
+
+    if (kind === 'localhost') {
+      if (urlInfo.port != null) {
+        const matched = [...appIds].filter(appId =>
+          (portsByAppId.get(appId)?.has(urlInfo.port) || publishedPortsByAppId.get(appId)?.has(urlInfo.port)) &&
+          protocolCompatible(appId)
+        );
+        if (!matched.length) {
+          return { status: 'unresolved', reason: 'unknown-destination-port', allowedApps: new Set(), reasonDetail: `port:${urlInfo.port}` };
+        }
+        return { status: 'restricted', reason: 'explicit-port', allowedApps: new Set(matched), explicit: true };
+      }
+      const compatible = [...appIds].filter(protocolCompatible);
+      return {
+        status: compatible.length ? 'preferred' : 'unresolved',
+        reason: compatible.length ? 'loopback-default-port' : 'protocol-mismatch',
+        allowedApps: compatible.length ? new Set(compatible) : new Set(),
+        explicit: false,
+      };
+    }
+
+    if (kind === 'internal-service') {
+      const host = String(urlInfo.hostname ?? '').toLowerCase();
+      const hostApps = [...(appsByHostSlug.get(host) ?? [])];
+      if (!hostApps.length) {
+        return { status: 'unresolved', reason: 'unknown-service-host', allowedApps: new Set(), reasonDetail: `host:${host}` };
+      }
+      const protoApps = hostApps.filter(protocolCompatible);
+      if (!protoApps.length) {
+        return { status: 'unresolved', reason: 'protocol-mismatch', allowedApps: new Set(), reasonDetail: `protocol:${urlInfo.protocol}` };
+      }
+      if (urlInfo.port != null) {
+        const portFiltered = protoApps.filter(appId =>
+          portsByAppId.get(appId)?.has(urlInfo.port) || internalPortsByAppId.get(appId)?.has(urlInfo.port)
+        );
+        if (!portFiltered.length) {
+          return { status: 'unresolved', reason: 'destination-port-host-conflict', allowedApps: new Set(), reasonDetail: `${host}:${urlInfo.port}` };
+        }
+        return { status: 'restricted', reason: 'service-host-and-port', allowedApps: new Set(portFiltered), explicit: true };
+      }
+      return { status: 'restricted', reason: 'service-host', allowedApps: new Set(protoApps), explicit: true };
+    }
+
+    // Relative / same-origin
+    return {
+      status: 'relative',
+      reason: callerScope.service ? 'same-origin-or-relative' : 'relative-path',
+      allowedApps: null,
+      explicit: false,
+    };
+  };
+
+  // Stage 2: Score matching routes strictly within Stage-1-compatible destinations.
   const findMatchingRoutes = (method, urlInfo, callerFile) => {
     const reqMethod = (method || 'GET').toUpperCase();
     const norm = normalizeRoutePath(urlInfo.urlPath);
     const callerScope = scopeForFile(callerFile);
+    const dest = resolveDestination(urlInfo, callerFile);
 
-    const scored = [];
+    const pathMatches = [];
     for (const entry of routeEntries) {
       if (entry.method !== 'ALL' && entry.method !== reqMethod) continue;
       const m = matchRoutePath(norm, entry.path);
       if (!m) continue;
       const routeScope = scopeForFile(entry.node.file);
-      const sameService = Boolean(callerScope.service && routeScope.service === callerScope.service);
-      const sameWorkspace = Boolean(callerScope.workspace && routeScope.workspace === callerScope.workspace);
-      const commonDir = callerFile && entry.node.file ? commonDirPrefixLen(callerFile, entry.node.file) : 0;
-      scored.push({
-        node: entry.node,
-        ...m,
-        sameService,
-        sameWorkspace,
-        commonDir,
-      });
+      pathMatches.push({ node: entry.node, ...m, routeScope });
     }
 
-    if (!scored.length) return [];
+    if (dest.status === 'unresolved') {
+      return { status: 'unresolved', reason: dest.reason, matches: [], candidates: pathMatches.map(x => x.node), dest };
+    }
+
+    const filtered = dest.allowedApps
+      ? pathMatches.filter(x => x.routeScope.service && dest.allowedApps.has(x.routeScope.service))
+      : pathMatches;
+
+    if (!filtered.length) {
+      return {
+        status: 'unresolved',
+        reason: dest.status === 'restricted' && pathMatches.length ? `${dest.reason}-no-route` : 'no-matching-route',
+        matches: [],
+        candidates: pathMatches.map(x => x.node),
+        dest,
+      };
+    }
+
+    const scored = filtered.map(x => ({
+      ...x,
+      sameService: Boolean(callerScope.service && x.routeScope.service === callerScope.service),
+      sameWorkspace: Boolean(callerScope.workspace && x.routeScope.workspace === callerScope.workspace),
+      commonDir: callerFile && x.node.file ? commonDirPrefixLen(callerFile, x.node.file) : 0,
+    }));
+
+    // For relative/same-origin requests when sameService has a match, Stage 1 prefers
+    // sameService over cross-service fallback unless rewrite rules reroute it.
+    if (dest.status === 'relative') {
+      const sameSvc = scored.filter(s => s.sameService);
+      if (sameSvc.length) scored.splice(0, scored.length, ...sameSvc);
+    }
 
     scored.sort((a, b) =>
+      (b.sameService ? 1 : 0) - (a.sameService ? 1 : 0) ||
       (b.exact ? 1 : 0) - (a.exact ? 1 : 0) ||
       (a.isCatchAll ? 1 : 0) - (b.isCatchAll ? 1 : 0) ||
       b.score - a.score ||
       b.fixedLiterals - a.fixedLiterals ||
-      (b.sameService ? 1 : 0) - (a.sameService ? 1 : 0) ||
       (b.sameWorkspace ? 1 : 0) - (a.sameWorkspace ? 1 : 0) ||
       b.commonDir - a.commonDir
     );
 
+    // Wait: when ranking inside restricted destination apps, path specificity (exact/score)
+    // comes before sameWorkspace/commonDir; when sameService wasn't filtered, exact beats sameService?
+    // Inside same restricted app, exact > non-catchall > score > fixedLiterals already holds!
     const top = scored[0];
     const tied = scored.filter(s =>
+      s.sameService === top.sameService &&
       s.exact === top.exact &&
       s.isCatchAll === top.isCatchAll &&
       s.score === top.score &&
       s.fixedLiterals === top.fixedLiterals &&
-      s.sameService === top.sameService &&
       s.sameWorkspace === top.sameWorkspace &&
       s.commonDir === top.commonDir
     );
-    return [...new Map(tied.map(t => [t.node.id, t.node])).values()];
+    const uniqueByNode = [...new Map(tied.map(t => [t.node.id, t])).values()];
+    if (uniqueByNode.length === 1) {
+      return {
+        status: 'matched',
+        reason: dest.reason,
+        matches: [uniqueByNode[0].node],
+        captures: uniqueByNode[0].captures ?? {},
+        explicitDest: Boolean(dest.explicit),
+        sameService: uniqueByNode[0].sameService,
+        dest,
+      };
+    }
+    return {
+      status: 'ambiguous',
+      reason: 'ambiguous-route-match',
+      matches: uniqueByNode.map(t => t.node),
+      candidates: uniqueByNode.map(t => t.node),
+      dest,
+    };
   };
 
   const classifyUrl = (rawUrl) => {
@@ -1131,8 +1351,11 @@ export function detectHttpTraces(files, graph, builder) {
       if (isLoopbackHost(parts.hostname)) {
         return {
           originKind: 'localhost',
+          protocol: parts.protocol,
           urlPath: parts.pathname,
           origin: parts.origin,
+          port: parts.port,
+          hostname: parts.hostname,
           cleanUrl,
           queryKeys,
           sameOrigin: false,
@@ -1141,8 +1364,11 @@ export function detectHttpTraces(files, graph, builder) {
       if (isInternalServiceOrigin(parts.origin, parts.hostname)) {
         return {
           originKind: 'internal-service',
+          protocol: parts.protocol,
           urlPath: parts.pathname,
           origin: parts.origin,
+          port: parts.port,
+          hostname: parts.hostname,
           cleanUrl,
           queryKeys,
           sameOrigin: false,
@@ -1150,6 +1376,7 @@ export function detectHttpTraces(files, graph, builder) {
       }
       return {
         originKind: 'external',
+        protocol: parts.protocol,
         urlPath: parts.pathname,
         origin: parts.origin,
         cleanUrl,
@@ -1236,12 +1463,18 @@ export function detectHttpTraces(files, graph, builder) {
         return { kind: 'external', origin: destInfo.origin, rewrittenTo: destInfo.cleanUrl, ruleId: best.rw.node.id };
       }
       if (destInfo.originKind === 'relative' || destInfo.originKind === 'localhost' || destInfo.originKind === 'internal-service') {
-        const destRoutes = findMatchingRoutes(method, destInfo, best.rw.node.file ?? callerFile);
-        if (destRoutes.length === 1) {
-          return { kind: 'route', route: destRoutes[0], rewrittenTo: destInfo.cleanUrl, ruleId: best.rw.node.id };
+        const destRes = findMatchingRoutes(method, destInfo, best.rw.node.file ?? callerFile);
+        if (destRes.status === 'matched') {
+          return {
+            kind: 'route',
+            route: destRes.matches[0],
+            captures: destRes.captures,
+            rewrittenTo: destInfo.cleanUrl,
+            ruleId: best.rw.node.id,
+          };
         }
-        if (destRoutes.length > 1) {
-          return { kind: 'ambiguous', candidates: destRoutes, rewrittenTo: destInfo.cleanUrl, ruleId: best.rw.node.id };
+        if (destRes.status === 'ambiguous') {
+          return { kind: 'ambiguous', candidates: destRes.matches, rewrittenTo: destInfo.cleanUrl, ruleId: best.rw.node.id };
         }
       }
     }
@@ -1307,27 +1540,115 @@ export function detectHttpTraces(files, graph, builder) {
         urlInfo.originKind === 'same-origin' ||
         urlInfo.originKind === 'localhost' ||
         urlInfo.originKind === 'internal-service') {
-      const matches = findMatchingRoutes(method, urlInfo, file);
-      if (matches.length === 1) {
-        const target = matches[0];
+      const res = findMatchingRoutes(method, urlInfo, file);
+
+      // For relative URLs calling outside caller's own app, prefer an explicit
+      // rewrite/proxy rule over implicit cross-service guessing.
+      if (urlInfo.originKind === 'relative' && (res.status !== 'matched' || !res.sameService)) {
+        const rw = resolveRewriteMatch(method, urlInfo, file);
+        if (rw?.kind === 'route') {
+          const edgeLabel = isFrontend
+            ? (method === 'POST' || method === 'PUT' || method === 'PATCH' ? 'submits_to' : 'fetches')
+            : 'requests';
+          const fromApp = ownerOf(appModel, file);
+          const toApp = ownerOf(appModel, rw.route.file);
+          const params = rw.captures && Object.keys(rw.captures).length ? rw.captures : null;
+          builder.addEdge({
+            source: owner.id,
+            target: rw.route.id,
+            label: edgeLabel,
+            provenance: PROVENANCE.RESOLVED,
+            detector: 'http-trace',
+            file,
+            line,
+            metadata: {
+              ...baseMeta,
+              resolution: 'confirmed',
+              classification: 'confirmed_internal',
+              destinationReason: 'rewrite-rule',
+              rewrittenTo: rw.rewrittenTo,
+              rewriteRule: rw.ruleId,
+              ...(toApp ? { destinationApp: toApp } : {}),
+              ...(params ? { params } : {}),
+            },
+          });
+          if (fromApp && toApp && fromApp !== toApp) {
+            const key = `${fromApp}\0${toApp}`;
+            crossServiceTraffic.set(key, (crossServiceTraffic.get(key) ?? 0) + 1);
+          }
+          counts.matched++;
+          return;
+        }
+        if (rw?.kind === 'external' && rw.origin) {
+          const extId = `external_api:${rw.origin}`;
+          builder.addNode({ id: extId, name: rw.origin, type: 'external_api', metadata: { origin: rw.origin } });
+          builder.addEdge({
+            source: owner.id,
+            target: extId,
+            label: 'requests',
+            provenance: PROVENANCE.INFERRED,
+            detector: 'http-trace',
+            file,
+            line,
+            metadata: { ...baseMeta, classification: 'external', rewrittenTo: rw.rewrittenTo, rewriteRule: rw.ruleId },
+          });
+          counts.external++;
+          return;
+        }
+        if (rw?.kind === 'ambiguous') {
+          builder.addUnresolved({
+            kind: 'http-request',
+            file,
+            line,
+            source: owner.id,
+            method,
+            url: urlInfo.cleanUrl,
+            ...(urlInfo.queryKeys.length ? { queryKeys: urlInfo.queryKeys } : {}),
+            reason: 'ambiguous-route-match',
+            candidates: rw.candidates.map(c => c.id),
+          });
+          counts.ambiguous++;
+          return;
+        }
+      }
+
+      if (res.status === 'matched') {
+        const target = res.matches[0];
         const edgeLabel = isFrontend
           ? (method === 'POST' || method === 'PUT' || method === 'PATCH' ? 'submits_to' : 'fetches')
           : 'requests';
+        const fromApp = ownerOf(appModel, file);
+        const toApp = ownerOf(appModel, target.file);
+        const hasDynamicSeg = rawUrl.includes('${}');
+        const confirmed = !hasDynamicSeg && (res.explicitDest || (fromApp && toApp && fromApp === toApp));
+        const resolution = confirmed ? 'confirmed' : 'inferred';
+        const params = res.captures && Object.keys(res.captures).length ? res.captures : null;
         builder.addEdge({
           source: owner.id,
           target: target.id,
           label: edgeLabel,
-          provenance: rawUrl.includes('${}') ? PROVENANCE.INFERRED : PROVENANCE.RESOLVED,
+          provenance: hasDynamicSeg ? PROVENANCE.INFERRED : PROVENANCE.RESOLVED,
           detector: 'http-trace',
           file,
           line,
-          metadata: baseMeta,
+          metadata: {
+            ...baseMeta,
+            resolution,
+            classification: confirmed ? 'confirmed_internal' : 'inferred_internal',
+            destinationReason: res.reason,
+            ...(toApp ? { destinationApp: toApp } : {}),
+            ...(params ? { params } : {}),
+          },
         });
+        if (fromApp && toApp && fromApp !== toApp) {
+          const key = `${fromApp}\0${toApp}`;
+          crossServiceTraffic.set(key, (crossServiceTraffic.get(key) ?? 0) + 1);
+        }
         counts.matched++;
         return;
       }
 
-      if (matches.length > 1) {
+      if (res.status === 'ambiguous') {
         builder.addUnresolved({
           kind: 'http-request',
           file,
@@ -1337,53 +1658,72 @@ export function detectHttpTraces(files, graph, builder) {
           url: urlInfo.cleanUrl,
           ...(urlInfo.queryKeys.length ? { queryKeys: urlInfo.queryKeys } : {}),
           reason: 'ambiguous-route-match',
-          candidates: matches.map(m => m.id),
+          candidates: res.matches.map(m => m.id),
         });
         counts.ambiguous++;
         return;
       }
 
-      // 3. Check Next.js rewrite_rule / Express proxy nodes
-      const rw = resolveRewriteMatch(method, urlInfo, file);
-      if (rw?.kind === 'route') {
-        const edgeLabel = isFrontend
-          ? (method === 'POST' || method === 'PUT' || method === 'PATCH' ? 'submits_to' : 'fetches')
-          : 'requests';
-        builder.addEdge({
-          source: owner.id,
-          target: rw.route.id,
-          label: edgeLabel,
-          provenance: PROVENANCE.INFERRED,
-          detector: 'http-trace',
-          file,
-          line,
-          metadata: { ...baseMeta, rewrittenTo: rw.rewrittenTo, rewriteRule: rw.ruleId },
-        });
-        counts.matched++;
-        return;
+      // 3. Fallback rewrite/proxy check for non-relative origins too
+      if (urlInfo.originKind !== 'relative') {
+        const rw = resolveRewriteMatch(method, urlInfo, file);
+        if (rw?.kind === 'route') {
+          const edgeLabel = isFrontend
+            ? (method === 'POST' || method === 'PUT' || method === 'PATCH' ? 'submits_to' : 'fetches')
+            : 'requests';
+          const fromApp = ownerOf(appModel, file);
+          const toApp = ownerOf(appModel, rw.route.file);
+          const params = rw.captures && Object.keys(rw.captures).length ? rw.captures : null;
+          builder.addEdge({
+            source: owner.id,
+            target: rw.route.id,
+            label: edgeLabel,
+            provenance: PROVENANCE.INFERRED,
+            detector: 'http-trace',
+            file,
+            line,
+            metadata: {
+              ...baseMeta,
+              resolution: 'inferred',
+              classification: 'inferred_internal',
+              destinationReason: 'rewrite-rule',
+              rewrittenTo: rw.rewrittenTo,
+              rewriteRule: rw.ruleId,
+              ...(toApp ? { destinationApp: toApp } : {}),
+              ...(params ? { params } : {}),
+            },
+          });
+          if (fromApp && toApp && fromApp !== toApp) {
+            const key = `${fromApp}\0${toApp}`;
+            crossServiceTraffic.set(key, (crossServiceTraffic.get(key) ?? 0) + 1);
+          }
+          counts.matched++;
+          return;
+        }
+        if (rw?.kind === 'external' && rw.origin) {
+          const extId = `external_api:${rw.origin}`;
+          builder.addNode({ id: extId, name: rw.origin, type: 'external_api', metadata: { origin: rw.origin } });
+          builder.addEdge({
+            source: owner.id,
+            target: extId,
+            label: 'requests',
+            provenance: PROVENANCE.INFERRED,
+            detector: 'http-trace',
+            file,
+            line,
+            metadata: { ...baseMeta, classification: 'external', rewrittenTo: rw.rewrittenTo, rewriteRule: rw.ruleId },
+          });
+          counts.external++;
+          return;
+        }
       }
-      if (rw?.kind === 'external' && rw.origin) {
-        const extId = `external_api:${rw.origin}`;
-        builder.addNode({
-          id: extId,
-          name: rw.origin,
-          type: 'external_api',
-          metadata: { origin: rw.origin },
-        });
-        builder.addEdge({
-          source: owner.id,
-          target: extId,
-          label: 'requests',
-          provenance: PROVENANCE.INFERRED,
-          detector: 'http-trace',
-          file,
-          line,
-          metadata: { ...baseMeta, rewrittenTo: rw.rewrittenTo, rewriteRule: rw.ruleId },
-        });
-        counts.external++;
-        return;
-      }
-      if (rw?.kind === 'ambiguous') {
+
+      const explicitOriginConflict = res.reason === 'unknown-destination-port' ||
+        res.reason === 'unknown-service-host' ||
+        res.reason === 'destination-port-host-conflict' ||
+        res.reason === 'protocol-mismatch' ||
+        res.reason?.endsWith('-no-route');
+      if (explicitOriginConflict || urlInfo.urlPath.startsWith('/api/')) {
         builder.addUnresolved({
           kind: 'http-request',
           file,
@@ -1392,23 +1732,8 @@ export function detectHttpTraces(files, graph, builder) {
           method,
           url: urlInfo.cleanUrl,
           ...(urlInfo.queryKeys.length ? { queryKeys: urlInfo.queryKeys } : {}),
-          reason: 'ambiguous-route-match',
-          candidates: rw.candidates.map(c => c.id),
-        });
-        counts.ambiguous++;
-        return;
-      }
-
-      if (urlInfo.urlPath.startsWith('/api/')) {
-        builder.addUnresolved({
-          kind: 'http-request',
-          file,
-          line,
-          source: owner.id,
-          method,
-          url: urlInfo.cleanUrl,
-          ...(urlInfo.queryKeys.length ? { queryKeys: urlInfo.queryKeys } : {}),
-          reason: 'no-matching-route',
+          reason: res.reason || 'no-matching-route',
+          ...(res.candidates?.length ? { candidates: res.candidates.map(c => c.id) } : {}),
         });
         counts.unmatched++;
       }
@@ -1851,7 +2176,25 @@ export function detectHttpTraces(files, graph, builder) {
     }
   }
 
-  // 6. Python `requests.*` / `httpx.*` calls (service-to-service / external API)
+  // 6. Python `requests.*` / `httpx.*` calls (AST memberCalls + regex fallback)
+  const pyMeta = graph._pythonMeta ?? {};
+  const seenPyCalls = new Set();
+  for (const [file, meta] of Object.entries(pyMeta)) {
+    const importsHttp = (meta.imports ?? []).some((i) => /^(?:requests|httpx)(?:\.|$)/.test(String(i.module ?? '')));
+    if (!importsHttp) continue;
+    for (const mc of meta.memberCalls ?? []) {
+      const op = String(mc.chain?.at(-1) ?? '').toLowerCase();
+      if (!['get', 'post', 'put', 'patch', 'delete', 'head', 'options'].includes(op)) continue;
+      const recv = String(mc.chain?.[0] ?? '').toLowerCase();
+      if (!['requests', 'httpx', 'client', 'session', 'http'].includes(recv) && !recv.includes('client')) continue;
+      const rawUrl = typeof mc.args?.[0] === 'string'
+        ? mc.args[0]
+        : (typeof mc.kwargs?.url === 'string' ? mc.kwargs.url : null);
+      if (!rawUrl || !(/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith('/'))) continue;
+      seenPyCalls.add(`${file}:${mc.line}`);
+      emitRequest(file, mc.line, op.toUpperCase(), rawUrl.replace(/\{[^}]+\}/g, '${}'), 'python-http', false);
+    }
+  }
   for (const [file, source] of Object.entries(input)) {
     if (!file.endsWith('.py')) continue;
     if (!/\b(requests|httpx)\b/.test(source)) continue;
@@ -1859,8 +2202,23 @@ export function detectHttpTraces(files, graph, builder) {
       const method = m[1].toUpperCase();
       const rawUrl = m[2].replace(/\{[^}]+\}/g, '${}');
       const line = source.slice(0, m.index).split('\n').length;
+      if (seenPyCalls.has(`${file}:${line}`)) continue;
       emitRequest(file, line, method, rawUrl, 'python-http', false);
     }
+  }
+
+  // Emit aggregated cross-application calls_service edges
+  for (const [key, count] of crossServiceTraffic) {
+    const [fromApp, toApp] = key.split('\0');
+    if (!builder.hasNode(fromApp) || !builder.hasNode(toApp)) continue;
+    builder.addEdge({
+      source: fromApp,
+      target: toApp,
+      label: 'calls_service',
+      provenance: PROVENANCE.RESOLVED,
+      detector: 'http-trace',
+      metadata: { count },
+    });
   }
 
   return counts;

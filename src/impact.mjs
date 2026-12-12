@@ -1,9 +1,14 @@
 import { canonicalLabel, edgeMeta, buildAdjacencyIndex } from './schema.mjs';
+import { contextOf } from './contexts.mjs';
+
+export const IMPACT_SCOPES = new Set(['all', 'production']);
 
 /**
  * Validate and normalize impact query options consistently for CLI and HTTP API.
+ * `scope` is 'all' (default) or 'production', which excludes test, fixture, mock,
+ * script, migration and tooling files from the blast radius.
  */
-export function normalizeImpactOptions({ depth, edges, tests } = {}) {
+export function normalizeImpactOptions({ depth, edges, tests, scope } = {}) {
   let maxDepth = Infinity;
   if (depth !== undefined && depth !== null && depth !== '') {
     const parsed = Number(depth);
@@ -22,8 +27,15 @@ export function normalizeImpactOptions({ depth, edges, tests } = {}) {
     if (list.length) edgeTypes = new Set(list);
   }
 
+  let impactScope = 'all';
+  if (scope !== undefined && scope !== null && scope !== '') {
+    const value = String(scope).trim().toLowerCase();
+    if (!IMPACT_SCOPES.has(value)) throw new Error('--scope must be "all" or "production"');
+    impactScope = value;
+  }
+
   const onlyTests = tests === true || tests === '1' || tests === 'true';
-  return { maxDepth, edgeTypes, onlyTests };
+  return { maxDepth, edgeTypes, onlyTests, scope: impactScope };
 }
 
 /**
@@ -40,6 +52,16 @@ export function normalizeImpactOptions({ depth, edges, tests } = {}) {
  *   When a `column` node changes, propagate one upward step across `table --contains--> column`
  *   to reach the owning `table` (and from there any queries/services/routes/clients), without ever
  *   traversing arbitrary `contains` edges between files/directories/repos.
+ *
+ * Service rule:
+ *   When an `application` changes, everything it serves changes with it: one step forward
+ *   across `app --exposes--> route`, from which the callers of those routes are reached.
+ *
+ * Scope:
+ *   `scope: 'production'` neither passes through nor returns nodes whose file is not
+ *   production runtime code (tests, fixtures, mocks, scripts, migrations, tooling).
+ *   Every result reports its execution context, its owning application and whether the
+ *   path crosses an application boundary.
  */
 export function impact(graph, symbol, options = {}) {
   const {
@@ -47,7 +69,9 @@ export function impact(graph, symbol, options = {}) {
     edgeTypes = null,
     onlyTests = false,
     includeAllDirections = false,
+    scope = 'all',
   } = options;
+  const productionOnly = scope === 'production';
 
   const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
   const edges = Array.isArray(graph?.edges) ? graph.edges : [];
@@ -67,6 +91,74 @@ export function impact(graph, symbol, options = {}) {
 
   const { byId } = buildAdjacencyIndex({ nodes, edges });
 
+  // Execution context of a node, derived from its file.
+  const contextCache = new Map();
+  const contextFor = (node) => {
+    if (!node?.file) return null;
+    if (!contextCache.has(node.file)) {
+      contextCache.set(node.file, byId.get(`file:${node.file}`)?.metadata?.context ?? contextOf(graph, node.file) ?? null);
+    }
+    return contextCache.get(node.file);
+  };
+
+  // Effective runtime owning application(s) of a node: prefers runtime-reachable
+  // belongs_to owners (so worker-exclusive files belong to their worker, not root primary),
+  // preserves multiple shared owners cleanly, and falls back to container prefixes.
+  const applications = nodes.filter((node) => canonicalLabel(node.type) === 'application');
+  const ownersByFile = new Map();
+  const containerFallbackByFile = new Map();
+  for (const edge of edges) {
+    if (canonicalLabel(edge.label) !== 'belongs_to' || !edge.target.startsWith('file:')) continue;
+    const owner = byId.get(edge.source);
+    if (!owner || canonicalLabel(owner.type) !== 'application') continue;
+    const file = edge.target.slice(5);
+    if (edge.metadata?.physicalContainer && edge.metadata?.runtimeReachable === false) {
+      const fb = containerFallbackByFile.get(file) ?? [];
+      if (!fb.includes(owner.id)) fb.push(owner.id);
+      containerFallbackByFile.set(file, fb);
+      continue;
+    }
+    const owners = ownersByFile.get(file) ?? [];
+    if (!owners.includes(owner.id)) owners.push(owner.id);
+    ownersByFile.set(file, owners);
+  }
+  const sortOwners = (list) => [...list].sort((a, b) => {
+    const ap = byId.get(a)?.metadata?.primary ? 0 : 1;
+    const bp = byId.get(b)?.metadata?.primary ? 0 : 1;
+    return ap - bp || a.localeCompare(b);
+  });
+  const applicationsFor = (node) => {
+    if (!node) return [];
+    if (canonicalLabel(node.type) === 'application') return [node.id];
+    if (!node.file) return [];
+    const fileNode = byId.get(`file:${node.file}`);
+    if (Array.isArray(fileNode?.metadata?.runtimeOwners)) {
+      return sortOwners(fileNode.metadata.runtimeOwners);
+    }
+    const owners = ownersByFile.get(node.file);
+    if (owners?.length) return sortOwners(owners);
+    const fb = containerFallbackByFile.get(node.file);
+    if (fb?.length) return [];
+    const declared = graph?._apps?.ownerByFile?.[node.file];
+    if (declared) return [declared];
+    let best = null;
+    for (const app of applications) {
+      const root = String(app.metadata?.root ?? app.metadata?.path ?? '');
+      const base = root === '.' ? '' : root.replace(/\/$/, '');
+      if (base && !(node.file === base || node.file.startsWith(`${base}/`))) continue;
+      const primary = Boolean(app.metadata?.primary);
+      if (!best || base.length > best.base.length || (base.length === best.base.length && primary && !best.primary)) {
+        best = { id: app.id, base, primary };
+      }
+    }
+    return best?.id ? [best.id] : [];
+  };
+  const applicationFor = (node) => {
+    const list = applicationsFor(node);
+    if (!list.length) return null;
+    return list[0];
+  };
+
   const propagate = new Map();
   const pushNeighbor = (from, to, edge, direction) => {
     let list = propagate.get(from);
@@ -85,6 +177,14 @@ export function impact(graph, symbol, options = {}) {
         ['table', 'collection', 'model'].includes(canonicalLabel(srcNode.type))) {
       if (!allowedLabels || allowedLabels.has('contains')) {
         pushNeighbor(edge.target, edge.source, edge, 'reverse');
+      }
+      continue;
+    }
+
+    // Service propagation: changing an application changes every route it exposes.
+    if (label === 'exposes' && canonicalLabel(srcNode.type) === 'application') {
+      if (!allowedLabels || allowedLabels.has('exposes')) {
+        pushNeighbor(edge.source, edge.target, edge, 'forward');
       }
       continue;
     }
@@ -116,6 +216,8 @@ export function impact(graph, symbol, options = {}) {
     const currentState = visited.get(current);
     for (const { neighbor, edge } of propagate.get(current) ?? []) {
       if (visited.has(neighbor)) continue;
+      // The production scope neither passes through nor returns non-production files.
+      if (productionOnly && (contextFor(byId.get(neighbor))?.category ?? 'production') !== 'production') continue;
       const ev = Array.isArray(edge.evidence) && edge.evidence.length
         ? edge.evidence[0]
         : (edge.file || edge.detector ? { file: edge.file ?? null, line: edge.line ?? null, detector: edge.detector ?? 'core', provenance: edge.provenance } : null);
@@ -136,7 +238,11 @@ export function impact(graph, symbol, options = {}) {
     }
   }
 
+  // With an execution context the category decides; graphs without one fall back to
+  // the test types and path conventions.
   const isTestNode = (node) => {
+    const context = contextFor(node);
+    if (context) return context.category === 'test';
     const t = canonicalLabel(node.type);
     if (t === 'test_suite' || t === 'test_case') return true;
     const f = String(node.file ?? '');
@@ -147,6 +253,17 @@ export function impact(graph, symbol, options = {}) {
     .filter(([id]) => id !== target.id)
     .map(([id, state]) => {
       const node = byId.get(id);
+      // The path crosses a service boundary when adjacent nodes share no common owning application set.
+      let crossed = false;
+      for (let index = 1; index < state.path.length && !crossed; index++) {
+        const fromApps = applicationsFor(byId.get(state.path[index - 1]));
+        const toApps = applicationsFor(byId.get(state.path[index]));
+        if (fromApps.length && toApps.length) {
+          const overlap = fromApps.some((a) => toApps.includes(a));
+          crossed = !overlap || fromApps.length !== toApps.length;
+        }
+      }
+      const nodeApps = applicationsFor(node);
       return {
         node,
         path: state.path,
@@ -156,6 +273,11 @@ export function impact(graph, symbol, options = {}) {
         relations: state.relations,
         evidence: state.evidence,
         isTest: isTestNode(node),
+        context: contextFor(node),
+        application: applicationFor(node),
+        applications: nodeApps,
+        shared: nodeApps.length > 1,
+        crossService: crossed,
       };
     });
 

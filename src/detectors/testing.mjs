@@ -17,8 +17,9 @@
 
 import path from 'node:path';
 import ts from 'typescript';
+import { isProductionFile } from '../contexts.mjs';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
-import { programFor } from '../typescript.mjs';
+import { linkTestOverrides, programFor } from '../typescript.mjs';
 
 const DETECTOR = 'testing';
 const MAX_TESTS_PER_FILE = 50;
@@ -180,6 +181,171 @@ function resolvePyModuleTarget(target, allFiles, builder) {
   return null;
 }
 
+// --- substitutes -------------------------------------------------------------
+// A mock with a real implementation replaces a module or a declaration of the
+// project. The replaced side is identified from the import that carries it, so
+// only relationships the source states are emitted; everything else is reported.
+const REGISTER_METHODS = new Set(['register', 'registerInstance', 'registerSingleton']);
+const MANUAL_MOCK_RE = /(?:^|\/)__mocks__\/(.+)$/;
+const MAPPER_FIELD_RE = /\b(?:moduleNameMapper|alias)\s*:\s*\{/g;
+const MAPPER_PAIR_RE = /'([^'\n]*)'\s*:\s*'([^'\n]*)'|"([^"\n]*)"\s*:\s*"([^"\n]*)"|\[\s*'([^'\n]*)'\s*,\s*'([^'\n]*)'\s*\]/g;
+const PLAIN_MODULE_RE = /^[\w@/*.-]+$/;
+const TSCONFIG_RE = /(?:^|\/)[jt]sconfig(?:\.[^/]+)?[.]json$/;
+
+/** Text between the braces of the object literal whose opening brace is at `open`. */
+function balancedObject(text, open) {
+  let depth = 0;
+  let quote = null;
+  for (let index = open; index < text.length; index++) {
+    const char = text[index];
+    if (quote) {
+      if (char === '\\') index++;
+      else if (char === quote) quote = null;
+    } else if (char === '\'' || char === '"' || char === '`') quote = char;
+    else if (char === '{') depth++;
+    else if (char === '}' && --depth === 0) return text.slice(open + 1, index);
+  }
+  return '';
+}
+
+/** `paths` aliases of every TypeScript configuration, keyed by the directory holding it. */
+function compilerAliasConfigs(files) {
+  const configs = new Map();
+  for (const [file, text] of files) {
+    if (!TSCONFIG_RE.test(file)) continue;
+    const options = ts.parseConfigFileTextToJson(file, text).config?.compilerOptions;
+    if (!options?.paths || typeof options.paths !== 'object' || Array.isArray(options.paths)) continue;
+    const dir = path.posix.dirname(file);
+    configs.set(dir, { dir, baseUrl: typeof options.baseUrl === 'string' ? cleanPath(path.posix.join(dir, options.baseUrl)) : dir, paths: options.paths });
+  }
+  return configs;
+}
+
+/** Resolve a module specifier written in `fromFile`: a relative path, or an alias of the nearest configuration. */
+function resolveJsModule(fromFile, specifier, allFiles, configs) {
+  const relative = resolveJsRelativeFile(fromFile, specifier, allFiles);
+  if (relative || specifier.startsWith('.') || !configs.size) return relative;
+  let dir = path.posix.dirname(fromFile);
+  while (!configs.has(dir) && dir !== '.' && dir !== '/') dir = path.posix.dirname(dir);
+  const config = configs.get(dir);
+  if (!config) return null;
+  for (const [pattern, targets] of Object.entries(config.paths)) {
+    const star = pattern.indexOf('*');
+    const prefix = pattern.slice(0, star < 0 ? pattern.length : star);
+    const suffix = star < 0 ? '' : pattern.slice(star + 1);
+    if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) continue;
+    const wildcard = specifier.slice(prefix.length, specifier.length - suffix.length);
+    for (const target of Array.isArray(targets) ? targets : []) {
+      if (typeof target !== 'string') continue;
+      const base = cleanPath(path.posix.normalize(path.posix.join(config.baseUrl, target.replace('*', wildcard))));
+      const candidates = [base, ...RESOLVE_JS_EXTS.map((ext) => `${base}${ext}`), ...RESOLVE_JS_EXTS.map((ext) => `${base}/index${ext}`)];
+      const found = candidates.find((candidate) => allFiles.has(candidate));
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/** The import or `require` that binds `local` in a file, if any. */
+function importedAs(sf, local) {
+  const specifierOf = (node) => (node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0]) ? node.arguments[0].text : null);
+  let found = null;
+  const visit = (node) => {
+    if (found) return;
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const clause = node.importClause;
+      const bindings = clause?.namedBindings;
+      if (clause?.name && clause.name.text === local) found = { specifier: node.moduleSpecifier.text };
+      else if (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === local) found = { specifier: node.moduleSpecifier.text };
+      else if (bindings && ts.isNamedImports(bindings)) {
+        for (const element of bindings.elements) {
+          if (element.name.text === local) found = { specifier: node.moduleSpecifier.text, imported: (element.propertyName ?? element.name).text };
+        }
+      }
+    } else if (ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer) &&
+        ts.isIdentifier(node.initializer.expression) && node.initializer.expression.text === 'require' && specifierOf(node.initializer)) {
+      const specifier = specifierOf(node.initializer);
+      if (ts.isIdentifier(node.name) && node.name.text === local) found = { specifier };
+      else if (ts.isObjectBindingPattern(node.name)) {
+        for (const element of node.name.elements) {
+          if (ts.isIdentifier(element.name) && element.name.text === local) found = { specifier, imported: element.propertyName?.getText(sf) ?? local };
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+}
+
+/** Graph node of a project file, of its declaration `member`, or of the module itself. */
+function moduleMemberNode(builder, file, member) {
+  if (!builder.hasNode(`file:${file}`)) return null;
+  const nodes = builder.nodesInFile(file).filter((node) => node.name === member && node.type !== 'file');
+  // A name declared in several scopes is ambiguous; a member of an object or class
+  // is qualified in its id and wins only when it is the unique such declaration.
+  const qualified = nodes.filter((node) => node.id !== `function:${file}:${member}`);
+  if (nodes.length === 1 || (nodes.length > 1 && qualified.length === 1)) return (qualified.length === 1 ? qualified : nodes)[0].id;
+  return nodes.length ? null : `file:${file}`;
+}
+
+/**
+ * Where a spy or a registered dependency comes from. With the checker the
+ * declaration is read from the type of the binding; otherwise the import of the
+ * test file is followed. `member` selects a declaration inside that module.
+ */
+function replacedDeclaration(expression, member, sf, file, checker, builder, allFiles, configs) {
+  let root = expression;
+  while (ts.isPropertyAccessExpression(root) || ts.isParenthesizedExpression(root) ||
+      (ts.isElementAccessExpression(root) && root.argumentExpression && ts.isStringLiteral(root.argumentExpression))) {
+    root = root.expression;
+  }
+  if (!ts.isIdentifier(root)) return { reason: 'target-not-a-module' };
+  let targetFile = null;
+  let provenance = PROVENANCE.EXTRACTED;
+  if (checker) {
+    // An instance declared in the test file takes the shape of its type, so a
+    // declaration in the test file itself is never the replaced one.
+    const symbol = checker.getSymbolAtLocation(root);
+    const resolved = symbol ? ((symbol.flags & ts.SymbolFlags.Alias) ? checker.getAliasedSymbol(symbol) : symbol) : null;
+    const type = resolved ? checker.getTypeOfSymbolAtLocation(resolved, root) : null;
+    const declaration = [type?.symbol?.valueDeclaration, resolved?.valueDeclaration, resolved?.declarations?.[0]]
+      .find((decl) => decl && decl.getSourceFile().fileName !== sf.fileName) ?? null;
+    const declFile = declaration ? cleanPath(path.relative(process.cwd(), declaration.getSourceFile().fileName)) : null;
+    if (declFile && allFiles.has(declFile)) {
+      targetFile = declFile;
+      provenance = PROVENANCE.RESOLVED;
+    }
+  }
+  if (!targetFile) {
+    const binding = importedAs(sf, root.text);
+    if (!binding) return { reason: checker ? 'target-not-in-project' : 'target-not-imported' };
+    const resolved = resolveJsModule(file, binding.specifier, allFiles, configs);
+    if (!resolved) return { reason: 'target-not-in-project', specifier: binding.specifier };
+    targetFile = resolved;
+    member = member ?? binding.imported;
+  }
+  const nodeId = moduleMemberNode(builder, targetFile, member);
+  return nodeId ? { nodeId, file: targetFile, provenance } : { reason: 'declaration-not-in-project', file: targetFile };
+}
+
+/** The `obj, 'member'` pair of a `spyOn(...)` call that `node` gives a real implementation. */
+function spyImplementationOf(node) {
+  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || node.expression.name.text !== 'mockImplementation') return null;
+  let inner = node.expression.expression;
+  while (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) {
+    const parts = calleeParts(inner.expression);
+    if ((parts.object === 'vi' || parts.object === 'jest') && parts.method === 'spyOn') break;
+    inner = inner.expression.expression;
+  }
+  if (!ts.isCallExpression(inner) || !ts.isPropertyAccessExpression(inner.expression)) return null;
+  const { object, method } = calleeParts(inner.expression);
+  if (!((object === 'vi' || object === 'jest') && method === 'spyOn') || inner.arguments.length < 2) return null;
+  const [target, member] = inner.arguments;
+  if (!member || !(ts.isStringLiteral(member) || ts.isNoSubstitutionTemplateLiteral(member))) return null;
+  return { target, member: member.text };
+}
+
 function detectJsFramework(sf) {
   const imports = new Set();
   let hasVi = false;
@@ -306,6 +472,8 @@ export function detectTesting(files, graph, builder, options = {}) {
     fixtures: 0,
     documents: 0,
     adrs: 0,
+    patches: 0,
+    substitutes: 0,
   };
 
   if (!files || !builder) return counts;
@@ -324,6 +492,8 @@ export function detectTesting(files, graph, builder, options = {}) {
   const allFiles = new Set(normalizedFiles.keys());
 
   const program = programFor(graph);
+  const checker = program?.getTypeChecker() ?? null;
+  const aliasConfigs = compilerAliasConfigs(normalizedFiles);
   const programMap = new Map();
   if (program) {
     const cwd = process.cwd();
@@ -358,6 +528,74 @@ export function detectTesting(files, graph, builder, options = {}) {
       }
     }
   }
+
+  // Substitutes: manual __mocks__/ modules & Jest/Vitest moduleNameMapper/alias configs
+  for (const file of allFiles) {
+    const mm = MANUAL_MOCK_RE.exec(file);
+    if (mm && isJsFile(file)) {
+      const mockParent = cleanPath(file.slice(0, mm.index).replace(/\/$/, ''));
+      const targetRel = mm[1];
+      let targetFile = null;
+      let cur = mockParent;
+      while (true) {
+        const prefix = cur && cur !== '.' ? `${cur}/` : '';
+        const stem = `${prefix}${targetRel}`.replace(/\.[^/.]+$/, '');
+        const hit = [prefix + targetRel, ...RESOLVE_JS_EXTS.map((ext) => `${stem}${ext}`)].find((c) => allFiles.has(c) && c !== file && !MANUAL_MOCK_RE.test(c));
+        if (hit) { targetFile = hit; break; }
+        if (!cur || cur === '.') break;
+        const next = path.posix.dirname(cur);
+        if (next === cur) break;
+        cur = next;
+      }
+      if (targetFile && builder.hasNode(`file:${file}`) && builder.hasNode(`file:${targetFile}`)) {
+        addEdge(builder, {
+          source: `file:${file}`,
+          target: `file:${targetFile}`,
+          label: 'substitutes',
+          provenance: PROVENANCE.EXTRACTED,
+          file,
+          line: 1,
+          method: 'manual_mock',
+          detail: `${file} substitutes ${targetFile}`,
+        });
+        counts.substitutes += 1;
+      }
+    }
+    if (/(?:^|\/)(?:jest|vitest|vite)\.config\.[cm]?[jt]s$/i.test(file)) {
+      const sourceText = normalizedFiles.get(file) ?? '';
+      MAPPER_FIELD_RE.lastIndex = 0;
+      for (const m of sourceText.matchAll(MAPPER_FIELD_RE)) {
+        const block = balancedObject(sourceText, m.index + m[0].length - 1);
+        if (!block) continue;
+        MAPPER_PAIR_RE.lastIndex = 0;
+        for (const pair of block.matchAll(MAPPER_PAIR_RE)) {
+          const fromSpec = (pair[1] ?? pair[3] ?? pair[5] ?? '').replace(/^\^|\$$/g, '');
+          const toSpec = (pair[2] ?? pair[4] ?? pair[6] ?? '').replace(/^<rootDir>\//, './');
+          if (!fromSpec || !toSpec || !PLAIN_MODULE_RE.test(fromSpec)) continue;
+          const origFile = resolveJsModule(file, fromSpec, allFiles, aliasConfigs);
+          const subFile = resolveJsModule(file, toSpec, allFiles, aliasConfigs);
+          if (origFile && subFile && origFile !== subFile && builder.hasNode(`file:${origFile}`) && builder.hasNode(`file:${subFile}`)) {
+            addEdge(builder, {
+              source: `file:${subFile}`,
+              target: `file:${origFile}`,
+              label: 'substitutes',
+              provenance: PROVENANCE.RESOLVED,
+              file,
+              line: 1,
+              method: 'config_module_mapper',
+              detail: `${fromSpec} -> ${subFile}`,
+            });
+            counts.substitutes += 1;
+          }
+        }
+      }
+    }
+  }
+
+  // A replacement that lives in a test, fixture or script never stands in for the
+  // function it replaces. With every manifest and the final contexts at hand, link
+  // it to the callers an entry process lets it reach.
+  counts.patches = linkTestOverrides(graph, normalizedFiles, builder).patches;
 
   // Track fixture files under fixtures/ or __fixtures__/
   const fixtureFileIds = new Map();
@@ -577,7 +815,7 @@ export function detectTesting(files, graph, builder, options = {}) {
                 method: `${object}.${method}`,
                 detail: spec,
               });
-              const resolvedFile = resolveJsRelativeFile(file, spec, allFiles);
+              const resolvedFile = resolveJsModule(file, spec, allFiles, aliasConfigs);
               if (resolvedFile && builder.hasNode(`file:${resolvedFile}`)) {
                 addEdge(builder, {
                   source: mockId,
@@ -589,6 +827,58 @@ export function detectTesting(files, graph, builder, options = {}) {
                   method: `${object}.${method}`,
                   detail: `${spec} -> ${resolvedFile}`,
                 });
+                if (node.arguments.length >= 2) {
+                  addEdge(builder, {
+                    source: mockId,
+                    target: `file:${resolvedFile}`,
+                    label: 'substitutes',
+                    provenance: PROVENANCE.RESOLVED,
+                    file,
+                    line,
+                    method: `${object}.${method}_factory`,
+                    detail: `${spec} factory -> ${resolvedFile}`,
+                  });
+                  counts.substitutes += 1;
+                }
+              }
+            }
+          } else {
+            const spy = spyImplementationOf(node);
+            if (spy) {
+              const rep = replacedDeclaration(spy.target, spy.member, sf, file, checker, builder, allFiles, aliasConfigs);
+              if (rep?.nodeId) {
+                addEdge(builder, {
+                  source: suiteId,
+                  target: rep.nodeId,
+                  label: 'substitutes',
+                  provenance: rep.provenance ?? PROVENANCE.RESOLVED,
+                  file,
+                  line: getLine(sf, node),
+                  method: 'spyOn_mockImplementation',
+                  detail: `spyOn(${spy.member}).mockImplementation`,
+                });
+                counts.substitutes += 1;
+              }
+            } else if (method && REGISTER_METHODS.has(method) && node.arguments.length >= 2 && !isProductionFile(graph, file)) {
+              const tokenMember = ts.isIdentifier(node.arguments[0]) ? node.arguments[0].text : null;
+              const targetRep = replacedDeclaration(node.arguments[0], tokenMember, sf, file, checker, builder, allFiles, aliasConfigs);
+              const subExpr = node.arguments[1];
+              let subNodeId = null;
+              if (ts.isIdentifier(subExpr) && builder.nodesInFile(file).some((n) => n.name === subExpr.text)) {
+                subNodeId = builder.nodesInFile(file).find((n) => n.name === subExpr.text)?.id ?? null;
+              }
+              if (targetRep?.nodeId && (subNodeId || builder.hasNode(`file:${file}`))) {
+                addEdge(builder, {
+                  source: subNodeId ?? `file:${file}`,
+                  target: targetRep.nodeId,
+                  label: 'substitutes',
+                  provenance: PROVENANCE.RESOLVED,
+                  file,
+                  line: getLine(sf, node),
+                  method: `di_${method}`,
+                  detail: `${method} replacement`,
+                });
+                counts.substitutes += 1;
               }
             }
           }

@@ -2,6 +2,9 @@ import path from 'node:path';
 import ts from 'typescript';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
 import { programFor } from '../typescript.mjs';
+import { detectMongoStorage } from './storage-mongo.mjs';
+import { detectVectorStorage } from './storage-vector.mjs';
+import { detectRedisLuaStorage } from './storage-redis.mjs';
 
 const DETECTOR = 'database';
 const MAX_COLUMNS = 64;
@@ -2063,6 +2066,23 @@ export function detectDatabase(files, graph, builder, options = {}) {
       }
     }
   }
+
+  const storageCtx = {
+    graph,
+    builder,
+    input,
+    paths,
+    program,
+    findScope,
+    emitEdge,
+    ensureCache,
+    stats,
+    addedDatabases,
+    addedCollections,
+  };
+  detectMongoStorage(storageCtx);
+  detectVectorStorage(storageCtx);
+  detectRedisLuaStorage(storageCtx);
 
   return stats;
 }

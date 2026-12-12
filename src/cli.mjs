@@ -39,7 +39,7 @@ Usage:
   weavex sync [directory] [--enrich]
   weavex watch [directory] [--enrich]
   weavex history [limit] [directory]
-  weavex impact <symbol> [--revision SHA] [--depth N] [--edges a,b] [--tests] [--json]
+  weavex impact <symbol> [--revision SHA] [--depth N] [--edges a,b] [--tests] [--scope all|production] [--json]
   weavex serve [directory] [--port N] [--no-open]`);
 }
 
@@ -133,22 +133,25 @@ try {
     const depthRaw = flagValue('--depth');
     const edgesRaw = flagValue('--edges');
     const testsFlag = args.includes('--tests');
+    const scopeRaw = flagValue('--scope');
     const asJson = args.includes('--json');
 
     store = openStore(root);
     const graph = store.load(revision);
     if (!graph) throw new Error(`No graph is saved for ${revision}. Run "weavex sync" first.`);
     const { impact, normalizeImpactOptions } = await import('./impact.mjs');
-    const { maxDepth, edgeTypes, onlyTests } = normalizeImpactOptions({
+    const { maxDepth, edgeTypes, onlyTests, scope } = normalizeImpactOptions({
       depth: depthRaw,
       edges: edgesRaw,
       tests: testsFlag,
+      scope: scopeRaw,
     });
-    const results = impact(graph, symbol, { maxDepth, edgeTypes, onlyTests });
+    const results = impact(graph, symbol, { maxDepth, edgeTypes, onlyTests, scope });
     if (asJson) {
       console.log(JSON.stringify({
         symbol,
         revision,
+        scope,
         count: results.length,
         results: results.map(r => ({
           id: r.node.id,
@@ -160,16 +163,23 @@ try {
           direct: r.direct,
           confidence: r.confidence,
           isTest: r.isTest,
+          context: r.context,
+          application: r.application,
+          crossService: r.crossService,
           path: r.path,
           relations: r.relations,
           summary: r.node.summary ?? null,
         })),
       }, null, 2));
     } else {
+      if (scope === 'production') {
+        console.log('Scope: production (test, fixture, mock and script files are excluded)');
+      }
       for (const result of results) {
         const node = result.node;
         const location = `${node.file ?? '<unknown>'}:${node.line ?? 1}`;
-        console.log(`${node.name} (${location})  ${result.path.join(' -> ')}`);
+        const marker = result.crossService ? '  [cross-service]' : '';
+        console.log(`${node.name} (${location})  ${result.path.join(' -> ')}${marker}`);
         if (node.summary) console.log(`  ${node.summary}`);
       }
     }

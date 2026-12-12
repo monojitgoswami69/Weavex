@@ -11,7 +11,7 @@
 
 import { sanitizeGraph, sanitizeValue } from './sanitize.mjs';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const PROVENANCE = Object.freeze({
   OBSERVED: 'OBSERVED',       // Reserved for future runtime instrumentation
@@ -34,6 +34,9 @@ export const NODE_TYPES = Object.freeze({
   // A. Repository and package structure
   repository: { group: 'structure', lod: 0, label: 'Repository' },
   workspace: { group: 'structure', lod: 0, label: 'Workspace' },
+  // Independently runnable runtime unit (application, API service, worker, CLI) or shared library.
+  // `metadata.kind` distinguishes them; `metadata.root` is the repository-relative boundary.
+  application: { group: 'structure', lod: 0, label: 'Application' },
   service: { group: 'structure', lod: 0, label: 'Service' },
   subsystem: { group: 'structure', lod: 1, label: 'Subsystem' },
   directory: { group: 'structure', lod: 1, label: 'Directory' },
@@ -77,6 +80,8 @@ export const NODE_TYPES = Object.freeze({
   webhook: { group: 'backend', lod: 1, label: 'Webhook' },
   websocket_event: { group: 'backend', lod: 2, label: 'WebSocket Event' },
   graphql_operation: { group: 'backend', lod: 2, label: 'GraphQL Operation' },
+  // AI model invoked through a provider SDK (e.g. chat, completion or embedding model).
+  ai_model: { group: 'backend', lod: 2, label: 'AI Model' },
 
   // F. Database and persistence
   database: { group: 'data', lod: 0, label: 'Database' },
@@ -86,6 +91,8 @@ export const NODE_TYPES = Object.freeze({
   column: { group: 'data', lod: 4, label: 'Column' },
   migration: { group: 'data', lod: 2, label: 'Migration' },
   cache: { group: 'data', lod: 0, label: 'Cache' },
+  cache_key: { group: 'data', lod: 3, label: 'Cache Key' },
+  index: { group: 'data', lod: 4, label: 'Index' },
   storage_bucket: { group: 'data', lod: 0, label: 'Storage Bucket' },
 
   // G. Asynchronous architecture
@@ -135,6 +142,7 @@ export const EDGE_TYPES = Object.freeze({
   reexports: { group: 'structural', impactDirection: 'reverse', description: 'Module re-exports from another module' },
   imports: { group: 'structural', impactDirection: 'reverse', description: 'Source file imports target file/module' },
   depends_on: { group: 'structural', impactDirection: 'reverse', description: 'Package or service depends on target' },
+  imports_from: { group: 'structural', impactDirection: 'reverse', description: 'Application imports source owned by another application or shared library' },
   implements: { group: 'structural', impactDirection: 'reverse', description: 'Class implements interface' },
   extends: { group: 'structural', impactDirection: 'reverse', description: 'Class/interface extends base' },
   overrides: { group: 'structural', impactDirection: 'reverse', description: 'Method overrides base method' },
@@ -149,6 +157,8 @@ export const EDGE_TYPES = Object.freeze({
   validates_with: { group: 'execution', impactDirection: 'reverse', description: 'Handler/model validates input with schema' },
   decorated_by: { group: 'execution', impactDirection: 'reverse', description: 'Symbol is annotated by decorator' },
   injects: { group: 'execution', impactDirection: 'reverse', description: 'Dependency injection provides target to source' },
+  invokes_llm: { group: 'execution', impactDirection: 'reverse', description: 'Function invokes an AI model for chat or completion' },
+  generates_embedding: { group: 'execution', impactDirection: 'reverse', description: 'Function generates embeddings with an AI model' },
 
   // Frontend
   renders: { group: 'frontend', impactDirection: 'reverse', description: 'Component renders child component' },
@@ -172,6 +182,7 @@ export const EDGE_TYPES = Object.freeze({
   rewrites_to: { group: 'networking', impactDirection: 'reverse', description: 'Rewrite rule maps path to target' },
   redirects_to: { group: 'networking', impactDirection: 'reverse', description: 'Redirect rule sends client to target' },
   requests: { group: 'networking', impactDirection: 'reverse', description: 'Service/function makes HTTP request to endpoint/external API' },
+  calls_service: { group: 'networking', impactDirection: 'reverse', description: 'Client invokes another service or external API (aggregated across application boundaries, or through an SDK)' },
 
   // Data
   reads_from: { group: 'data', impactDirection: 'reverse', description: 'Code reads from table/collection/model/cache' },
@@ -198,11 +209,16 @@ export const EDGE_TYPES = Object.freeze({
   builds: { group: 'operational', impactDirection: 'forward', description: 'Build target/CI builds artifact/service' },
   deploys: { group: 'operational', impactDirection: 'forward', description: 'Deployment/CI deploys container/service' },
   runs: { group: 'operational', impactDirection: 'forward', description: 'Container/workflow runs target' },
+  executes: { group: 'operational', impactDirection: 'forward', description: 'Script, CI job or process manager executes an application entry point' },
   requires_package: { group: 'operational', impactDirection: 'reverse', description: 'File/service imports external or internal package' },
 
   // Testing and historical
   tests: { group: 'testing', impactDirection: 'reverse', description: 'Test suite/case tests target symbol/file' },
   mocks: { group: 'testing', impactDirection: 'reverse', description: 'Test mocks target module/symbol' },
+  // Runtime/test overrides are kept apart from production `calls` edges so that blast-radius
+  // queries can include or exclude them without contaminating production relationships.
+  patches: { group: 'testing', impactDirection: 'forward', description: 'Fixture, polyfill or monkey patch replaces a runtime or global function for target callers' },
+  substitutes: { group: 'testing', impactDirection: 'reverse', description: 'Test, fixture or module substitution replaces target module implementation' },
   uses_fixture: { group: 'testing', impactDirection: 'reverse', description: 'Test uses fixture' },
   modified_by: { group: 'history', impactDirection: 'none', description: 'Node modified by commit' },
   introduced_in: { group: 'history', impactDirection: 'none', description: 'Symbol introduced in commit' },

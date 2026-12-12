@@ -2,6 +2,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
 import { programFor } from '../typescript.mjs';
+import { applicationModel } from '../applications.mjs';
 
 const DETECTOR = 'infra';
 
@@ -795,6 +796,7 @@ export function detectInfra(files, graph, builder, _options = {}) {
   const entries = Object.keys(files ?? {}).sort();
   const program = programFor(graph);
   const cwd = process.cwd();
+  const boundaryByRoot = new Map(applicationModel(files, graph).boundaries.map((item) => [item.root, item]));
 
   // Pass 1: BuildTargets (so CI pipelines can link to them)
   for (const rawFile of entries) {
@@ -833,11 +835,12 @@ export function detectInfra(files, graph, builder, _options = {}) {
       if (!targets) buildTargetsByScript.set(scriptName, targets = []);
       targets.push(id);
 
+      // Scripts belong to the application that owns the package directory.
+      const application = boundaryByRoot.get(pkgDir === '.' ? '' : pkgDir)?.container;
       const ownerCandidates = [
-        pkg.name ? `workspace:${pkg.name}` : null,
-        pkg.name ? `internal_package:${pkg.name}` : null,
+        application,
+        builder.nodesInFile(file).find((node) => node.type === 'internal_package')?.id,
         `workspace:${pkgDir}`,
-        `file:${file}`,
         'repo:root',
       ].filter(Boolean);
       const ownerId = ownerCandidates.find((candidate) => builder.hasNode(candidate));
