@@ -1,35 +1,27 @@
 # Weavex
 
-Weavex indexes JavaScript, TypeScript and Python in a local Git working tree. Trace callers, watch edits and pulls, or query a saved commit without checking it out.
+Weavex is a CLI-first, local-first architecture intelligence engine and interactive WebGL graph explorer. It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, SQL, Docker, Compose, Kubernetes, GitHub Actions, Terraform, manifests, and project documentation inside a local Git repository.
 
 ## Install
 
-Use Node.js 22.13 or newer and Git. Install directly from GitHub with npm.
+Use Node.js 22.13 or newer and Git. Install directly from GitHub with npm:
 
 ```sh
 npm install --global git+https://github.com/monojitgoswami69/Weavex.git
 weavex --help
 ```
 
-npm installs the command and its parser dependencies. Python semantic analysis also needs Python 3 on PATH (`python3` or `python`). Tree-sitter can still extract Python structure without it.
-
-For development from a checkout, run these commands instead.
+For development from a checkout:
 
 ```sh
 git clone https://github.com/monojitgoswami69/Weavex.git
 cd Weavex
 npm ci
+npm run build:explorer
 npm link
 ```
 
-Then initialize the Git repository you want to analyze:
-
-```sh
-cd /path/to/repository
-weavex init
-```
-
-`init` creates `.weavex/project.weavex` and immediately indexes the current working tree. Run Weavex commands from the target repository. It must be a Git repository.
+Python semantic analysis also uses Python 3 on PATH (`python3` or `python`) when available.
 
 ## Commands
 
@@ -39,39 +31,46 @@ weavex status [directory]
 weavex sync [directory] [--enrich]
 weavex watch [directory] [--enrich]
 weavex history [limit] [directory]
-weavex impact <symbol> [--revision SHA]
+weavex impact <symbol> [--revision SHA] [--depth N] [--edges a,b] [--tests] [--json]
+weavex serve [directory] [--port N] [--no-open]
 ```
 
-Directory arguments default to the current directory. `history` defaults to the newest 20 commits; pass a non-negative limit to change that. `impact` has one option, `--revision SHA`, and defaults to `WORKTREE`. A symbol can be an exact node ID or an unambiguous function name. `help` and `--help` print usage.
-
-For example, after initializing a repository:
+Typical workflow:
 
 ```sh
 cd /path/to/repository
 weavex init
-weavex sync
-weavex history 5
-weavex impact renderPage
-weavex impact renderPage --revision "$(git rev-parse HEAD)"
-weavex watch
+weavex serve
 ```
 
-`sync` refreshes the current working tree snapshot. `watch` keeps it refreshed as files and Git state change; stop it with Ctrl-C. `history` analyzes and stores snapshots for recent commits, printing their full Git revision IDs. Those commit snapshots are separate from `WORKTREE`; `impact --revision SHA` queries a stored commit snapshot, while the default queries the latest synced working tree. `status` reports whether Weavex is initialized, the number of stored revisions, and the current working tree graph size.
+`weavex serve` starts a local loopback-only HTTP + SSE server (`127.0.0.1`), opens the prebuilt Sigma.js WebGL Explorer in your browser (unless `--no-open` is passed), and streams live updates as files change. No separate frontend build, database setup, cloud account, or API key is required.
 
-## How analysis works
+## What Weavex Detects
 
-Tree-sitter extracts declarations, containment and imports. The watcher reports this preliminary pass before the semantic pass finishes. It reuses unchanged file facts and keeps a bounded in-memory cache of editable syntax trees. Weavex still scans working files and resolves the project graph on refresh.
+- **Structure & packages**: repository, workspaces, services, subsystems, directories, internal/external packages, entry points (`package.json`, `pnpm-workspace.yaml`, `pyproject.toml`, `requirements*.txt`, `tsconfig*.json`).
+- **Language semantics**: functions, classes, methods, interfaces, type aliases, enums, exported constants, decorators, validation schemas (Zod/Yup/Joi/Pydantic), inheritance, implementations, overrides, instantiations, type references, callbacks.
+- **Frontend**: React/Next.js App & Pages Router pages, layouts, components, custom hooks, context providers/consumers, Zustand/Redux stores, server actions, API clients, `'use client'`/`'use server'` boundaries, JSX renders, navigation.
+- **Backend & networking**: Express, Node HTTP, Next.js (routes, middleware, proxy, rewrites/redirects), NestJS (controllers, guards, DI), FastAPI (`APIRouter`, `include_router`), Flask (`Blueprint`), Django/DRF (`urlpatterns`, `include()`), WebSocket events, GraphQL operations.
+- **Cross-file HTTP tracing**: connects `fetch()`, Axios instances (with `baseURL`), template literals, and dynamic route params to backend endpoints while keeping ambiguous or unmatched calls unresolved.
+- **Data & persistence**: Prisma, Drizzle ORM, TypeORM, Sequelize, Mongoose, Django ORM, SQLAlchemy, Supabase, raw SQL migrations, Redis/cache, S3/GCS/Supabase storage buckets.
+- **Async & events**: Node `EventEmitter`, Bull/BullMQ queues/jobs/workers, Celery tasks, cron/scheduled jobs, Redis pub/sub, Kafka/AMQP topics.
+- **Infrastructure & privacy**: environment variable **names only** (`process.env`, `import.meta.env`, `os.environ`, `os.getenv`), configs, feature flags, Dockerfiles, Docker Compose, Kubernetes manifests, GitHub Actions, Terraform resources, build targets. Real `.env` files and secret values are never read or persisted.
+- **Testing & docs**: Jest, Vitest, `node:test`, pytest, unittest suites/cases, mocks, fixtures, Markdown docs, ADRs.
 
-The TypeScript checker resolves JavaScript and TypeScript calls against the supplied project sources. Python uses isolated AST and symbol table analysis, with Pyright definition queries for typed method calls. Pyright uses a temporary copy of Python sources which Weavex removes after analysis. The CLI recognizes selected Express and Next.js routes and FastAPI and Flask decorators. Dynamic dispatch, external packages and framework conventions can leave unresolved references.
+## Relationship-Aware Impact Analysis
 
-Edges record whether a relationship was extracted from syntax, resolved to a declaration or inferred by a rule. Missing targets are excluded from traversal. Use `weavex status` to see unresolved counts and diagnostics.
+`weavex impact` propagates along relationship direction semantics (reverse for dependency edges like `calls`, `imports`, `reads_from`, `fetches`, `tests`; forward for `intercepts`, `protects`, `handles`, `migrates`). Structural containment edges (`contains`, `belongs_to`) are never traversed.
 
-## Optional summaries
+```sh
+weavex impact orders --depth 3
+weavex impact createOrder --tests --json
+weavex impact authMiddleware --edges intercepts,protects,handles
+```
 
-Set `WEAVEX_AI_URL` to the full URL of an OpenAI-compatible chat completions endpoint and `WEAVEX_AI_MODEL` to its model name. Use `WEAVEX_AI_KEY` if that server requires a bearer token. Run `weavex sync --enrich` or `weavex watch --enrich` to generate summaries from graph metadata. The configured server receives symbol names, paths, hashes, locations and dependency context. Use a local endpoint for fully local processing.
+## Optional AI Summaries & Assistant
 
-Each pass allows up to 24 requests and 30 seconds. Rerun sync with enrichment to continue. Weavex processes callees before callers and reuses matching summaries. Historical indexing runs without AI.
+Set `WEAVEX_AI_URL` to an OpenAI-compatible `/chat/completions` endpoint and `WEAVEX_AI_MODEL` to a model name (plus optional `WEAVEX_AI_KEY`). Run `weavex sync --enrich` or use the Explorer assistant drawer. Only graph metadata is sent — never raw source files. Everything works completely offline without AI configured.
 
-## Data and privacy
+## Storage
 
-Weavex stores snapshots in `.weavex/project.weavex`, a SQLite database created locally and ignored by Git. The database is **not encrypted**. Treat it as readable by anyone with access to the machine or project directory. It contains graph data, file paths, and content hashes; it does not store complete source files. Keep the database private if repository structure or symbol names are sensitive.
+Snapshots are stored locally in `.weavex/project.weavex` (SQLite with WAL mode and atomic transactions, ignored by Git). `snapshot_meta` stores lightweight revision summaries alongside `snapshots` for fast history listing and comparison.

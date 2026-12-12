@@ -1,3 +1,5 @@
 .weavex/
 node_modules/
+explorer/node_modules/
+*.tgz
 *.log

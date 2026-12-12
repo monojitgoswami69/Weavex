@@ -10,7 +10,8 @@
     "weavex": "./src/cli.mjs"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "build:explorer": "npm --prefix explorer run build"
   },
   "dependencies": {
     "pyright": "1.1.414",
@@ -20,7 +21,8 @@
   },
   "files": [
     "src/**/*.mjs",
-    "src/**/*.py"
+    "src/**/*.py",
+    "explorer/dist/**/*"
   ],
   "repository": {
     "type": "git",
