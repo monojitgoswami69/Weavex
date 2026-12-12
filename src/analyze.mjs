@@ -58,11 +58,11 @@ export async function analyze(files, previous, onStructure) {
     const nodes = new Map(graph.nodes.map(node => [node.id, node]));
     for (const node of python.nodes) nodes.set(node.id, node);
     graph.nodes = [...nodes.values()];
-    graph.edges.push(...python.edges);
-    graph.unresolved.push(...python.unresolved);
-    graph.diagnostics.push(...python.diagnostics);
+    graph.edges = graph.edges.concat(python.edges);
+    graph.unresolved = graph.unresolved.concat(python.unresolved);
+    graph.diagnostics = graph.diagnostics.concat(python.diagnostics);
   }
   return verify(graph);
 }
 
-analyze.pipelineVersion = 1;
+analyze.pipelineVersion = 2;

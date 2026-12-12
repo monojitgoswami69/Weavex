@@ -41,3 +41,34 @@ test('recognizes anonymous default exports', async () => {
   const graph = await structural({ 'default.ts': 'export default function () {}' });
   assert.ok(graph.nodes.some((node) => node.id === 'function:default.ts:default'));
 });
+
+test('links runtime extensions, barrel exports, CommonJS and dynamic imports inside the snapshot', async () => {
+  const graph = await structural({
+    'lib/index.ts': "export * from './service.js'; import('./tasks.mjs');",
+    'lib/tasks.mts': 'export function start() {}',
+    'lib/service.ts': "import '../outside.js';",
+    'index.js': "module.exports = require('./lib');",
+    'app.js': "const root = require('.'); app.listen = function listen() {}; require('../index');",
+  });
+  assert.deepEqual(edgeSet(graph, 'imports'), new Set([
+    'file:lib/index.ts -> file:lib/service.ts',
+    'file:lib/index.ts -> file:lib/tasks.mts',
+    'file:index.js -> file:lib/index.ts',
+    'file:app.js -> file:index.js',
+  ]));
+  assert.ok(graph.nodes.some(node => node.id === 'function:app.js:app.listen'));
+});
+
+test('resolves absolute Python imports from the root and bounds live trees', async () => {
+  const files = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [i + '.py', 'pass']));
+  const graph = await structural({ ...files, 'helpers.py': '', 'pkg/helpers.py': '',
+    'pkg/main.py': 'import helpers', 'pkg/__init__.py': 'from . import main' });
+  assert.deepEqual(edgeSet(graph, 'imports'), new Set(['file:pkg/main.py -> file:helpers.py']));
+  assert.equal(Object.keys(graph._trees).length, 48);
+});
+
+test('accepts type-only star exports but still reports malformed statements', async () => {
+  const graph = await structural({'defs.ts': 'export type T = string;', 'index.ts': "export type * from './defs.js';", 'bad.ts': 'const = ;'});
+  assert.deepEqual(edgeSet(graph, 'imports'), new Set(['file:index.ts -> file:defs.ts']));
+  assert.deepEqual(new Set(graph.diagnostics.map(d => d.file)), new Set(['bad.ts']));
+});

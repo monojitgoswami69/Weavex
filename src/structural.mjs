@@ -5,8 +5,8 @@ import { Language, Parser } from 'web-tree-sitter';
 
 const require = createRequire(import.meta.url);
 const WASM_ROOT = path.dirname(require.resolve('tree-sitter-wasms/package.json'));
-const EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts', '.py'];
-const VERSION = 1;
+const EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'];
+const VERSION = 2;
 const TREE_CACHE_LIMIT = 48;
 const disposeTrees = new FinalizationRegistry(tree => tree.delete());
 const hash = (source) => createHash('sha256').update(source).digest('hex');
@@ -48,7 +48,8 @@ export async function structural(files, previous) {
   const priorTrees = previous?._trees ?? {};
   const facts = {};
   const hashes = {};
-  const trees = {};
+  const retained = {};
+  const cachePaths = new Set(paths.slice(-TREE_CACHE_LIMIT));
 
   const diagnostics = [];
 
@@ -60,7 +61,7 @@ export async function structural(files, previous) {
     if (!language) continue;
     if (previous?._structuralVersion === VERSION && priorHashes[file] === digest && priorFacts[file]) {
       facts[file] = priorFacts[file];
-      if (priorTrees[file]) trees[file] = priorTrees[file];
+      if (cachePaths.has(file) && priorTrees[file]) retained[file] = priorTrees[file];
       continue;
     }
     const parser = await getParser(language);
@@ -74,22 +75,11 @@ export async function structural(files, previous) {
     oldTree?.delete?.();
     const parsed = extract(file, source, tree.rootNode, language);
     facts[file] = { ...parsed.facts, errors: parsed.errors };
-    trees[file] = { language, source, tree };
-    disposeTrees.register(trees[file], tree, trees[file]);
-
-  }
-
-  // Retain only a bounded number of syntax trees; compact extracted facts can
-  // still be reused for every unchanged file in the next graph build.
-  const retained = {};
-  for (const file of paths) if (trees[file]) retained[file] = trees[file];
-  const retainedPaths = Object.keys(retained);
-  for (const file of retainedPaths.slice(0, Math.max(0, retainedPaths.length - TREE_CACHE_LIMIT))) {
-    if (retained[file] !== priorTrees[file]) {
-      disposeTrees.unregister(retained[file]);
-      retained[file].tree.delete();
-    }
-    delete retained[file];
+    // Free uncached WASM trees immediately, even on very large snapshots.
+    if (cachePaths.has(file)) {
+      retained[file] = { language, source, tree };
+      disposeTrees.register(retained[file], tree, retained[file]);
+    } else tree.delete();
   }
   // Cached facts also carry diagnostics, so cache hits produce the same report.
   for (const file of paths) if (facts[file]?.errors) {
@@ -117,22 +107,27 @@ export async function structural(files, previous) {
   const resolve = (from, specifier, python = false) => {
     if (python) {
       const module = specifier.replace(/^\.+/, '').replace(/\./g, '/');
-      const baseParts = from.split('/'); baseParts.pop();
+      if (!module) return null;
       const dots = specifier.length - specifier.replace(/^\.+/, '').length;
-      for (let i = 1; i < dots; i++) baseParts.pop();
+      const baseParts = dots ? from.split('/').slice(0, -dots) : [];
+      if (dots && !baseParts.length) return null;
       const base = [...baseParts, module].filter(Boolean).join('/');
       const candidates = [base, `${base}.py`, `${base}/__init__.py`];
       return candidates.find((candidate) => Object.hasOwn(input, candidate)) ?? null;
     }
-    if (!specifier.startsWith('.')) return null;
-    const parts = from.split('/'); parts.pop();
-    for (const part of specifier.split('/')) {
-      if (!part || part === '.') continue;
-      if (part === '..') parts.pop(); else parts.push(part);
-    }
-    const base = parts.join('/');
-    return [base, ...EXTENSIONS.map((ext) => `${base}${ext}`), ...EXTENSIONS.map((ext) => `${base}/index${ext}`)]
-      .find((candidate) => Object.hasOwn(input, candidate)) ?? null;
+    if (!/^\.{1,2}(?:\/|$)/.test(specifier)) return null;
+    const base = path.posix.join(path.posix.dirname(from), specifier);
+    if (base === '..' || base.startsWith('../')) return null;
+    const suffix = path.posix.extname(base);
+    const substitutions = {
+      '.js': ['.ts', '.tsx'], '.jsx': ['.tsx'], '.cjs': ['.cts'], '.mjs': ['.mts'],
+    };
+    const targets = (substitutions[suffix] ?? []).map(ext => base.slice(0, -suffix.length) + ext);
+    if (/\.[cm]?tsx?$/i.test(from)) targets.push(base);
+    else targets.unshift(base);
+    for (const ext of EXTENSIONS) targets.push(base + ext);
+    for (const ext of EXTENSIONS) targets.push(path.posix.join(base, 'index' + ext));
+    return targets.find(candidate => Object.hasOwn(input, candidate)) ?? null;
   };
   for (const file of paths) for (const imp of facts[file]?.imports ?? []) {
     const target = resolve(file, imp.specifier, imp.python);
@@ -176,14 +171,21 @@ function extract(file, source, root, language) {
   };
   const isErrorNode = (node) => node.isError || node.isMissing;
   const visit = (node, parentId, scopeNames, className) => {
-    if (isErrorNode(node)) {
+    // The bundled grammar predates TS 5.0 type-only wildcard re-exports.
+    const typeStar = node.isError && (language === 'typescript' || language === 'tsx') && node.text === 'type' &&
+      node.parent?.type === 'export_statement' && /^export\s+type\s+\*\s+from\s+['"]/.test(node.parent.text);
+    if (isErrorNode(node) && !typeStar) {
       errors.push({ line: line(node), column: node.startPosition.column + 1, message: node.isMissing ? 'Missing syntax element' : 'Unrecognized syntax', kind: node.type === 'ERROR' ? 'ERROR' : 'MISSING' });
     }
     if (!python && (node.type === 'import_statement' || node.type === 'export_statement')) {
-      if (node.type === 'import_statement') {
-        const sourceNode = getField(node, 'source') ?? node.namedChildren.find((child) => child.type === 'string');
-        const raw = textOf(sourceNode);
-        if (raw) imports.push({ specifier: unquote(raw), python: false });
+      const specifier = getField(node, 'source');
+      if (specifier) imports.push({ specifier: unquote(specifier.text), python: false });
+    }
+    if (!python && node.type === 'call_expression') {
+      const callee = getField(node, 'function');
+      if (callee?.type === 'import' || (callee?.type === 'identifier' && callee.text === 'require')) {
+        const arg = getField(node, 'arguments')?.namedChild(0);
+        if (arg?.type === 'string') imports.push({ specifier: unquote(arg.text), python: false });
       }
     }
     if (python && node.type === 'import_statement') {
@@ -200,12 +202,16 @@ function extract(file, source, root, language) {
     let nextClass = className;
     const defaultExport = node.parent?.type === 'export_statement' && /^\s*export\s+default\b/.test(node.parent.text ?? '');
     const anonymousDefault = defaultExport && ['function_expression', 'arrow_function', 'class'].includes(node.type);
-    const declaration = definitionKinds.has(node.type) || isFunctionValueDeclaration(node) || anonymousDefault;
+    const assignment = !python && node.type === 'assignment_expression' &&
+      ['arrow_function', 'function_expression', 'generator_function'].includes(getField(node, 'right')?.type);
+    const left = assignment ? getField(node, 'left') : null;
+    const assigned = left && /^(?:[\w$]+\.)*[\w$]+$/.test(left.text) ? left.text : null;
+    const declaration = assigned || definitionKinds.has(node.type) || isFunctionValueDeclaration(node) || anonymousDefault;
     if (declaration) {
-      const name = nameOf(node) ?? (node.type === 'variable_declarator' ? textOf(getField(node, 'name')) : defaultExport ? 'default' : null);
+      const name = assigned ? assigned.split('.').at(-1) : nameOf(node) ?? (node.type === 'variable_declarator' ? textOf(getField(node, 'name')) : defaultExport ? 'default' : null);
       if (name) {
         const type = node.type.includes('class') ? 'class' : 'function';
-        const qualified = [...scopeNames, name].filter(Boolean).join('.');
+        const qualified = [...scopeNames, assigned ?? name].filter(Boolean).join('.');
         const key = `${type}:${file}:${qualified}`;
         const count = identities.get(key) ?? 0;
         identities.set(key, count + 1);
@@ -214,7 +220,7 @@ function extract(file, source, root, language) {
         if (className && type === 'function') record.className = className;
         definitions.push(record);
         currentId = id;
-        nextScopes = [...scopeNames, name];
+        nextScopes = [...scopeNames, assigned ?? name];
         if (type === 'class') nextClass = name;
       }
     }
