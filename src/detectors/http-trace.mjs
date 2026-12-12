@@ -1180,13 +1180,28 @@ export function detectHttpTraces(files, graph, builder) {
     };
   };
 
-  const findOwner = (file, line) => {
+  const findOwner = (file, line, call) => {
     const fns = builder.nodesInFile(file).filter(n =>
       (n.type === 'function' || n.type === 'method') &&
       n.line <= line &&
       (n.endLine ?? n.line) >= line
     );
     if (!fns.length) return { id: `file:${file}`, node: null };
+    // A single line can contain multiple declarations. Prefer the enclosing
+    // compiler node over an arbitrary first line-range match.
+    if (call) {
+      for (let parent = call.parent; parent; parent = parent.parent) {
+        if (!ts.isFunctionLike(parent)) continue;
+        const binding = parent.parent;
+        const name = ts.isVariableDeclaration(binding) || ts.isPropertyAssignment(binding)
+          ? binding.name.getText()
+          : ts.isBinaryExpression(binding) && ts.isPropertyAccessExpression(binding.left)
+            ? binding.left.name.text : parent.name?.getText();
+        if (!name) continue;
+        const candidates = fns.filter(n => n.name === name);
+        if (candidates.length === 1) return { id: candidates[0].id, node: candidates[0] };
+      }
+    }
     fns.sort((a, b) => ((a.endLine ?? a.line) - a.line) - ((b.endLine ?? b.line) - b.line));
     return { id: fns[0].id, node: fns[0] };
   };
@@ -1244,9 +1259,9 @@ export function detectHttpTraces(files, graph, builder) {
     return null;
   };
 
-  const emitRequest = (file, line, method, rawUrl, clientKind, isFrontendHint) => {
+  const emitRequest = (file, line, method, rawUrl, clientKind, isFrontendHint, call) => {
     if (!rawUrl || typeof rawUrl !== 'string') return;
-    const owner = findOwner(file, line);
+    const owner = findOwner(file, line, call);
     const isFrontend = isFrontendHint ||
       owner.node?.metadata?.boundary === 'client' ||
       owner.node?.kind === 'component' ||
@@ -1823,7 +1838,7 @@ export function detectHttpTraces(files, graph, builder) {
                 let combined = info.baseUrl ? joinBaseAndUrl(info.baseUrl, rawPath) : rawPath;
                 if (info.urlSuffix) combined = concatTemplateParts(combined, info.urlSuffix);
                 const method = (info.fixedMethod ?? info.initInfo?.method ?? info.defaultMethod ?? 'GET').toUpperCase();
-                emitRequest(file, lineOf(sf, node), method, combined, info.clientKind, isFrontendFile);
+                emitRequest(file, lineOf(sf, node), method, combined, info.clientKind, isFrontendFile, node);
               }
             }
           }

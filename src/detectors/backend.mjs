@@ -584,6 +584,33 @@ function detectExpressArchitecture(sf, file, input, builder, counts, mountedPref
 
   if (!expressObjects.size) return;
 
+  const routeOwners = new Map();
+  const collectRouteOwners = (node) => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const method = HTTP_METHODS.get(node.expression.name.text.toLowerCase());
+      if (method) {
+        let receiver = node.expression.expression;
+        let routePath = literalString(node.arguments[0]);
+        while (!ts.isIdentifier(receiver) && ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression)) {
+          if (receiver.expression.name.text === 'route' && ts.isIdentifier(receiver.expression.expression) && expressObjects.has(receiver.expression.expression.text)) {
+            routePath = literalString(receiver.arguments[0]);
+            receiver = receiver.expression.expression;
+            break;
+          }
+          receiver = receiver.expression.expression;
+        }
+        if (ts.isIdentifier(receiver) && expressObjects.has(receiver.text) && routePath?.startsWith('/')) {
+          const key = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
+          const owners = routeOwners.get(key) ?? new Set();
+          owners.add(receiver.text);
+          routeOwners.set(key, owners);
+        }
+      }
+    }
+    ts.forEachChild(node, collectRouteOwners);
+  };
+  collectRouteOwners(sf);
+
   const flattenHandlers = (args) => {
     const out = [];
     for (const arg of args) {
@@ -695,6 +722,7 @@ function detectExpressArchitecture(sf, file, input, builder, counts, mountedPref
       const method = HTTP_METHODS.get(propName.toLowerCase());
       if (method) {
         let routerId = ts.isIdentifier(receiver) ? expressObjects.get(receiver.text) : null;
+        let ownerName = ts.isIdentifier(receiver) ? receiver.text : null;
         let routePath = literalString(node.arguments[0]);
         let handlerArgs = node.arguments.slice(1);
 
@@ -705,6 +733,7 @@ function detectExpressArchitecture(sf, file, input, builder, counts, mountedPref
           const innerRecv = routeChain.expression.expression;
           if (innerName === 'route' && ts.isIdentifier(innerRecv) && expressObjects.has(innerRecv.text)) {
             routerId = expressObjects.get(innerRecv.text);
+            ownerName = innerRecv.text;
             routePath = literalString(routeChain.arguments[0]);
             handlerArgs = [...node.arguments];
             break;
@@ -715,7 +744,10 @@ function detectExpressArchitecture(sf, file, input, builder, counts, mountedPref
         if (routerId && routePath && routePath.startsWith('/')) {
           const normPath = normalizeRoutePath(routePath);
           const line = lineOf(sf, node);
-          const routeId = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
+          const baseRouteId = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
+          const routeId = routeOwners.get(baseRouteId)?.size > 1 && ownerName
+            ? `${baseRouteId}:${encodeURIComponent(ownerName)}`
+            : baseRouteId;
           if (!builder.hasNode(routeId)) {
             builder.addNode({
               id: routeId,
@@ -1135,6 +1167,17 @@ function detectPythonBackend(input, graph, builder, counts) {
         builder.addNode({ id: rId, name: `${assign.target} (Blueprint)`, type: 'router', file, line: assign.line, metadata: { framework: 'flask', prefix: ownPrefix || '/' } });
         builder.addEdge({ source: `file:${file}`, target: rId, label: 'contains', provenance: 'EXTRACTED', detector: 'backend', file, line: assign.line });
         counts.routers++;
+      } else if (callName === 'Flask' || callName.endsWith('.Flask')) {
+        // Flask applications own their routes just like FastAPI routers and
+        // blueprints do. Keeping the variable name lets two apps in one module
+        // expose the same method/path without collapsing their handlers.
+        routers.set(`${file}\0${assign.target}`, {
+          file, varName: assign.target, framework: 'flask-app', ownPrefix: '', mountPrefixes: new Set(),
+        });
+        const rId = `router:${file}:${assign.target}`;
+        builder.addNode({ id: rId, name: `${assign.target} (Flask)`, type: 'router', file, line: assign.line, metadata: { framework: 'flask', prefix: '/' } });
+        builder.addEdge({ source: `file:${file}`, target: rId, label: 'contains', provenance: 'EXTRACTED', detector: 'backend', file, line: assign.line });
+        counts.routers++;
       } else if (/Router$/.test(callName)) {
         drfRouters.set(`${file}\0${assign.target}`, []);
       }
@@ -1188,8 +1231,13 @@ function detectPythonBackend(input, graph, builder, counts) {
   const WEB_PY_MODULES = new Set([
     'fastapi', 'flask', 'starlette', 'quart', 'sanic', 'litestar', 'apiflask', 'bottle',
   ]);
+  // Keep the historical route ID when a method/path has one owner. Add the
+  // owner only for genuine collisions, so existing unique route IDs remain
+  // stable while sibling Flask apps or FastAPI routers stay distinct.
   for (const file of pyFiles) {
     const m = metaByFile[file];
+    const registrations = [];
+    const owners = new Map();
     const hasWebFrameworkImport = (m.imports ?? []).some(imp => {
       const top = String(imp.module ?? '').split('.')[0].toLowerCase();
       return WEB_PY_MODULES.has(top);
@@ -1243,25 +1291,15 @@ function detectPythonBackend(input, graph, builder, counts) {
             : [routerInfo.ownPrefix])
           : [''];
 
-        const framework = routerInfo?.framework ?? (decMethod === 'route' ? 'flask' : 'fastapi');
+        const framework = routerInfo?.framework === 'flask-app' ? 'flask' : (routerInfo?.framework ?? (decMethod === 'route' ? 'flask' : 'fastapi'));
         for (const basePrefix of basePrefixes) {
           const fullPath = joinRoutePaths(basePrefix, rawPath);
           for (const method of methods) {
-            const routeId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
-            builder.addNode({
-              id: routeId,
-              name: `${method} ${fullPath}`,
-              type: 'route',
-              file,
-              line: fn.line,
-              endLine: fn.endLine ?? fn.line,
-              method,
-              path: fullPath,
-              metadata: { framework, params: extractRouteParams(fullPath), handler: fn.name },
-            });
-            builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: fn.line });
-            builder.addEdge({ source: routeId, target: fn.id, label: 'handles', provenance: 'RESOLVED', detector: 'backend', file, line: fn.line });
-            counts.endpoints++;
+            const baseRouteId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
+            const owner = fn.scope ? `${fn.scope}.${receiver}` : receiver;
+            if (!owners.has(baseRouteId)) owners.set(baseRouteId, new Set());
+            owners.get(baseRouteId).add(owner);
+            registrations.push({ baseRouteId, owner, method, fullPath, fn, framework });
           }
         }
       }
@@ -1284,6 +1322,25 @@ function detectPythonBackend(input, graph, builder, counts) {
           }
         }
       }
+    }
+
+    for (const { baseRouteId, owner, method, fullPath, fn, framework } of registrations) {
+      const routeId = owners.get(baseRouteId).size > 1
+        ? `${baseRouteId}:${encodeURIComponent(owner)}` : baseRouteId;
+      builder.addNode({
+        id: routeId,
+        name: `${method} ${fullPath}`,
+        type: 'route',
+        file,
+        line: fn.line,
+        endLine: fn.endLine ?? fn.line,
+        method,
+        path: fullPath,
+        metadata: { framework, owner, params: extractRouteParams(fullPath), handler: fn.name },
+      });
+      builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: fn.line });
+      builder.addEdge({ source: routeId, target: fn.id, label: 'handles', provenance: 'RESOLVED', detector: 'backend', file, line: fn.line });
+      counts.endpoints++;
     }
 
     // Flask add_url_rule('/path', view_func=handler, methods=['GET'])

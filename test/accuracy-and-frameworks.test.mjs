@@ -216,3 +216,15 @@ def helper(path_fn):
   assert.equal(graph.nodes.some(n => n.type === 'route'), false,
     'unrelated path() call without Django urlpatterns must not create route nodes');
 });
+
+test('HTTP references on one line belong to their enclosing declarations', async () => {
+  const graph = await analyze({
+    'server.js': "const app = require('express')(); app.get('/a',function a(){}); app.get('/b',function b(){});",
+    'client.ts': "export function first(){return fetch('/a')} export const second=()=>fetch('/b');",
+  });
+  const requests = graph.edges.filter(e => e.label === 'requests');
+  assert.deepEqual(requests.map(e => [e.source, e.target]).sort(), [
+    ['function:client.ts:first', 'route:server.js:GET:%2Fa'],
+    ['function:client.ts:second', 'route:server.js:GET:%2Fb'],
+  ]);
+});

@@ -292,6 +292,7 @@ for p in paths:
                 class_methods.setdefault(class_names[-1], {}).setdefault(name, []).append(ident)
             decs = [d for d in (extract_decorator(dec) for dec in node.decorator_list) if d]
             fn_entry = {'id': ident, 'name': name, 'line': node.lineno, 'endLine': end_line}
+            if scope: fn_entry['scope'] = '.'.join(scope)
             if isinstance(node, ast.AsyncFunctionDef): fn_entry['isAsync'] = True
             if decs: fn_entry['decorators'] = decs
             params = extract_params(node.args)

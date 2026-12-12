@@ -58,18 +58,19 @@ export function addFrameworks(files, graph) {
     return graphFunction(decl);
   };
   const routeRecords = new Map();
-  const addRoute = (file, method, routePath, sourceNode, handlers) => {
+  const addRoute = (file, method, routePath, sourceNode, handlers, ownerKey = '') => {
     const targets = [...new Set(handlers.map((handler) => {
       if (ts.isMethodDeclaration(handler) || ts.isFunctionDeclaration(handler)) return graphFunction(handler);
       return symbolFunction(handler);
     }).filter(Boolean).map((node) => node.id))];
     const line = sourceNode.getSourceFile().getLineAndCharacterOfPosition(sourceNode.getStart()).line + 1;
-    const id = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
-    let record = routeRecords.get(id);
+    const baseId = `route:${file}:${method}:${encodeURIComponent(routePath)}`;
+    const recordKey = `${baseId}\0${ownerKey}`;
+    let record = routeRecords.get(recordKey);
     if (!record) {
-      const route = { id, name: `${method} ${routePath}`, type: 'route', file, line, endLine: line, method, path: routePath };
-      record = { route, edges: [{ source: `file:${file}`, target: id, label: 'routes', provenance: 'EXTRACTED' }], targets: new Set() };
-      routeRecords.set(id, record);
+      const route = { id: baseId, baseId, ownerKey, name: `${method} ${routePath}`, type: 'route', file, line, endLine: line, method, path: routePath };
+      record = { route, edges: [], targets: new Set() };
+      routeRecords.set(recordKey, record);
     }
     for (const target of targets) record.targets.add(target);
   };
@@ -141,7 +142,7 @@ export function addFrameworks(files, graph) {
           const suffix = decoratorArgPath(decorator);
           if (suffix === null) continue;
           const routePath = `/${[prefix, suffix].map((part) => part.replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/')}`;
-          addRoute(file, method, routePath || '/', member, [member]);
+          addRoute(file, method, routePath || '/', member, [member], statement.name?.text ?? '');
         }
       }
     }
@@ -239,6 +240,14 @@ export function addFrameworks(files, graph) {
       }
       return false;
     };
+    const expressOwner = (expression) => {
+      if (ts.isIdentifier(expression)) return expression.text;
+      if (ts.isCallExpression(expression) && ts.isPropertyAccessExpression(expression.expression) &&
+          expression.expression.name.text === 'route' && ts.isIdentifier(expression.expression.expression)) {
+        return expression.expression.expression.text;
+      }
+      return '';
+    };
     const walk = (node) => {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
         const methodName = node.expression.name.text.toLowerCase();
@@ -256,14 +265,26 @@ export function addFrameworks(files, graph) {
         const routePath = literalPath(pathArg);
         if (method && routePath && handlerArgs.length && isExpressReceiver(routeCall ?? receiver) &&
             handlerArgs.every((handler) => ts.isIdentifier(handler) || ts.isPropertyAccessExpression(handler) || ts.isArrowFunction(handler) || ts.isFunctionExpression(handler) || ts.isCallExpression(handler))) {
-          addRoute(file, method, routePath, node, handlerArgs);
+          addRoute(file, method, routePath, node, handlerArgs, expressOwner(routeCall ?? receiver));
         }
       }
       ts.forEachChild(node, walk);
     };
     walk(sf);
   }
+  const ownerCounts = new Map();
+  for (const { route } of routeRecords.values()) {
+    const owners = ownerCounts.get(route.baseId) ?? new Set();
+    owners.add(route.ownerKey);
+    ownerCounts.set(route.baseId, owners);
+  }
   for (const { route, edges, targets } of routeRecords.values()) {
+    if (ownerCounts.get(route.baseId)?.size > 1 && route.ownerKey) {
+      route.id = `${route.baseId}:${encodeURIComponent(route.ownerKey)}`;
+    }
+    delete route.baseId;
+    delete route.ownerKey;
+    edges.push({ source: `file:${route.file}`, target: route.id, label: 'routes', provenance: 'EXTRACTED' });
     graph.nodes.push(route);
     graph.edges.push(...edges, ...[...targets].map((target) => ({ source: route.id, target, label: 'handles', provenance: 'INFERRED' })));
   }
