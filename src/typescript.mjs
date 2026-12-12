@@ -6,6 +6,9 @@ const programs = new WeakMap();
 export function programFor(graph) {
   return programs.get(graph);
 }
+export function attachProgram(graph, program) {
+  if (graph && program) programs.set(graph, program);
+}
 
 const clean = (value) => String(value).replace(/\\/g, '/').replace(/^\.\//, '');
 const isFunctionLike = (node) => ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) ||

@@ -6,9 +6,32 @@ import {
 import GraphView from './GraphView';
 import { GROUP_COLORS, groupForNode } from './palette';
 import type {
-  DiffResponse, GraphResponse, ImpactResult, LodLevel,
-  NodeDetailResponse, WeavexNode, RevisionMeta, ThemeMode,
+  AssistantResponse, DiffResponse, GraphDeltaPayload, GraphResponse,
+  ImpactResult, LodLevel, NodeDetailResponse, WeavexEdge, WeavexNode,
+  RevisionMeta, ThemeMode,
 } from './types';
+
+function applyGraphDelta(prev: GraphResponse, delta: GraphDeltaPayload): GraphResponse {
+  const nodeMap = new Map(prev.nodes.map(n => [n.id, n]));
+  for (const id of delta.removedNodeIds) nodeMap.delete(id);
+  for (const n of delta.addedNodes) nodeMap.set(n.id, n);
+  for (const n of delta.updatedNodes) nodeMap.set(n.id, n);
+
+  const edgeKey = (e: { source: string; target: string; label: string }) => `${e.source}\0${e.target}\0${e.label}`;
+  const edgeMap = new Map(prev.edges.map(e => [edgeKey(e), e]));
+  for (const e of delta.removedEdges) edgeMap.delete(edgeKey(e));
+  for (const e of delta.addedEdges) edgeMap.set(edgeKey(e), e);
+
+  return {
+    ...prev,
+    version: delta.version,
+    phase: delta.phase,
+    nodes: [...nodeMap.values()],
+    edges: [...edgeMap.values()],
+    stats: delta.stats ?? prev.stats,
+    unresolvedCount: delta.unresolvedCount ?? prev.unresolvedCount,
+  };
+}
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() =>
@@ -22,7 +45,11 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [syncState, setSyncState] = useState<'connected' | 'updating' | 'offline'>('offline');
 
-  const [lod, setLod] = useState<LodLevel>('modules');
+  const [lod, setLod] = useState<LodLevel>('architecture');
+  const [autoLodPicked, setAutoLodPicked] = useState(false);
+  const [expandedClusters, setExpandedClusters] = useState<string[]>([]);
+  const [viewStats, setViewStats] = useState<{ visibleNodes: number; visibleEdges: number } | null>(null);
+
   const [enabledGroups, setEnabledGroups] = useState<Set<string>>(
     () => new Set(Object.keys(GROUP_COLORS)));
   const [enabledEdgeLabels, setEnabledEdgeLabels] = useState<Set<string> | null>(null);
@@ -35,13 +62,26 @@ export default function App() {
   const [nodeDetail, setNodeDetail] = useState<NodeDetailResponse | null>(null);
   const [focusMode, setFocusMode] = useState(false);
   const [impactResults, setImpactResults] = useState<ImpactResult[] | null>(null);
+  const [highlightIds, setHighlightIds] = useState<string[]>([]);
+  const [highlightPath, setHighlightPath] = useState<string[]>([]);
 
   const [search, setSearch] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
 
   const [chatInput, setChatInput] = useState('');
-  const [chatMessages, setChatMessages] = useState<Array<{ role: 'user' | 'assistant'; text: string; nodes?: Array<{ id: string; name: string; type: string }> }>>([]);
+  const [chatMessages, setChatMessages] = useState<Array<{
+    role: 'user' | 'assistant';
+    text: string;
+    nodes?: Array<{ id: string; name: string; type: string }>;
+    highlightIds?: string[];
+    highlightPath?: string[];
+  }>>([]);
   const [chatLoading, setChatLoading] = useState(false);
+
+  const graphRef = useRef<GraphResponse | null>(null);
+  const activeRevisionRef = useRef(activeRevision);
+  graphRef.current = graph;
+  activeRevisionRef.current = activeRevision;
 
   const graphApiRef = useRef<{
     fit: () => void; zoomIn: () => void; zoomOut: () => void;
@@ -61,6 +101,10 @@ export default function App() {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data: GraphResponse = await resp.json();
       setGraph(data);
+      if (!autoLodPicked) {
+        setLod(data.nodes.length > 2500 ? 'architecture' : 'modules');
+        setAutoLodPicked(true);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load graph');
     } finally {
@@ -83,25 +127,76 @@ export default function App() {
     loadGraph(activeRevision);
   }, [activeRevision]);
 
-  // Live SSE updates
+  // Live SSE synchronization with versioned graph deltas & missed-update recovery
   useEffect(() => {
     const es = new EventSource('/api/events');
-    es.addEventListener('connected', () => setSyncState('connected'));
+    es.addEventListener('connected', async (ev) => {
+      setSyncState('connected');
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data);
+        const cur = graphRef.current;
+        if (activeRevisionRef.current === 'WORKTREE' && cur?.version && payload.version && payload.version > cur.version) {
+          const resp = await fetch(`/api/graph?revision=WORKTREE&sinceVersion=${cur.version}`);
+          if (resp.ok) {
+            const patch = await resp.json();
+            if (patch.mode === 'delta') {
+              setGraph(g => (g ? applyGraphDelta(g, patch) : g));
+            } else {
+              setGraph(patch);
+            }
+          }
+        }
+      } catch {}
+    });
+
+    es.addEventListener('graph-status', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data);
+        if (payload.phase === 'structural') setSyncState('updating');
+      } catch {}
+    });
+
+    es.addEventListener('graph-delta', (ev) => {
+      try {
+        const delta: GraphDeltaPayload = JSON.parse((ev as MessageEvent).data);
+        setSyncState('connected');
+        // Never overwrite an active historical revision view!
+        if (activeRevisionRef.current !== 'WORKTREE') return;
+        setGraph(prev => {
+          if (!prev) return prev;
+          // Out-of-order / stale protection
+          if (prev.version && delta.version <= prev.version) return prev;
+          if (prev.version && delta.baseVersion !== prev.version) {
+            // Missed intermediate version — recover via full snapshot
+            loadGraph('WORKTREE');
+            return prev;
+          }
+          return applyGraphDelta(prev, delta);
+        });
+        loadRevisions();
+      } catch {}
+    });
+
+    // Backward-compatible fallback for generic graph-update events
     es.addEventListener('graph-update', (ev) => {
       try {
         const payload = JSON.parse((ev as MessageEvent).data);
         setSyncState(payload.phase === 'structural' ? 'updating' : 'connected');
-        if (activeRevision === 'WORKTREE' && payload.phase !== 'structural') {
-          loadGraph('WORKTREE');
-          loadRevisions();
+        if (activeRevisionRef.current === 'WORKTREE' && payload.phase !== 'structural') {
+          const curVer = graphRef.current?.version;
+          if (!curVer || (payload.version && payload.version > curVer)) {
+            loadGraph('WORKTREE');
+            loadRevisions();
+          }
         }
       } catch {}
     });
+
     es.onerror = () => setSyncState('offline');
     return () => es.close();
-  }, [activeRevision]);
+  }, []);
 
-  // Load selected node detail
+  // Load selected node detail (skip server fetch for synthesized aggregate cluster nodes)
   useEffect(() => {
     if (!selectedId) {
       setNodeDetail(null);
@@ -110,19 +205,30 @@ export default function App() {
     }
     setRightOpen(true);
     setAssistantOpen(false);
+    if (selectedId.startsWith('cluster:')) {
+      const agg = graph?.nodes.find(n => n.id === selectedId);
+      if (agg) {
+        setNodeDetail({
+          node: agg,
+          nodeMeta: { group: groupForNode(agg), lod: 0, label: 'Architectural Cluster' },
+          dependencies: [],
+          dependents: [],
+        });
+      }
+      return;
+    }
     fetch(`/api/node?id=${encodeURIComponent(selectedId)}&revision=${encodeURIComponent(activeRevision)}`)
       .then(r => (r.ok ? r.json() : null))
       .then(data => setNodeDetail(data))
       .catch(() => setNodeDetail(null));
   }, [selectedId, activeRevision]);
 
-  // Load diff when compare revision is chosen
   useEffect(() => {
     if (!compareRevision || compareRevision === activeRevision) {
       setDiff(null);
       return;
     }
-    fetch(`/api/diff?from=${encodeURIComponent(compareRevision)}&to=${encodeURIComponent(activeRevision)}`)
+    fetch(`/api/diff?from=${encodeURIComponent(compareRevision)}&to=${encodeURIComponent(activeRevision)}&limit=5000`)
       .then(r => (r.ok ? r.json() : null))
       .then(data => setDiff(data))
       .catch(() => setDiff(null));
@@ -147,13 +253,13 @@ export default function App() {
 
   const topFiles = useMemo(() => {
     if (!graph) return [];
-    return graph.nodes.filter(n => n.type === 'file').sort((a, b) => (a.file ?? a.name).localeCompare(b.file ?? b.name)).slice(0, 180);
+    return graph.nodes.filter(n => n.type === 'file').sort((a, b) => (a.file ?? a.name).localeCompare(b.file ?? b.name)).slice(0, 200);
   }, [graph]);
 
   const runImpact = async () => {
-    if (!selectedId) return;
+    if (!selectedId || selectedId.startsWith('cluster:')) return;
     try {
-      const resp = await fetch(`/api/impact?symbol=${encodeURIComponent(selectedId)}&revision=${encodeURIComponent(activeRevision)}&depth=5`);
+      const resp = await fetch(`/api/impact?symbol=${encodeURIComponent(selectedId)}&revision=${encodeURIComponent(activeRevision)}&depth=6`);
       if (resp.ok) {
         const data = await resp.json();
         setImpactResults(data.results ?? []);
@@ -185,24 +291,34 @@ export default function App() {
   const jumpToNode = (id: string) => {
     setSelectedId(id);
     setSearchFocused(false);
-    setLod(prev => (prev === 'overview' ? 'symbols' : prev));
-    setTimeout(() => graphApiRef.current?.focusNode(id), 80);
+    setLod(prev => (prev === 'overview' || prev === 'architecture' ? 'symbols' : prev));
+    setTimeout(() => graphApiRef.current?.focusNode(id), 140);
   };
 
   const sendChat = async () => {
     const q = chatInput.trim();
     if (!q || chatLoading) return;
     setChatInput('');
+    const historyTurns = chatMessages.slice(-6).map(m => ({ role: m.role, content: m.text }));
     setChatMessages(m => [...m, { role: 'user', text: q }]);
     setChatLoading(true);
     try {
       const resp = await fetch('/api/assistant', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ question: q, revision: activeRevision }),
+        body: JSON.stringify({ question: q, revision: activeRevision, history: historyTurns }),
       });
-      const data = await resp.json();
-      setChatMessages(m => [...m, { role: 'assistant', text: data.answer ?? data.error ?? 'No response.', nodes: data.nodes }]);
+      const data: AssistantResponse & { error?: string } = await resp.json();
+      if (data.highlightIds?.length) setHighlightIds(data.highlightIds);
+      if (data.highlightPath?.length) setHighlightPath(data.highlightPath);
+      if (data.focusNodeId) jumpToNode(data.focusNodeId);
+      setChatMessages(m => [...m, {
+        role: 'assistant',
+        text: data.answer ?? data.error ?? 'No response.',
+        nodes: data.nodes,
+        highlightIds: data.highlightIds,
+        highlightPath: data.highlightPath,
+      }]);
     } catch {
       setChatMessages(m => [...m, { role: 'assistant', text: 'Failed to reach assistant endpoint.' }]);
     } finally {
@@ -212,7 +328,6 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      {/* Main WebGL Graph Stage */}
       {graph && graph.nodes.length > 0 && (
         <GraphView
           nodes={graph.nodes}
@@ -225,19 +340,19 @@ export default function App() {
           focusMode={focusMode}
           impactResults={impactResults}
           diff={diff}
+          highlightIds={highlightIds}
+          highlightPath={highlightPath}
+          expandedClusters={expandedClusters}
           onSelectNode={setSelectedId}
+          onExpandCluster={(c) => setExpandedClusters(prev => (prev.includes(c) ? prev : [...prev, c]))}
+          onViewStats={setViewStats}
           onReady={(api) => { graphApiRef.current = api; }}
         />
       )}
 
-      {loading && !graph && (
-        <div className="empty-state">Loading architecture graph…</div>
-      )}
-      {error && (
-        <div className="empty-state">Error: {error}</div>
-      )}
+      {loading && !graph && <div className="empty-state">Loading architecture graph…</div>}
+      {error && <div className="empty-state">Error: {error}</div>}
 
-      {/* Floating Top Bar */}
       <header className="topbar">
         <div className="brand-pill">
           <span className={`status-dot ${syncState === 'updating' ? 'updating' : syncState === 'offline' ? 'offline' : ''}`} />
@@ -279,12 +394,17 @@ export default function App() {
         <div className="toolbar-group">
           <Layers size={13} color="var(--muted)" />
           <select className="compact-select" value={lod} onChange={(e) => setLod(e.target.value as LodLevel)} title="Semantic zoom level">
-            <option value="overview">Overview</option>
-            <option value="architecture">Architecture</option>
-            <option value="modules">Modules</option>
-            <option value="symbols">Symbols</option>
-            <option value="all">Full Detail</option>
+            <option value="overview">1 · Overview</option>
+            <option value="architecture">2 · Subsystems</option>
+            <option value="modules">3 · Modules</option>
+            <option value="symbols">4 · Symbols</option>
+            <option value="all">5 · Full Detail</option>
           </select>
+          {expandedClusters.length > 0 && (
+            <button className="icon-btn" title="Collapse expanded clusters" onClick={() => setExpandedClusters([])}>
+              <X size={12} /> {expandedClusters.length}
+            </button>
+          )}
         </div>
 
         {revisions.length > 1 && (
@@ -310,6 +430,13 @@ export default function App() {
 
         <div className="spacer" />
 
+        {highlightIds.length > 0 && (
+          <div className="diff-pill">
+            <span>{highlightIds.length} highlighted</span>
+            <button className="icon-btn" style={{ padding: 1 }} onClick={() => { setHighlightIds([]); setHighlightPath([]); }}><X size={12} /></button>
+          </div>
+        )}
+
         {impactResults && (
           <div className="diff-pill">
             <Zap size={12} color="var(--warning)" />
@@ -323,6 +450,8 @@ export default function App() {
             <span style={{ color: 'var(--success)' }}>+{diff.summary.addedNodes}</span>
             <span style={{ color: 'var(--danger)' }}>-{diff.summary.removedNodes}</span>
             <span style={{ color: 'var(--warning)' }}>~{diff.summary.changedNodes}</span>
+            {diff.summary.renamedNodes ? <span title="Detected renames">⇄{diff.summary.renamedNodes}</span> : null}
+            {diff.summary.truncated && <span className="badge">partial</span>}
             <button className="icon-btn" style={{ padding: 1 }} onClick={() => setCompareRevision('')}><X size={12} /></button>
           </div>
         )}
@@ -348,7 +477,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Left Drawer: Layer Filters & Repository Outline */}
       {leftOpen && (
         <aside className="drawer drawer-left">
           <div className="drawer-header">
@@ -374,7 +502,7 @@ export default function App() {
               <>
                 <div className="section-title">Relationships</div>
                 <div className="chip-row">
-                  {availableEdgeLabels.slice(0, 18).map(([label, count]) => {
+                  {availableEdgeLabels.slice(0, 20).map(([label, count]) => {
                     const on = !enabledEdgeLabels || enabledEdgeLabels.has(label);
                     return (
                       <button
@@ -407,7 +535,6 @@ export default function App() {
         </aside>
       )}
 
-      {/* Right Drawer: Node Details & Evidence Inspector */}
       {rightOpen && !assistantOpen && (
         <aside className="drawer drawer-right">
           <div className="drawer-header">
@@ -417,12 +544,12 @@ export default function App() {
           <div className="drawer-body">
             {!nodeDetail ? (
               <div style={{ color: 'var(--muted)', lineHeight: 1.55 }}>
-                Click any node in the graph to inspect its dependencies, dependents, relationship evidence, and blast radius.
+                Click any node or cluster in the graph to inspect dependencies, dependents, relationship evidence, and blast radius.
                 {graph?.stats && (
                   <>
                     <div className="section-title">Graph Breakdown</div>
                     <div className="chip-row">
-                      {Object.entries(graph.stats.nodesByType).sort((a, b) => b[1] - a[1]).slice(0, 16).map(([t, c]) => (
+                      {Object.entries(graph.stats.nodesByType).sort((a, b) => b[1] - a[1]).slice(0, 18).map(([t, c]) => (
                         <span key={t} className="badge">{t}: {c}</span>
                       ))}
                     </div>
@@ -446,22 +573,24 @@ export default function App() {
                   <div className="summary-box">{nodeDetail.node.summary}</div>
                 )}
 
-                <div className="btn-row">
-                  <button className="action-btn primary" onClick={runImpact}>
-                    <Zap size={13} /> Blast Radius
-                  </button>
-                  <button
-                    className={`action-btn ${focusMode ? 'primary' : ''}`}
-                    onClick={() => setFocusMode(f => !f)}
-                  >
-                    <Focus size={13} /> {focusMode ? 'Exit Focus' : 'Focus'}
-                  </button>
-                </div>
+                {!nodeDetail.node.id.startsWith('cluster:') && (
+                  <div className="btn-row">
+                    <button className="action-btn primary" onClick={runImpact}>
+                      <Zap size={13} /> Blast Radius
+                    </button>
+                    <button
+                      className={`action-btn ${focusMode ? 'primary' : ''}`}
+                      onClick={() => setFocusMode(f => !f)}
+                    >
+                      <Focus size={13} /> {focusMode ? 'Exit Focus' : 'Focus'}
+                    </button>
+                  </div>
+                )}
 
                 {impactResults && (
                   <>
                     <div className="section-title">Impacted ({impactResults.length})</div>
-                    {impactResults.slice(0, 30).map(r => (
+                    {impactResults.slice(0, 40).map(r => (
                       <button key={r.id} className="list-item" onClick={() => jumpToNode(r.id)}>
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.name}</span>
                         <span className="badge danger">{r.hops} hop{r.hops === 1 ? '' : 's'}</span>
@@ -471,7 +600,7 @@ export default function App() {
                 )}
 
                 <div className="section-title">Dependencies ({nodeDetail.dependencies.length})</div>
-                {nodeDetail.dependencies.slice(0, 40).map(({ edge, node }, i) => (
+                {nodeDetail.dependencies.slice(0, 50).map(({ edge, node }, i) => (
                   <button key={`${edge.label}-${node.id}-${i}`} className="list-item" onClick={() => jumpToNode(node.id)}>
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {node.name}
@@ -481,7 +610,7 @@ export default function App() {
                 ))}
 
                 <div className="section-title">Dependents ({nodeDetail.dependents.length})</div>
-                {nodeDetail.dependents.slice(0, 40).map(({ edge, node }, i) => (
+                {nodeDetail.dependents.slice(0, 50).map(({ edge, node }, i) => (
                   <button key={`${edge.label}-${node.id}-${i}`} className="list-item" onClick={() => jumpToNode(node.id)}>
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {node.name}
@@ -492,8 +621,8 @@ export default function App() {
 
                 {(nodeDetail.dependencies.length > 0 || nodeDetail.dependents.length > 0) && (
                   <>
-                    <div className="section-title">Evidence Sample</div>
-                    {[...nodeDetail.dependencies, ...nodeDetail.dependents].slice(0, 6).map((item, idx) => {
+                    <div className="section-title">Evidence</div>
+                    {[...nodeDetail.dependencies, ...nodeDetail.dependents].slice(0, 8).map((item, idx) => {
                       const ev = item.edge.evidence?.[0];
                       return (
                         <div key={idx} className="summary-box" style={{ fontSize: 11 }}>
@@ -516,23 +645,22 @@ export default function App() {
         </aside>
       )}
 
-      {/* Optional Graph-Grounded Assistant Drawer */}
       {assistantOpen && (
         <aside className="drawer drawer-right">
           <div className="drawer-header">
-            <span>Architecture Assistant</span>
+            <span>Graph Assistant</span>
             <button className="icon-btn" style={{ padding: 2 }} onClick={() => setAssistantOpen(false)}><X size={13} /></button>
           </div>
           <div className="drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {chatMessages.length === 0 && (
               <div style={{ color: 'var(--muted)', fontSize: 12, lineHeight: 1.5 }}>
-                Ask about routes, dependencies, databases, or modules. Works locally via graph search, or set <code>WEAVEX_AI_URL</code> and <code>WEAVEX_AI_MODEL</code> for conversational summaries.
+                Ask about routes, database tables, impact of a symbol, packages, or tests. Uses graph-grounded tools offline, and optionally <code>WEAVEX_AI_URL</code> for natural-language synthesis.
               </div>
             )}
             {chatMessages.map((msg, i) => (
               <div key={i} className="summary-box" style={msg.role === 'user' ? { background: 'var(--accent-bg)', borderColor: 'var(--accent)' } : undefined}>
                 <div style={{ fontSize: 10, textTransform: 'uppercase', color: 'var(--muted)', marginBottom: 3 }}>{msg.role}</div>
-                <div>{msg.text}</div>
+                <div style={{ whiteSpace: 'pre-wrap' }}>{msg.text}</div>
                 {msg.nodes && msg.nodes.length > 0 && (
                   <div className="chip-row" style={{ marginTop: 6 }}>
                     {msg.nodes.map(n => (
@@ -550,7 +678,7 @@ export default function App() {
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && sendChat()}
-              placeholder="Ask about this graph…"
+              placeholder="e.g. routes, impact of X, tables…"
               style={{ flex: 1, background: 'var(--chip)', border: '1px solid var(--border)', borderRadius: 7, padding: '6px 8px', color: 'var(--text)', outline: 'none' }}
             />
             <button className="action-btn primary" style={{ flex: 'none', padding: '6px 10px' }} onClick={sendChat} disabled={chatLoading}>
@@ -560,14 +688,14 @@ export default function App() {
         </aside>
       )}
 
-      {/* Floating Bottom Controls & Status */}
       <footer className="bottombar">
         <div className="stats-pill">
-          <span><strong>{graph?.nodes.length ?? 0}</strong> nodes</span>
-          <span><strong>{graph?.edges.length ?? 0}</strong> edges</span>
+          {viewStats && <span>showing <strong>{viewStats.visibleNodes}</strong>/{graph?.nodes.length ?? 0} nodes</span>}
+          {!viewStats && <span><strong>{graph?.nodes.length ?? 0}</strong> nodes</span>}
+          <span><strong>{viewStats?.visibleEdges ?? graph?.edges.length ?? 0}</strong> edges</span>
           <span><strong>{graph?.fileCount ?? 0}</strong> files</span>
           <span><strong>{graph?.unresolvedCount ?? 0}</strong> unresolved</span>
-          <span style={{ opacity: 0.7 }}>
+          <span style={{ opacity: 0.75 }}>
             {syncState === 'connected' ? 'Live' : syncState === 'updating' ? 'Syncing…' : 'Offline'}
           </span>
         </div>

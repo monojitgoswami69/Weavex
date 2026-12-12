@@ -1,9 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import Graph from 'graphology';
 import Sigma from 'sigma';
 import type { DiffResponse, ImpactResult, LodLevel, WeavexEdge, WeavexNode, ThemeMode } from './types';
-import { GROUP_COLORS, LOD_MAX_TIER, colorForNode, edgeColor, groupForNode, lodForNode, sizeForNode } from './palette';
-import { computeOrganicLayout, type ClusterHalo } from './layout';
+import { GROUP_COLORS, colorForNode, edgeColor, groupForNode, sizeForNode } from './palette';
+import type { BundledEdge, ClusterHalo, WorkerViewResult } from './graph.worker';
 
 interface GraphViewProps {
   nodes: WeavexNode[];
@@ -16,8 +16,19 @@ interface GraphViewProps {
   focusMode: boolean;
   impactResults: ImpactResult[] | null;
   diff: DiffResponse | null;
+  highlightIds: string[];
+  highlightPath: string[];
+  expandedClusters: string[];
   onSelectNode: (id: string | null) => void;
-  onReady?: (api: { fit: () => void; zoomIn: () => void; zoomOut: () => void; focusNode: (id: string) => void; resetPositions: () => void }) => void;
+  onExpandCluster?: (clusterId: string) => void;
+  onViewStats?: (stats: { visibleNodes: number; visibleEdges: number }) => void;
+  onReady?: (api: {
+    fit: () => void;
+    zoomIn: () => void;
+    zoomOut: () => void;
+    focusNode: (id: string) => void;
+    resetPositions: () => void;
+  }) => void;
 }
 
 export default function GraphView({
@@ -31,22 +42,89 @@ export default function GraphView({
   focusMode,
   impactResults,
   diff,
+  highlightIds,
+  highlightPath,
+  expandedClusters,
   onSelectNode,
+  onExpandCluster,
+  onViewStats,
   onReady,
 }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const haloRef = useRef<HTMLCanvasElement>(null);
   const sigmaRef = useRef<Sigma | null>(null);
   const graphRef = useRef<Graph | null>(null);
+  const workerRef = useRef<Worker | null>(null);
+  const requestSeqRef = useRef(0);
   const positionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
   const clustersRef = useRef<ClusterHalo[]>([]);
   const hoveredRef = useRef<string | null>(null);
+  const activeNeighborsRef = useRef<Set<string>>(new Set());
+
+  // Constant-time O(1) lookup structures for reducers
+  const impactMap = useMemo(() => {
+    const m = new Map<string, ImpactResult>();
+    if (impactResults) {
+      for (const r of impactResults) m.set(r.id, r);
+    }
+    return m;
+  }, [impactResults]);
+
+  const diffSets = useMemo(() => {
+    if (!diff) return null;
+    return {
+      added: new Set(diff.addedNodes.map(n => n.id)),
+      changed: new Set(diff.changedNodes.map(c => c.id)),
+    };
+  }, [diff]);
+
+  const highlightSet = useMemo(() => new Set(highlightIds), [highlightIds]);
+
+  const pathEdgeSet = useMemo(() => {
+    const s = new Set<string>();
+    for (let i = 0; i < highlightPath.length - 1; i++) {
+      s.add(`${highlightPath[i]}\0${highlightPath[i + 1]}`);
+      s.add(`${highlightPath[i + 1]}\0${highlightPath[i]}`);
+    }
+    return s;
+  }, [highlightPath]);
+
   const stateRef = useRef({
-    theme, lod, enabledGroups, enabledEdgeLabels, selectedId, focusMode, impactResults, diff,
+    theme,
+    lod,
+    enabledGroups,
+    enabledEdgeLabels,
+    selectedId,
+    focusMode,
+    impactMap,
+    diffSets,
+    highlightSet,
+    pathEdgeSet,
+    hasImpact: Boolean(impactResults),
   });
 
   stateRef.current = {
-    theme, lod, enabledGroups, enabledEdgeLabels, selectedId, focusMode, impactResults, diff,
+    theme,
+    lod,
+    enabledGroups,
+    enabledEdgeLabels,
+    selectedId,
+    focusMode,
+    impactMap,
+    diffSets,
+    highlightSet,
+    pathEdgeSet,
+    hasImpact: Boolean(impactResults),
+  };
+
+  const recomputeNeighbors = (activeId: string | null) => {
+    const graph = graphRef.current;
+    const next = new Set<string>();
+    if (activeId && graph && graph.hasNode(activeId)) {
+      next.add(activeId);
+      for (const n of graph.neighbors(activeId)) next.add(n);
+    }
+    activeNeighborsRef.current = next;
   };
 
   // Draw subtle borderless cluster halos synced to Sigma's camera transform
@@ -75,158 +153,125 @@ export default function GraphView({
       if (cluster.count < 2 || !groups.has(cluster.group)) continue;
       const vp = sigma.graphToViewport({ x: cluster.x, y: cluster.y });
       const edgeVp = sigma.graphToViewport({ x: cluster.x + cluster.radius, y: cluster.y });
-      const r = Math.max(18, Math.abs(edgeVp.x - vp.x));
+      const r = Math.max(20, Math.abs(edgeVp.x - vp.x));
       if (vp.x + r < 0 || vp.x - r > rect.width || vp.y + r < 0 || vp.y - r > rect.height) continue;
 
       const info = GROUP_COLORS[cluster.group] ?? GROUP_COLORS.structure;
       const grad = ctx.createRadialGradient(vp.x, vp.y, r * 0.08, vp.x, vp.y, r);
-      const baseAlpha = currentTheme === 'dark' ? 0.14 : 0.1;
+      const baseAlpha = currentTheme === 'dark' ? 0.11 : 0.08;
       grad.addColorStop(0, info.glow.replace(/[\d.]+\)$/, `${baseAlpha})`));
-      grad.addColorStop(0.65, info.glow.replace(/[\d.]+\)$/, `${baseAlpha * 0.45})`));
+      grad.addColorStop(0.65, info.glow.replace(/[\d.]+\)$/, `${baseAlpha * 0.4})`));
       grad.addColorStop(1, info.glow.replace(/[\d.]+\)$/, '0)'));
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(vp.x, vp.y, r, 0, Math.PI * 2);
       ctx.fill();
 
-      // Cluster label at overview/architecture zoom
-      if (cameraRatio > 0.35 && r > 36 && r < 420) {
-        ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+      if (cameraRatio > 0.25 && r > 42 && r < 460) {
+        ctx.font = '600 10.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillStyle = currentTheme === 'dark' ? 'rgba(226, 232, 240, 0.38)' : 'rgba(15, 23, 42, 0.35)';
+        ctx.fillStyle = currentTheme === 'dark' ? 'rgba(226, 232, 240, 0.34)' : 'rgba(15, 23, 42, 0.34)';
         ctx.fillText(cluster.label, vp.x, vp.y - r * 0.68);
       }
     }
   };
 
-  // Rebuild Graphology instance when nodes/edges/theme change (preserving positions!)
+  // Initialize Sigma + Graphology + Web Worker ONCE
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
-    const { positions, clusters } = computeOrganicLayout(nodes, positionsRef.current);
-    positionsRef.current = positions;
-    clustersRef.current = clusters;
-
     const graph = new Graph({ multi: false, allowSelfLoops: false, type: 'directed' });
-    const degree = new Map<string, number>();
-    for (const e of edges) {
-      degree.set(e.source, (degree.get(e.source) ?? 0) + 1);
-      degree.set(e.target, (degree.get(e.target) ?? 0) + 1);
-    }
-
-    for (const node of nodes) {
-      const pos = positions.get(node.id) ?? { x: 0, y: 0 };
-      const deg = degree.get(node.id) ?? 0;
-      graph.addNode(node.id, {
-        x: pos.x,
-        y: pos.y,
-        size: sizeForNode(node, deg),
-        label: node.name || node.id,
-        color: colorForNode(node, theme),
-        nodeType: node.type,
-        nodeGroup: groupForNode(node),
-        lod: lodForNode(node),
-      });
-    }
-
-    const addedEdges = new Set<string>();
-    for (const edge of edges) {
-      if (!graph.hasNode(edge.source) || !graph.hasNode(edge.target)) continue;
-      if (edge.source === edge.target) continue;
-      const pairKey = `${edge.source}\0${edge.target}`;
-      if (addedEdges.has(pairKey)) continue;
-      addedEdges.add(pairKey);
-      graph.addEdge(edge.source, edge.target, {
-        label: edge.label,
-        edgeLabel: edge.label,
-        provenance: edge.provenance,
-        color: edgeColor(edge.label, theme),
-        size: edge.label === 'contains' || edge.label === 'belongs_to' ? 0.6 : 1.05,
-      });
-    }
-
     graphRef.current = graph;
-
-    // Destroy prior instance cleanly or reuse camera state
-    const priorCamera = sigmaRef.current?.getCamera().getState();
-    sigmaRef.current?.kill();
 
     const sigma = new Sigma(graph, container, {
       renderLabels: true,
       renderEdgeLabels: false,
       allowInvalidContainer: true,
-      labelDensity: 0.18,
-      labelGridCellSize: 110,
-      labelRenderedSizeThreshold: 6,
-      labelColor: { color: theme === 'dark' ? '#e2e8f0' : '#0f172a' },
+      labelDensity: 0.12,
+      labelGridCellSize: 130,
+      labelRenderedSizeThreshold: 4.5,
+      labelColor: { color: stateRef.current.theme === 'dark' ? '#e2e8f0' : '#0f172a' },
       labelFont: '-apple-system, BlinkMacSystemFont, "Inter", sans-serif',
-      labelSize: 12,
+      labelSize: 11.5,
       zIndex: true,
       defaultEdgeType: 'line',
       nodeReducer: (id, data) => {
         const res = { ...data };
         const st = stateRef.current;
-        const maxLod = LOD_MAX_TIER[st.lod];
-        const visibleByGroup = st.enabledGroups.has(data.nodeGroup);
-        const visibleByLod = data.lod <= maxLod || id === st.selectedId;
-
-        if (!visibleByGroup || !visibleByLod) {
+        if (!st.enabledGroups.has(data.nodeGroup)) {
           res.hidden = true;
           return res;
         }
 
-        // Diff overlay coloring
-        if (st.diff) {
-          const addedSet = new Set(st.diff.addedNodes.map(n => n.id));
-          const changedSet = new Set(st.diff.changedNodes.map(c => c.id));
-          if (addedSet.has(id)) {
+        // Diff overlay (O(1) Set lookup)
+        if (st.diffSets) {
+          if (st.diffSets.added.has(id)) {
             res.color = '#10b981';
             res.size = data.size * 1.3;
-          } else if (changedSet.has(id)) {
+            res.zIndex = 2;
+          } else if (st.diffSets.changed.has(id)) {
             res.color = '#f59e0b';
             res.size = data.size * 1.2;
+            res.zIndex = 2;
           } else {
-            res.color = st.theme === 'dark' ? 'rgba(100,116,139,0.28)' : 'rgba(148,163,184,0.35)';
+            res.color = st.theme === 'dark' ? 'rgba(100,116,139,0.22)' : 'rgba(148,163,184,0.28)';
+            res.label = '';
           }
           return res;
         }
 
-        // Impact blast radius overlay
-        if (st.impactResults && st.selectedId) {
+        // Assistant highlight overlay
+        if (st.highlightSet.size > 0 && st.highlightSet.has(id)) {
+          res.color = '#38bdf8';
+          res.size = data.size * 1.35;
+          res.highlighted = true;
+          res.forceLabel = true;
+          res.zIndex = 3;
+          return res;
+        }
+
+        // Impact blast radius overlay (O(1) Map lookup)
+        if (st.hasImpact && st.selectedId) {
           if (id === st.selectedId) {
             res.color = '#ef4444';
             res.size = data.size * 1.5;
             res.highlighted = true;
+            res.forceLabel = true;
+            res.zIndex = 3;
             return res;
           }
-          const hit = st.impactResults.find(r => r.id === id);
+          const hit = st.impactMap.get(id);
           if (hit) {
             res.color = hit.hops === 1 ? '#f97316' : hit.hops === 2 ? '#f59e0b' : '#eab308';
-            res.size = data.size * 1.25;
+            res.size = data.size * 1.22;
             res.forceLabel = hit.hops <= 2;
+            res.zIndex = 2;
             return res;
           }
-          res.color = st.theme === 'dark' ? 'rgba(71,85,105,0.22)' : 'rgba(148,163,184,0.28)';
+          res.color = st.theme === 'dark' ? 'rgba(71,85,105,0.18)' : 'rgba(148,163,184,0.24)';
           res.label = '';
           return res;
         }
 
-        // Selection / focus / hover highlighting
+        // Selection / focus / hover highlighting (O(1) Set lookup)
         const activeId = st.selectedId ?? hoveredRef.current;
-        if (activeId && graph.hasNode(activeId)) {
-          const isNeighbor = id === activeId || graph.areNeighbors(activeId, id);
+        if (activeId && activeNeighborsRef.current.size > 0) {
+          const isNeighbor = activeNeighborsRef.current.has(id);
           if (st.focusMode && !isNeighbor) {
             res.hidden = true;
             return res;
           }
           if (!isNeighbor) {
-            res.color = st.theme === 'dark' ? 'rgba(100,116,139,0.25)' : 'rgba(148,163,184,0.32)';
+            res.color = st.theme === 'dark' ? 'rgba(100,116,139,0.22)' : 'rgba(148,163,184,0.28)';
             res.label = '';
           } else if (id === activeId) {
             res.highlighted = true;
             res.forceLabel = true;
             res.size = data.size * 1.35;
+            res.zIndex = 3;
+          } else {
+            res.zIndex = 2;
           }
         }
         return res;
@@ -234,33 +279,54 @@ export default function GraphView({
       edgeReducer: (edge, data) => {
         const res = { ...data };
         const st = stateRef.current;
-        if (st.enabledEdgeLabels && !st.enabledEdgeLabels.has(data.edgeLabel)) {
-          res.hidden = true;
+        if (st.enabledEdgeLabels) {
+          const labels: string[] = data.labels ?? [data.edgeLabel];
+          if (!labels.some(l => st.enabledEdgeLabels!.has(l))) {
+            res.hidden = true;
+            return res;
+          }
+        }
+
+        const [src, tgt] = graph.extremities(edge);
+        if (st.pathEdgeSet.size > 0 && st.pathEdgeSet.has(`${src}\0${tgt}`)) {
+          res.color = '#38bdf8';
+          res.size = 2.0;
+          res.zIndex = 3;
           return res;
         }
-        const [src, tgt] = graph.extremities(edge);
+
+        // In impact mode, highlight edges connecting impacted nodes
+        if (st.hasImpact && st.selectedId) {
+          const sHit = src === st.selectedId || st.impactMap.has(src);
+          const tHit = tgt === st.selectedId || st.impactMap.has(tgt);
+          if (sHit && tHit) {
+            res.color = 'rgba(249, 115, 22, 0.78)';
+            res.size = 1.4;
+            res.zIndex = 2;
+          } else {
+            res.color = st.theme === 'dark' ? 'rgba(148,163,184,0.03)' : 'rgba(100,116,139,0.04)';
+          }
+          return res;
+        }
+
         const activeId = st.selectedId ?? hoveredRef.current;
-        if (activeId && graph.hasNode(activeId)) {
+        if (activeId && activeNeighborsRef.current.size > 0) {
           if (src === activeId || tgt === activeId) {
-            res.color = st.theme === 'dark' ? 'rgba(56, 189, 248, 0.85)' : 'rgba(2, 132, 199, 0.85)';
-            res.size = 1.9;
+            res.color = st.theme === 'dark' ? 'rgba(56, 189, 248, 0.82)' : 'rgba(2, 132, 199, 0.85)';
+            res.size = 1.5;
+            res.zIndex = 2;
           } else if (st.focusMode) {
             res.hidden = true;
           } else {
-            res.color = st.theme === 'dark' ? 'rgba(148,163,184,0.06)' : 'rgba(100,116,139,0.08)';
+            res.color = st.theme === 'dark' ? 'rgba(148,163,184,0.04)' : 'rgba(100,116,139,0.06)';
           }
         }
         return res;
       },
     });
-
     sigmaRef.current = sigma;
 
-    if (priorCamera) {
-      sigma.getCamera().setState(priorCamera);
-    }
-
-    // Node dragging support (connected edges automatically follow!)
+    // Node dragging (connected edges follow in real time; position preserved!)
     let draggedNode: string | null = null;
     let isDragging = false;
     let didDrag = false;
@@ -293,7 +359,14 @@ export default function GraphView({
     });
 
     sigma.on('clickNode', ({ node }) => {
-      if (!didDrag) onSelectNode(node);
+      if (didDrag) return;
+      if (node.startsWith('cluster:') && onExpandCluster) {
+        const parts = node.split(':');
+        if (parts[2] && parts[2] !== 'core' && parts[2] !== 'external_packages' && parts[2] !== 'env_vars') {
+          onExpandCluster(parts[2]);
+        }
+      }
+      onSelectNode(node);
     });
 
     sigma.on('clickStage', () => {
@@ -302,60 +375,166 @@ export default function GraphView({
 
     sigma.on('enterNode', ({ node }) => {
       hoveredRef.current = node;
+      if (!stateRef.current.selectedId) recomputeNeighbors(node);
       container.style.cursor = 'pointer';
       sigma.refresh();
     });
 
     sigma.on('leaveNode', () => {
       hoveredRef.current = null;
+      recomputeNeighbors(stateRef.current.selectedId);
       container.style.cursor = 'grab';
       sigma.refresh();
     });
 
     sigma.on('afterRender', drawHalos);
-    drawHalos();
+    const onResize = () => drawHalos();
+    window.addEventListener('resize', onResize);
+
+    // Create dedicated Web Worker for layout + hierarchical LOD aggregation
+    const worker = new Worker(new URL('./graph.worker.ts', import.meta.url), { type: 'module' });
+    workerRef.current = worker;
+    worker.onmessage = (ev: MessageEvent<WorkerViewResult>) => {
+      const msg = ev.data;
+      if (msg.requestId !== requestSeqRef.current) return;
+
+      const currentGraph = graphRef.current;
+      const currentSigma = sigmaRef.current;
+      if (!currentGraph || !currentSigma) return;
+
+      const nextPos = new Map(msg.positions);
+      positionsRef.current = nextPos;
+      clustersRef.current = msg.clusters;
+
+      const currentTheme = stateRef.current.theme;
+      const degree = new Map<string, number>();
+      for (const e of msg.edges) {
+        degree.set(e.source, (degree.get(e.source) ?? 0) + e.count);
+        degree.set(e.target, (degree.get(e.target) ?? 0) + e.count);
+      }
+
+      // Incremental Graphology reconciliation (keeps camera + unchanged nodes smooth!)
+      const nextNodeIds = new Set(msg.nodes.map(n => n.id));
+      for (const oldId of currentGraph.nodes()) {
+        if (!nextNodeIds.has(oldId)) currentGraph.dropNode(oldId);
+      }
+      for (const node of msg.nodes) {
+        const pos = nextPos.get(node.id) ?? { x: 0, y: 0 };
+        const attrs = {
+          x: pos.x,
+          y: pos.y,
+          size: sizeForNode(node, degree.get(node.id) ?? 0),
+          label: node.name || node.id,
+          color: colorForNode(node, currentTheme),
+          nodeType: node.type,
+          nodeGroup: groupForNode(node),
+        };
+        if (currentGraph.hasNode(node.id)) {
+          currentGraph.mergeNodeAttributes(node.id, attrs);
+        } else {
+          currentGraph.addNode(node.id, attrs);
+        }
+      }
+
+      currentGraph.clearEdges();
+      const totalEdges = msg.edges.length;
+      for (const e of msg.edges as BundledEdge[]) {
+        if (!currentGraph.hasNode(e.source) || !currentGraph.hasNode(e.target)) continue;
+        currentGraph.addEdge(e.source, e.target, {
+          label: e.count > 1 ? `${e.labels.slice(0, 2).join(', ')} (${e.count})` : e.primaryLabel,
+          edgeLabel: e.primaryLabel,
+          labels: e.labels,
+          count: e.count,
+          color: edgeColor(e.primaryLabel, currentTheme, totalEdges),
+          size: e.isAggregate
+            ? Math.min(2.2, 0.5 + Math.log2(e.count + 1) * 0.32)
+            : (e.primaryLabel === 'contains' || e.primaryLabel === 'belongs_to' ? 0.45 : 0.75),
+        });
+      }
+
+      recomputeNeighbors(stateRef.current.selectedId ?? hoveredRef.current);
+      onViewStats?.({ visibleNodes: msg.nodes.length, visibleEdges: msg.edges.length });
+      currentSigma.refresh();
+      drawHalos();
+    };
 
     onReady?.({
-      fit: () => sigma.getCamera().animatedReset({ duration: 300 }),
-      zoomIn: () => sigma.getCamera().animatedZoom({ duration: 200 }),
-      zoomOut: () => sigma.getCamera().animatedUnzoom({ duration: 200 }),
+      fit: () => sigma.getCamera().animatedReset({ duration: 280 }),
+      zoomIn: () => sigma.getCamera().animatedZoom({ duration: 180 }),
+      zoomOut: () => sigma.getCamera().animatedUnzoom({ duration: 180 }),
       focusNode: (id: string) => {
         if (!graph.hasNode(id)) return;
         const pos = sigma.getNodeDisplayData(id);
-        if (pos) {
-          sigma.getCamera().animate({ x: pos.x, y: pos.y, ratio: 0.25 }, { duration: 350 });
-        }
+        if (pos) sigma.getCamera().animate({ x: pos.x, y: pos.y, ratio: 0.28 }, { duration: 300 });
       },
       resetPositions: () => {
         positionsRef.current.clear();
-        const fresh = computeOrganicLayout(nodes, new Map());
-        positionsRef.current = fresh.positions;
-        clustersRef.current = fresh.clusters;
-        for (const [id, p] of fresh.positions) {
-          if (graph.hasNode(id)) {
-            graph.setNodeAttribute(id, 'x', p.x);
-            graph.setNodeAttribute(id, 'y', p.y);
-          }
-        }
-        sigma.getCamera().animatedReset({ duration: 300 });
-        sigma.refresh();
+        requestSeqRef.current += 1;
+        worker.postMessage({
+          requestId: requestSeqRef.current,
+          nodes,
+          edges,
+          lod: stateRef.current.lod,
+          previousPositions: [],
+          expandedClusters,
+          selectedId: stateRef.current.selectedId,
+        });
+        sigma.getCamera().animatedReset({ duration: 280 });
       },
     });
 
-    const onResize = () => drawHalos();
-    window.addEventListener('resize', onResize);
     return () => {
       window.removeEventListener('resize', onResize);
+      worker.terminate();
+      workerRef.current = null;
       sigma.kill();
       sigmaRef.current = null;
+      graphRef.current = null;
     };
-  }, [nodes, edges, theme]);
+  }, []);
 
-  // Fast reducer refresh on filter/selection/impact/diff/LOD changes (no rebuild!)
+  // Dispatch layout + aggregation to Web Worker whenever graph data / LOD / expanded clusters change
   useEffect(() => {
+    const worker = workerRef.current;
+    if (!worker) return;
+    const reqId = ++requestSeqRef.current;
+    worker.postMessage({
+      requestId: reqId,
+      nodes,
+      edges,
+      lod,
+      previousPositions: [...positionsRef.current.entries()],
+      expandedClusters,
+      selectedId,
+    });
+  }, [nodes, edges, lod, expandedClusters]);
+
+  // Fast theme recolor without recomputing layout!
+  useEffect(() => {
+    const graph = graphRef.current;
+    const sigma = sigmaRef.current;
+    if (!graph || !sigma) return;
+    sigma.setSetting('labelColor', { color: theme === 'dark' ? '#e2e8f0' : '#0f172a' });
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+    for (const id of graph.nodes()) {
+      const n = nodeById.get(id);
+      if (n) graph.setNodeAttribute(id, 'color', colorForNode(n, theme));
+    }
+    const edgeTotal = graph.size;
+    for (const eid of graph.edges()) {
+      const lbl = graph.getEdgeAttribute(eid, 'edgeLabel') || 'calls';
+      graph.setEdgeAttribute(eid, 'color', edgeColor(lbl, theme, edgeTotal));
+    }
+    sigma.refresh();
+    drawHalos();
+  }, [theme]);
+
+  // O(1) reducer refresh when selection, filters, impact, diff, or highlights change
+  useEffect(() => {
+    recomputeNeighbors(selectedId ?? hoveredRef.current);
     sigmaRef.current?.refresh();
     drawHalos();
-  }, [lod, enabledGroups, enabledEdgeLabels, selectedId, focusMode, impactResults, diff]);
+  }, [enabledGroups, enabledEdgeLabels, selectedId, focusMode, impactMap, diffSets, highlightSet, pathEdgeSet]);
 
   return (
     <div className="graph-stage">

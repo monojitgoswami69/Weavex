@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { addFrameworks } from './frameworks.mjs';
 import { structural } from './structural.mjs';
-import { resolveTypeScript } from './typescript.mjs';
+import { attachProgram, programFor, resolveTypeScript } from './typescript.mjs';
 import { analyzePython } from './python.mjs';
 import { GraphBuilder, validateAndReconcile } from './schema.mjs';
 import { detectWorkspace } from './detectors/workspace.mjs';
@@ -16,6 +16,16 @@ import { detectTesting } from './detectors/testing.mjs';
 
 const SOURCE_EXT = /\.(?:[cm]?[jt]sx?|py)$/i;
 const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
+const compareStrings = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function sortGraphDeterministically(graph) {
+  graph.nodes.sort((a, b) => compareStrings(a.id, b.id));
+  graph.edges.sort((a, b) => (
+    compareStrings(a.source, b.source) ||
+    compareStrings(a.target, b.target) ||
+    compareStrings(a.label, b.label)
+  ));
+}
 
 const DETECTORS = [
   ['workspace', detectWorkspace],
@@ -60,9 +70,52 @@ export async function analyze(files, previous, onStructure) {
     else js[file] = text;
   }
 
-  if (Object.keys(js).length) {
-    resolveTypeScript(js, graph, previous, configs);
-    addFrameworks(js, graph);
+  const jsFiles = Object.keys(js).sort();
+  if (jsFiles.length) {
+    const configFiles = Object.keys(configs).sort();
+    const jsKey = sha256(JSON.stringify({
+      v: analyze.pipelineVersion,
+      js: jsFiles.map(file => [file, graph.files[file]]),
+      configs: configFiles.map(file => [file, sha256(configs[file])]),
+    }));
+
+    const canReuseJs = (
+      previous?.pipelineVersion === analyze.pipelineVersion &&
+      previous._jsKey === jsKey &&
+      previous._jsSnapshot?.program
+    );
+
+    if (canReuseJs) {
+      const snap = previous._jsSnapshot;
+      attachProgram(graph, snap.program);
+      if (snap.nodes.length) graph.nodes.push(...structuredClone(snap.nodes));
+      if (snap.edges.length) graph.edges.push(...structuredClone(snap.edges));
+      if (snap.unresolved.length) graph.unresolved.push(...structuredClone(snap.unresolved));
+      if (snap.diagnostics.length) graph.diagnostics.push(...structuredClone(snap.diagnostics));
+      if (snap.configKey !== undefined) {
+        Object.defineProperty(graph, '_configKey', { value: snap.configKey });
+      }
+      Object.defineProperty(graph, '_jsKey', { value: jsKey });
+      Object.defineProperty(graph, '_jsSnapshot', { value: snap });
+    } else {
+      const beforeNodeIds = new Set(graph.nodes.map(n => n.id));
+      const beforeEdgeKeys = new Set(graph.edges.map(e => JSON.stringify(e)));
+      const beforeDiagLen = graph.diagnostics.length;
+
+      resolveTypeScript(js, graph, previous, configs);
+      addFrameworks(js, graph);
+
+      const jsSnapshot = {
+        nodes: structuredClone(graph.nodes.filter(n => !beforeNodeIds.has(n.id))),
+        edges: structuredClone(graph.edges.filter(e => !beforeEdgeKeys.has(JSON.stringify(e)))),
+        unresolved: structuredClone(graph.unresolved),
+        diagnostics: structuredClone(graph.diagnostics.slice(beforeDiagLen)),
+        configKey: graph._configKey,
+        program: programFor(graph),
+      };
+      Object.defineProperty(graph, '_jsKey', { value: jsKey });
+      Object.defineProperty(graph, '_jsSnapshot', { value: jsSnapshot });
+    }
   }
 
   if (Object.keys(py).length) {
@@ -73,17 +126,19 @@ export async function analyze(files, previous, onStructure) {
     if (!python.diagnostics.length) Object.defineProperty(graph, '_python', { value: python });
     if (python.meta) Object.defineProperty(graph, '_pythonMeta', { value: python.meta });
     const nodes = new Map(graph.nodes.map(node => [node.id, node]));
-    for (const node of python.nodes) nodes.set(node.id, node);
+    for (const node of python.nodes) nodes.set(node.id, structuredClone(node));
     graph.nodes = [...nodes.values()];
-    graph.edges = graph.edges.concat(python.edges);
-    graph.unresolved = graph.unresolved.concat(python.unresolved);
-    graph.diagnostics = graph.diagnostics.concat(python.diagnostics);
+    graph.edges = graph.edges.concat(structuredClone(python.edges));
+    graph.unresolved = graph.unresolved.concat(structuredClone(python.unresolved));
+    graph.diagnostics = graph.diagnostics.concat(structuredClone(python.diagnostics));
   }
 
   // Record content hashes for non-source manifests/configs/docs so incremental sync stays accurate.
   for (const [file, content] of Object.entries(allFiles)) {
     if (!Object.hasOwn(graph.files, file)) graph.files[file] = sha256(content);
   }
+
+  sortGraphDeterministically(graph);
 
   // Run modular architectural detectors using a single shared GraphBuilder.
   const builder = new GraphBuilder(graph);
@@ -99,6 +154,7 @@ export async function analyze(files, previous, onStructure) {
   graph.detectors = detectorSummary;
 
   validateAndReconcile(graph);
+  sortGraphDeterministically(graph);
   graph.phase = 'complete';
   graph.pipelineVersion = analyze.pipelineVersion;
   return graph;
