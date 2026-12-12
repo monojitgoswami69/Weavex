@@ -13,6 +13,17 @@
     "test": "node --test"
   },
   "dependencies": {
-    "typescript": "5.9.3"
+    "pyright": "1.1.414",
+    "tree-sitter-wasms": "0.1.13",
+    "typescript": "5.9.3",
+    "web-tree-sitter": "0.25.10"
+  },
+  "files": [
+    "src/**/*.mjs",
+    "src/**/*.py"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/monojitgoswami69/Weavex.git"
   }
 }
