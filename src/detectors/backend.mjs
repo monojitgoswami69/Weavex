@@ -1084,11 +1084,11 @@ function detectPythonBackend(input, graph, builder, counts) {
   for (const file of pyFiles) {
     const m = metaByFile[file];
     const fnMap = new Map();
-    for (const fn of m.functions ?? []) fnMap.set(fn.name, fn);
+    for (const fn of m.functions ?? []) if (!fn.scope) fnMap.set(fn.name, fn);
     fnIndex.set(file, fnMap);
 
     const clsMap = new Map();
-    for (const cls of m.classes ?? []) clsMap.set(cls.name, cls);
+    for (const cls of m.classes ?? []) if (!cls.scope) clsMap.set(cls.name, cls);
     clsIndex.set(file, clsMap);
 
     const impMap = new Map();
@@ -1107,14 +1107,34 @@ function detectPythonBackend(input, graph, builder, counts) {
     importsByFile.set(file, impMap);
   }
 
-  // Resolve a dotted Python symbol like `views.user_detail`, `UserView.as_view`, or `home`
-  const resolvePySymbol = (fromFile, expr) => {
-    if (!expr || typeof expr !== 'string') return null;
+  const viewBindings = new Map();
+  for (const file of pyFiles) {
+    for (const assign of metaByFile[file].assignments ?? []) {
+      if (assign.target && assign.callName) viewBindings.set(`${file}\0${assign.target}`, assign.callName);
+    }
+  }
+
+  // Resolve local and re-exported Python symbols, including aliases of as_view() callables.
+  const resolvePySymbol = (fromFile, expr, seen = new Set()) => {
+    if (!expr || typeof expr !== 'string' || seen.size >= 64 || seen.has(`${fromFile}\0${expr}`)) return null;
+    seen.add(`${fromFile}\0${expr}`);
     const cleanExpr = expr.replace(/\.as_view$/, '');
     const parts = cleanExpr.split('.');
     const head = parts[0];
 
-    // Local function or class in same file
+    const aliases = metaByFile[fromFile]?.callableAliases;
+    if (parts.length === 1 && aliases && Object.hasOwn(aliases, head)) {
+      return resolvePySymbol(fromFile, aliases[head], seen);
+    }
+    const binding = viewBindings.get(`${fromFile}\0${head}`);
+    if (binding && parts.length <= 2) {
+      if (binding.endsWith('.as_view')) return resolvePySymbol(fromFile, binding, seen);
+      // A constructed object can handle a request through __call__ or a bound method.
+      const instance = resolvePySymbol(fromFile, binding, seen);
+      const methodName = parts[1] ?? '__call__';
+      return resolveInstanceMethod(instance, methodName, seen);
+    }
+
     if (parts.length === 1) {
       const fn = fnIndex.get(fromFile)?.get(head);
       if (fn) return { file: fromFile, nodeId: fn.id, kind: 'function', meta: fn };
@@ -1122,23 +1142,69 @@ function detectPythonBackend(input, graph, builder, counts) {
       if (cls) return { file: fromFile, nodeId: cls.id, kind: 'class', meta: cls };
     }
 
-    // Imported symbol or module
     const imp = importsByFile.get(fromFile)?.get(head);
-    if (imp) {
-      if (imp.symbolName === '*' && parts.length >= 2) {
-        const sym = parts[1];
-        const fn = fnIndex.get(imp.targetFile)?.get(sym);
-        if (fn) return { file: imp.targetFile, nodeId: fn.id, kind: 'function', meta: fn };
-        const cls = clsIndex.get(imp.targetFile)?.get(sym);
-        if (cls) return { file: imp.targetFile, nodeId: cls.id, kind: 'class', meta: cls };
-      } else if (parts.length === 1) {
-        const fn = fnIndex.get(imp.targetFile)?.get(imp.symbolName);
-        if (fn) return { file: imp.targetFile, nodeId: fn.id, kind: 'function', meta: fn };
-        const cls = clsIndex.get(imp.targetFile)?.get(imp.symbolName);
-        if (cls) return { file: imp.targetFile, nodeId: cls.id, kind: 'class', meta: cls };
-      }
+    if (!imp) return null;
+    if (imp.symbolName === '*' && parts.length >= 2) {
+      return resolvePySymbol(imp.targetFile, parts.slice(1).join('.'), seen);
+    }
+    if (parts.length === 1) return resolvePySymbol(imp.targetFile, imp.symbolName, seen);
+    return null;
+  };
+
+  // Follow unambiguous inheritance only. Multiple bases can require Python's
+  // runtime method resolution order and should not be guessed.
+  function resolveInstanceMethod(instance, name, seen = new Set()) {
+    while (instance?.kind === 'class') {
+      const method = instance.meta.methods?.find(m => m.name === name);
+      if (method) return { file: instance.file, nodeId: method.id, kind: 'function', meta: method };
+      if (instance.meta.bases?.length !== 1) break;
+      instance = resolvePySymbol(instance.file, instance.meta.bases[0], seen);
     }
     return null;
+  }
+
+  function emitLambda(file, parent, location, framework) {
+    const [line, column, endLine] = location;
+    const id = `function:${file}:<lambda>@${line}:${column}`;
+    builder.addNode({ id, name: '<lambda>', type: 'function', file, line, endLine,
+      metadata: { framework, anonymous: true } });
+    builder.addEdge({ source: parent, target: id, label: 'contains', provenance: 'EXTRACTED',
+      detector: 'backend', file, line });
+    return id;
+  }
+
+  // Flask registrations may refer to a method as ``self.index`` or to a
+  // function local to the factory that calls add_url_rule. Resolve those
+  // names relative to the call's lexical scope before falling back to module
+  // level/import resolution.
+  const resolveFlaskHandler = (file, expr, scope = '') => {
+    if (!expr || typeof expr !== 'string') return null;
+    const cleanExpr = expr.replace(/\.as_view$/, '');
+    const parts = cleanExpr.split('.');
+    const name = parts.at(-1);
+    const scopes = scope ? scope.split('.') : [];
+    const { functions = [], classes = [] } = metaByFile[file];
+    if (parts.length === 2 && parts[0] === 'self') {
+      while (scopes.length) {
+        const classId = `class:${file}:${scopes.join('.')}`;
+        const owner = classes.find(cls => cls.id === classId);
+        if (owner) {
+          const method = owner.methods?.find(fn => fn.name === name);
+          return method ? { file, nodeId: method.id, kind: 'function', meta: method } : null;
+        }
+        scopes.pop();
+      }
+      return null;
+    }
+    // Never bind module.handler to an unrelated nested function named handler.
+    while (parts.length === 1 && scopes.length) {
+      const parent = scopes.join('.');
+      const local = functions.find(fn => fn.name === name && fn.scope === parent)
+        ?? classes.find(cls => cls.name === name && cls.scope === parent);
+      if (local) return { file, nodeId: local.id, meta: local };
+      scopes.pop();
+    }
+    return resolvePySymbol(file, cleanExpr);
   };
 
   // Track router/blueprint definitions: key `${file}\0${varName}` -> { file, varName, framework, ownPrefix, mountPrefixes: Set, deps: [] }
@@ -1238,12 +1304,23 @@ function detectPythonBackend(input, graph, builder, counts) {
     const m = metaByFile[file];
     const registrations = [];
     const owners = new Map();
+    const flaskEndpointHandlers = new Map();
+    const flaskAliases = m.flaskAliases ?? [];
     const hasWebFrameworkImport = (m.imports ?? []).some(imp => {
       const top = String(imp.module ?? '').split('.')[0].toLowerCase();
       return WEB_PY_MODULES.has(top);
     });
     const hasWebAssignment = (m.assignments ?? []).some(a =>
       /^(?:FastAPI|APIRouter|Flask|Blueprint|Starlette|Quart|Sanic)$/i.test(String(a.callName ?? '').split('.').at(-1)));
+
+    for (const fn of m.functions ?? []) {
+      for (const dec of fn.decorators ?? []) {
+        const parts = (dec.name ?? '').split('.');
+        if (parts.at(-1)?.toLowerCase() === 'endpoint' && typeof dec.args?.[0] === 'string') {
+          flaskEndpointHandlers.set(`${fn.scope ?? ''}\0${parts[0]}\0${dec.args[0]}`, fn);
+        }
+      }
+    }
 
     for (const fn of m.functions ?? []) {
       for (const dec of fn.decorators ?? []) {
@@ -1292,14 +1369,16 @@ function detectPythonBackend(input, graph, builder, counts) {
           : [''];
 
         const framework = routerInfo?.framework === 'flask-app' ? 'flask' : (routerInfo?.framework ?? (decMethod === 'route' ? 'flask' : 'fastapi'));
+        const subdomain = framework === 'flask' && typeof dec.kwargs?.subdomain === 'string' ? dec.kwargs.subdomain : '';
         for (const basePrefix of basePrefixes) {
           const fullPath = joinRoutePaths(basePrefix, rawPath);
           for (const method of methods) {
-            const baseRouteId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
+            const pathRouteId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
+            const baseRouteId = subdomain ? `${pathRouteId}:subdomain:${encodeURIComponent(subdomain)}` : pathRouteId;
             const owner = fn.scope ? `${fn.scope}.${receiver}` : receiver;
             if (!owners.has(baseRouteId)) owners.set(baseRouteId, new Set());
             owners.get(baseRouteId).add(owner);
-            registrations.push({ baseRouteId, owner, method, fullPath, fn, framework });
+            registrations.push({ baseRouteId, owner, method, fullPath, fn, framework, subdomain });
           }
         }
       }
@@ -1326,30 +1405,50 @@ function detectPythonBackend(input, graph, builder, counts) {
 
     // Flask add_url_rule('/path', view_func=handler, methods=['GET'])
     for (const call of m.calls ?? []) {
-      if (call.method === 'add_url_rule' && typeof call.args?.[0] === 'string') {
+      if (call.method === 'add_url_rule' && (hasWebFrameworkImport || hasWebAssignment) && typeof call.args?.[0] === 'string') {
         const fullPath = normalizeRoutePath(call.args[0]);
-        const viewExpr = call.kwargs?.view_func ?? call.args?.[2];
+        const viewExpr = call.viewClass ?? call.kwargs?.view_func ?? call.args?.[2];
+        // Flask expects an iterable of method names. A string is a runtime
+        // error (and should not create one route per character).
+        if (typeof call.kwargs?.methods === 'string') continue;
         const methods = Array.isArray(call.kwargs?.methods)
           ? call.kwargs.methods.filter(x => typeof x === 'string').map(x => x.toUpperCase())
           : ['GET'];
         const receiver = call.receiver ?? 'app';
         const owner = call.scope ? `${call.scope}.${receiver}` : receiver;
-        const name = typeof viewExpr === 'string' ? viewExpr.replace(/\.as_view$/, '') : undefined;
-        const qualified = call.scope ? `${call.scope}.${name}` : name;
-        const local = name && (m.functions?.find(f => f.id === `function:${file}:${qualified}`)
-          ?? m.classes?.find(c => c.id === `class:${file}:${qualified}`));
-        const id = local?.id ?? resolvePySymbol(file, viewExpr)?.nodeId;
+        const endpoint = typeof call.kwargs?.endpoint === 'string' ? call.kwargs.endpoint : call.args?.[1];
+        const endpointHandler = !call.hasView && typeof endpoint === 'string' ? flaskEndpointHandlers.get(`${call.scope ?? ''}\0${receiver}\0${endpoint}`) : null;
+        let handlerExpr = viewExpr;
+        if (typeof viewExpr === 'string' && /^[A-Za-z_]\w*$/.test(viewExpr)) {
+          const scopeParts = (call.scope ?? '').split('.').filter(Boolean);
+          let alias;
+          while (!alias) {
+            alias = flaskAliases.find(item => item.target === viewExpr && item.line <= call.line && item.scope === scopeParts.join('.'));
+            if (!scopeParts.length) break;
+            scopeParts.pop();
+          }
+          if (alias) {
+            const override = flaskAliases.find(item => item.target === `${viewExpr}.view_class` && item.scope === alias.scope && item.line <= call.line);
+            handlerExpr = override?.expr ?? alias.expr;
+          }
+        }
+        const handler = typeof handlerExpr === 'string' ? resolveFlaskHandler(file, handlerExpr, call.scope ?? '') : null;
+        let id = handler?.nodeId ?? endpointHandler?.id;
+        if (call.viewLambda) id = emitLambda(file, call.scopeId, call.viewLambda, 'flask');
+        const subdomain = typeof call.kwargs?.subdomain === 'string' ? call.kwargs.subdomain : '';
         for (const method of methods) {
-          const baseRouteId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
+          const pathRouteId = `route:${file}:${method}:${encodeURIComponent(fullPath)}`;
+          const baseRouteId = subdomain ? `${pathRouteId}:subdomain:${encodeURIComponent(subdomain)}` : pathRouteId;
           if (!owners.has(baseRouteId)) owners.set(baseRouteId, new Set());
           owners.get(baseRouteId).add(owner);
           registrations.push({ baseRouteId, owner, method, fullPath, framework: 'flask',
-            fn: { id, name, line: call.line } });
+            fn: { id, name: handler?.meta?.name ?? endpointHandler?.name, line: call.line }, subdomain,
+            endpointOnly: !call.hasView && !id && typeof endpoint === 'string' });
         }
       }
     }
 
-    for (const { baseRouteId, owner, method, fullPath, fn, framework } of registrations) {
+    for (const { baseRouteId, owner, method, fullPath, fn, framework, subdomain, endpointOnly } of registrations) {
       const routeId = owners.get(baseRouteId).size > 1
         ? `${baseRouteId}:${encodeURIComponent(owner)}` : baseRouteId;
       builder.addNode({
@@ -1361,7 +1460,7 @@ function detectPythonBackend(input, graph, builder, counts) {
         endLine: fn.endLine ?? fn.line,
         method,
         path: fullPath,
-        metadata: { framework, owner, params: extractRouteParams(fullPath), handler: fn.name },
+        metadata: { framework, owner, params: extractRouteParams(fullPath), ...(fn.name ? { handler: fn.name } : {}), ...(subdomain ? { subdomain } : {}), ...(endpointOnly ? { endpointOnly: true } : {}) },
       });
       builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: fn.line });
       if (fn.id) builder.addEdge({ source: routeId, target: fn.id, label: 'handles', provenance: 'RESOLVED', detector: 'backend', file, line: fn.line });
@@ -1386,6 +1485,36 @@ function detectPythonBackend(input, graph, builder, counts) {
     if (!moduleStr || typeof moduleStr !== 'string') return null;
     const modPath = moduleStr.replace(/\./g, '/');
     return [`${modPath}.py`, `${modPath}/__init__.py`].find(c => Object.hasOwn(input, c)) ?? null;
+  };
+
+  const resolveDjangoMountFile = (file, expr) => {
+    if (!expr || typeof expr !== 'string') return null;
+    const imp = importsByFile.get(file)?.get(expr.split('.')[0]);
+    return imp?.targetFile ?? null;
+  };
+
+  const emitDjangoMount = (file, prefix, pat, expr, targetFile = null) => {
+    const target = targetFile ? `file:${targetFile}` : `router:${file}:django-mount:${pat.line}:${encodeURIComponent(prefix)}`;
+    if (!targetFile) {
+      builder.addNode({
+        id: target,
+        name: expr || 'Django URL mount',
+        type: 'router',
+        file,
+        line: pat.line,
+        metadata: { framework: 'django', prefix, mount: expr || null, target: pat.include ?? null },
+      });
+    }
+    builder.addEdge({
+      source: `file:${file}`,
+      target,
+      label: 'mounts',
+      provenance: targetFile ? 'RESOLVED' : 'EXTRACTED',
+      detector: 'backend',
+      file,
+      line: pat.line,
+      metadata: { prefix, namespace: pat.namespace ?? null, framework: 'django', ...(expr ? { mount: expr } : {}) },
+    });
   };
 
   const emitDrfViewSetRoutes = (file, prefix, reg) => {
@@ -1421,18 +1550,15 @@ function detectPythonBackend(input, graph, builder, counts) {
     }
   };
 
-  const walkDjangoUrls = (file, prefix, visitedFiles) => {
-    if (visitedFiles.has(file)) return;
-    visitedFiles.add(file);
-    const patterns = urlPatternsByFile.get(file) ?? [];
+  function walkDjangoPatterns(file, prefix, patterns, visitedFiles) {
     for (const pat of patterns) {
       const rawRoute = typeof pat.route === 'string'
         ? pat.route.replace(/^\^/, '').replace(/\$$/, '')
         : '';
       const fullPath = joinRoutePaths(prefix, rawRoute);
 
-      if (pat.include) {
-        if (pat.include.endsWith('.urls')) {
+      if (pat.include || pat.includeInline) {
+        if (pat.include?.endsWith('.urls')) {
           const routerName = pat.include.slice(0, -'.urls'.length);
           const regs = drfRouters.get(`${file}\0${routerName}`);
           if (regs) {
@@ -1440,20 +1566,10 @@ function detectPythonBackend(input, graph, builder, counts) {
             continue;
           }
         }
-        const targetFile = resolveDjangoUrlFile(pat.include);
-        if (targetFile) {
-          builder.addEdge({
-            source: `file:${file}`,
-            target: `file:${targetFile}`,
-            label: 'mounts',
-            provenance: 'RESOLVED',
-            detector: 'backend',
-            file,
-            line: pat.line,
-            metadata: { prefix: fullPath, namespace: pat.namespace ?? null, framework: 'django' },
-          });
-          walkDjangoUrls(targetFile, fullPath, visitedFiles);
-        }
+        const targetFile = pat.include ? resolveDjangoUrlFile(pat.include) : null;
+        emitDjangoMount(file, fullPath, pat, pat.include ?? null, targetFile);
+        if (targetFile) walkDjangoUrls(targetFile, fullPath, visitedFiles);
+        if (Array.isArray(pat.includePatterns)) walkDjangoPatterns(file, fullPath, pat.includePatterns, visitedFiles);
         continue;
       }
 
@@ -1465,6 +1581,13 @@ function detectPythonBackend(input, graph, builder, counts) {
           for (const reg of regs) emitDrfViewSetRoutes(file, fullPath, reg);
           continue;
         }
+      }
+
+      // Django admin site URLs are mounted router collections, not leaf routes.
+      const mountExpr = pat.mount ?? (pat.view?.endsWith('.urls') ? pat.view : null);
+      if (mountExpr) {
+        emitDjangoMount(file, fullPath, pat, mountExpr, resolveDjangoMountFile(file, mountExpr));
+        continue;
       }
 
       const routeId = `route:${file}:ALL:${encodeURIComponent(fullPath)}`;
@@ -1481,7 +1604,18 @@ function detectPythonBackend(input, graph, builder, counts) {
       builder.addEdge({ source: `file:${file}`, target: routeId, label: 'routes', provenance: 'EXTRACTED', detector: 'backend', file, line: pat.line });
       counts.endpoints++;
 
-      const resolved = pat.view ? resolvePySymbol(file, pat.view) : null;
+      let resolved = pat.view ? resolvePySymbol(file, pat.view) : null;
+      if (pat.constructed) resolved = resolveInstanceMethod(resolved, '__call__');
+      if (pat.wrapper) {
+        const [module, member] = pat.wrapper.split('.');
+        const imported = importsByFile.get(file)?.get(module);
+        const factory = viewBindings.get(member && imported
+          ? `${imported.targetFile}\0${member}` : `${file}\0${module}`);
+        if (factory?.split('.').at(-1) !== 'decorator_from_middleware') resolved = null;
+      }
+      if (pat.viewLambda && !pat.wrapper) {
+        resolved = { nodeId: emitLambda(file, `file:${file}`, pat.viewLambda, 'django') };
+      }
       if (resolved) {
         builder.addEdge({
           source: routeId,
@@ -1503,8 +1637,14 @@ function detectPythonBackend(input, graph, builder, counts) {
         });
       }
     }
+  }
+
+  function walkDjangoUrls(file, prefix, visitedFiles) {
+    if (visitedFiles.has(file)) return;
+    visitedFiles.add(file);
+    walkDjangoPatterns(file, prefix, urlPatternsByFile.get(file) ?? [], visitedFiles);
     visitedFiles.delete(file);
-  };
+  }
 
   // Start traversal from top-level urls.py files (files not included by another file)
   const includedFiles = new Set();

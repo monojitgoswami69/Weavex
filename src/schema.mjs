@@ -277,6 +277,19 @@ export function mergeEdge(existing, incoming) {
     winner.metadata = { ...(existing.metadata ?? {}), ...(incoming.metadata ?? {}) };
   }
 
+  // The graph stores one edge per source, target and label. Preserve every
+  // URL prefix when an application mounts the same URL module more than once.
+  if (existing.label === 'mounts' && existing.metadata?.prefix != null && incoming.metadata?.prefix != null) {
+    const prefixes = new Set([
+      ...(existing.metadata.prefixes ?? [existing.metadata.prefix]),
+      ...(incoming.metadata.prefixes ?? [incoming.metadata.prefix]),
+    ]);
+    if (prefixes.size > 1) {
+      winner.metadata.prefix = existing.metadata.prefix;
+      winner.metadata.prefixes = [...prefixes];
+    }
+  }
+
   // Merge evidence arrays (cap at 12 distinct locations per logical edge to bound memory)
   const evList = [];
   const seen = new Set();

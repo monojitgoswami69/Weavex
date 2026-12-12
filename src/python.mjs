@@ -122,8 +122,19 @@ def extract_url_pattern(n, method):
     out = {'method': method, 'line': n.lineno}
     kw_map = {kw.arg: kw.value for kw in n.keywords if kw.arg}
     route_node = n.args[0] if len(n.args) >= 1 else kw_map.get('route') or kw_map.get('regex')
-    if isinstance(route_node, ast.Constant) and isinstance(route_node.value, str):
-        out['route'] = route_node.value[:512]
+    def route_literal(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Call):
+            fn = dotted_path(node.func) or ''
+            leaf = fn.rsplit('.', 1)[-1]
+            if leaf in ('_', 'gettext', 'gettext_lazy', 'pgettext', 'pgettext_lazy') and node.args:
+                arg = node.args[-1] if leaf.startswith('p') and len(node.args) > 1 else node.args[0]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str): return arg.value
+        return None
+    route_value = route_literal(route_node)
+    if route_value is not None:
+        out['route'] = route_value[:512]
     view_node = n.args[1] if len(n.args) >= 2 else kw_map.get('view')
     if view_node is not None:
         if isinstance(view_node, ast.Call):
@@ -140,17 +151,59 @@ def extract_url_pattern(n, method):
                         inc_target = first.value[:512]
                     else:
                         inc_target = dotted_path(first)
+                    children_source = first if isinstance(first, (ast.Tuple, ast.List)) else inc_arg
+                    if children_source is not None:
+                        children = []
+                        for child in children_source.elts[:200]:
+                            if isinstance(child, ast.Call):
+                                child_name = dotted_path(child.func) or ''
+                                child_method = child_name.rsplit('.', 1)[-1]
+                                if child_method in ('path', 're_path', 'url'):
+                                    children.append(extract_url_pattern(child, child_method))
+                        if children: out['includePatterns'] = children
+                elif isinstance(inc_arg, ast.Starred):
+                    inc_target = dotted_path(inc_arg.value)
                 elif inc_arg is not None:
                     inc_target = dotted_path(inc_arg)
                 if inc_target is not None: out['include'] = inc_target
+                elif isinstance(inc_arg, (ast.Tuple, ast.List)): out['includeInline'] = True
                 ns_node = inc_kw.get('namespace')
                 if isinstance(ns_node, ast.Constant) and isinstance(ns_node.value, str):
                     out['namespace'] = ns_node.value[:256]
-            elif vp and vp.endswith('.as_view'):
-                out['view'] = vp
-                out['viewClass'] = vp[:-len('.as_view')]
-            elif vp:
-                out['view'] = vp
+            else:
+                def find_view_expr(node):
+                    if isinstance(node, ast.Lambda):
+                        return {'viewLambda': [node.lineno, node.col_offset, node.end_lineno]}
+                    if isinstance(node, ast.Call):
+                        call_path = dotted_path(node.func)
+                        if call_path and call_path.endswith('.as_view'):
+                            return {'view': call_path, 'viewClass': call_path[:-len('.as_view')]}
+                        # Only unwrap known decorators or an explicitly verified
+                        # decorator factory. An arbitrary argument isn't a handler.
+                        outer = node.func.func if isinstance(node.func, ast.Call) else node.func
+                        wrapper = dotted_path(outer)
+                        if wrapper and node.args:
+                            inner = find_view_expr(node.args[0])
+                            if inner:
+                                if wrapper.split('.')[-1] in ('login_required', 'permission_required',
+                                        'cache_page', 'csrf_exempt', 'staff_member_required',
+                                        'require_http_methods', 'require_GET', 'require_POST', 'partial'):
+                                    return inner
+                                return {**inner, 'wrapper': wrapper}
+                        if call_path: return {'view': call_path, 'constructed': True}
+                        return None
+                    callable_path = dotted_path(node)
+                    return {'view': callable_path} if callable_path else None
+                resolved_view = find_view_expr(view_node)
+                if resolved_view: out.update(resolved_view)
+        elif isinstance(view_node, ast.Lambda):
+            out['viewLambda'] = [view_node.lineno, view_node.col_offset, view_node.end_lineno]
+        elif isinstance(view_node, (ast.Tuple, ast.List)) and view_node.elts:
+            # Django admin supports URL mounts as (get_urls(), app_name, namespace).
+            first = view_node.elts[0]
+            mount_path = dotted_path(first.func) if isinstance(first, ast.Call) else dotted_path(first)
+            if mount_path and mount_path.endswith('.get_urls'):
+                out['mount'] = mount_path
         else:
             vp = dotted_path(view_node)
             if vp: out['view'] = vp
@@ -174,6 +227,8 @@ def collect_urlpatterns_assignment(stmt, value, is_aug=False):
             if leaf in ('path', 're_path', 'url'):
                 patterns.append(extract_url_pattern(node, leaf))
                 return
+            if leaf == 'include':
+                return
             for ch in ast.iter_child_nodes(node):
                 visit_url_expr(ch)
             return
@@ -191,6 +246,38 @@ def collect_urlpatterns_assignment(stmt, value, is_aug=False):
     if extra_args: entry['args'] = extra_args[:24]
     if patterns: entry['patterns'] = patterns[:200]
     return entry
+
+def callable_bindings(stmts):
+    # Record only statically recognizable aliases and wrappers. In particular,
+    # a call to an arbitrary factory does not imply its first argument handles a URL.
+    imports = {}
+    for stmt in stmts:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module and not stmt.level:
+            for n in stmt.names: imports[n.asname or n.name] = stmt.module + '.' + n.name
+        elif isinstance(stmt, ast.Import):
+            for n in stmt.names: imports[n.asname or n.name] = n.name
+    def unwrap(value, depth=0):
+        if depth > 8: return None
+        if not isinstance(value, ast.Call): return dotted_path(value)
+        if not value.args: return None
+        callee = value.func.func if isinstance(value.func, ast.Call) else value.func
+        name = dotted_path(callee)
+        if not name: return None
+        head, _, tail = name.partition('.')
+        source = imports.get(head, '') + ('.' + tail if tail else '')
+        if source in ('functools.partial', 'functools.update_wrapper',
+                      'django.contrib.auth.decorators.permission_required',
+                      'django.contrib.auth.decorators.login_required'):
+            return unwrap(value.args[0], depth + 1)
+    bindings = {}
+    for stmt in stmts:
+        if not isinstance(stmt, ast.Assign): continue
+        for target in stmt.targets:
+            if not isinstance(target, ast.Name): continue
+            alias = unwrap(stmt.value)
+            if alias: bindings[target.id] = alias
+            else: bindings.pop(target.id, None)
+    return bindings
 
 def collect_module_assignments(stmts, out):
     for stmt in stmts:
@@ -321,6 +408,7 @@ for p in paths:
             scoped_symbols.setdefault('.'.join(scope), {}).setdefault(name, []).append(ident)
             if not scope: local.setdefault(name, []).append(ident)
             cls_entry = {'id': ident, 'name': name, 'line': node.lineno, 'endLine': end_line}
+            if scope: cls_entry['scope'] = '.'.join(scope)
             bases = [b for b in (type_expr(base) for base in node.bases) if b]
             if bases: cls_entry['bases'] = bases
             decs = [d for d in (extract_decorator(dec) for dec in node.decorator_list) if d]
@@ -341,6 +429,8 @@ for p in paths:
     file_assignments = []
     collect_module_assignments(tree.body, file_assignments)
     file_meta = {}
+    aliases = callable_bindings(tree.body)
+    if aliases: file_meta['callableAliases'] = aliases
     if file_classes: file_meta['classes'] = file_classes
     if file_functions: file_meta['functions'] = file_functions
     if file_assignments: file_meta['assignments'] = file_assignments
@@ -430,6 +520,8 @@ for p in paths:
     tree, symbols, methods = data['tree'], data['symbols'], data['methods']
     scope = []; class_stack=[]; owner_stack=[file_ids[p]]; table_stack=[data['table']]
     meta_calls = []
+    flask_aliases = []
+    flask_literals = {}
     def expr_path(n):
         if isinstance(n, ast.Name): return [n.id]
         if isinstance(n, ast.Attribute):
@@ -443,7 +535,24 @@ for p in paths:
         entry = {'scopeId': owner_id, 'method': method, 'line': n.lineno}
         if method == 'add_url_rule' and scope: entry['scope'] = '.'.join(scope)
         if len(callee) > 1: entry['receiver'] = '.'.join(callee[:-1])
-        args = [v for v in (extract_value(a) for a in n.args[:12]) if v is not None]
+        # Keep positional slots for Flask's add_url_rule signature. In
+        # particular, add_url_rule(rule, endpoint, view_func) commonly
+        # leaves endpoint as None, and dropping that placeholder shifts the
+        # handler into the wrong argument position.
+        args = [extract_value(a) for a in n.args[:12]]
+        if method == 'add_url_rule':
+            kw = {k.arg: k.value for k in n.keywords}
+            view = n.args[2] if len(n.args) > 2 else kw.get('view_func')
+            if view is not None and not (isinstance(view, ast.Constant) and view.value is None):
+                entry['hasView'] = True
+            if isinstance(view, ast.Lambda):
+                entry['viewLambda'] = [view.lineno, view.col_offset, view.end_lineno]
+            if isinstance(view, ast.Call) and (dotted_path(view.func) or '').endswith('.as_view'):
+                entry['viewClass'] = dotted_path(view.func)[:-8]
+            if not args and 'rule' in kw: args = [extract_value(kw['rule'])]
+            if args and n.args and isinstance(n.args[0], ast.Name):
+                args[0] = flask_literals.get((owner_id, n.args[0].id))
+        else: args = [v for v in args if v is not None]
         if args: entry['args'] = args
         kwargs = extract_kwargs(n.keywords)
         if kwargs: entry['kwargs'] = kwargs
@@ -505,11 +614,31 @@ for p in paths:
                 except KeyError: pass
                 calls.append({'file': p, 'from': owner, 'callee': callee, 'line': n.lineno, 'character': max(0, getattr(n.func, 'end_col_offset', 1)-len(callee[-1].encode('utf-8'))), 'name': callee[-1], 'class': class_stack[-1] if class_stack else None, 'scope': '.'.join(scope), 'symbol': symbol})
                 record_meta_call(n, owner, callee, force=in_urlpatterns)
+        if isinstance(n, (ast.Assign, ast.AnnAssign)):
+            value = n.value
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    key = (owner_stack[-1], target.id)
+                    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                        flask_literals[key] = value.value[:512]
+                    else: flask_literals.pop(key, None)
+                if isinstance(target, ast.Name) and isinstance(value, ast.Call):
+                    call_name = dotted_path(value.func)
+                    if call_name and call_name.endswith('.as_view'):
+                        flask_aliases.append({'target': target.id, 'expr': call_name[:-len('.as_view')], 'scope': '.'.join(scope), 'line': n.lineno})
+                elif isinstance(target, ast.Attribute) and target.attr == 'view_class':
+                    target_name = dotted_path(target)
+                    value_name = dotted_path(value)
+                    if target_name and value_name:
+                        flask_aliases.append({'target': target_name, 'expr': value_name, 'scope': '.'.join(scope), 'line': n.lineno})
         child_urlpatterns = in_urlpatterns or is_urlpatterns_stmt(n)
         for ch in ast.iter_child_nodes(n): walk(ch, child_urlpatterns)
     walk(tree)
     if meta_calls:
         meta.setdefault(p, {})['calls'] = meta_calls
+    if flask_aliases:
+        meta.setdefault(p, {})['flaskAliases'] = flask_aliases
 
 # Resolve local functions, class methods, imported functions, and imported classes.
 for c in calls:
