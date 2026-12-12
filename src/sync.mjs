@@ -4,7 +4,7 @@ import { lstatSync, readFileSync, watch as watchFs } from 'node:fs';
 import path from 'node:path';
 
 const cached = new Map();
-const SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']);
+const SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.py']);
 const SKIP_DIRS = new Set([
   '.git', '.weavex', 'node_modules', 'vendor', 'dist', 'build', 'coverage',
   '.next', '.turbo', '.output', 'out', 'generated', '__generated__',
@@ -93,15 +93,15 @@ function loadPrevious(store, revision) {
   }
 }
 
-/** Analyze the current tracked and non-ignored untracked JS/TS worktree. */
-export function sync(root, store, analyze) {
+/** Analyze the current tracked and non-ignored untracked worktree. */
+export async function sync(root, store, analyze, onStructure) {
   const absRoot = path.resolve(root);
   const head = headRevision(absRoot);
   const files = readWorkingFiles(absRoot);
   const key = fingerprint(head, files);
   const prior = cached.get(absRoot);
   if (prior?.key === key) return prior.graph;
-  const graph = analyze(files, loadPrevious(store, 'WORKTREE'));
+  const graph = await analyze(files, prior?.graph ?? store.load('WORKTREE'), onStructure);
   store.save('WORKTREE', graph);
   cached.set(absRoot, { key, graph });
   return graph;
@@ -137,31 +137,36 @@ function treeFiles(root, revision) {
 }
 
 /** Watch the worktree and HEAD. Changes are debounced and idle snapshots are skipped. */
-export function watch(root, store, analyze, onUpdate) {
+export async function watch(root, store, analyze, onUpdate) {
   const absRoot = path.resolve(root);
   let closed = false;
-  let busy = false;
+  let running;
+  let pending = false;
   let timer;
   const notify = (graph) => {
-    try {
-      onUpdate(graph);
-    } catch {
-      // A consumer callback must not stop filesystem observation.
-    }
+    if (!closed) onUpdate(graph);
   };
   const refresh = () => {
-    if (closed || busy) return;
-    busy = true;
-    try {
-      const before = cached.get(absRoot)?.key;
-      const graph = sync(absRoot, store, analyze);
-      const after = cached.get(absRoot)?.key;
-      if (after !== before) notify(graph);
-    } finally {
-      busy = false;
+    if (closed) return;
+    if (running) {
+      pending = true;
+      return;
     }
+    const before = cached.get(absRoot)?.key;
+    running = sync(absRoot, store, analyze, notify)
+      .then(graph => {
+        if (cached.get(absRoot)?.key !== before) notify(graph);
+      })
+      .catch(error => console.error('weavex: refresh failed:', error.message))
+      .finally(() => {
+        running = undefined;
+        if (pending && !closed) {
+          pending = false;
+          refresh();
+        }
+      });
   };
-  notify(sync(absRoot, store, analyze));
+  notify(await sync(absRoot, store, analyze, notify));
   const schedule = (filename) => {
     if (closed || ignoredWatchPath(filename)) return;
     clearTimeout(timer);
@@ -195,11 +200,12 @@ export function watch(root, store, analyze, onUpdate) {
     clearInterval(gitPoller);
     clearInterval(fallbackPoller);
     fsWatcher?.close();
+    return running;
   };
 }
 
 /** Save analyzed snapshots for the newest commits and return their revision IDs. */
-export function history(root, store, analyze, limit = 20) {
+export async function history(root, store, analyze, limit = 20) {
   const absRoot = path.resolve(root);
   const count = Math.max(0, Math.floor(Number(limit) || 0));
   if (!count) return [];
@@ -219,8 +225,8 @@ export function history(root, store, analyze, limit = 20) {
   let previous;
   for (const revision of revisions.slice().reverse()) {
     let graph = existing.has(revision) ? loadPrevious(store, revision) : undefined;
-    if (!graph) {
-      graph = analyze(treeFiles(absRoot, revision), previous);
+    if (!graph || graph.pipelineVersion !== analyze.pipelineVersion) {
+      graph = await analyze(treeFiles(absRoot, revision), previous);
       store.save(revision, graph);
     }
     previous = graph;

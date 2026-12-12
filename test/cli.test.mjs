@@ -18,8 +18,8 @@ test('CLI initializes, reports status, syncs, queries impact and saves history',
   writeFileSync(join(root, 'app.js'), 'function target() {}\nfunction caller() { target(); }\n');
 
   assert.match(run(root, 'init', root), /Initialized Weavex/);
-  assert.match(run(root, 'status', root), /3 nodes, 1 edges in WORKTREE/);
-  assert.match(run(root, 'sync', root), /Indexed 3 nodes and 1 edges/);
+  assert.match(run(root, 'status', root), /3 nodes, 3 edges in WORKTREE/);
+  assert.match(run(root, 'sync', root), /Indexed 3 nodes and 3 edges/);
   assert.match(run(root, 'impact', 'target'), /caller \(app\.js:2\)/);
 
   execFileSync('git', ['add', 'app.js'], { cwd: root });

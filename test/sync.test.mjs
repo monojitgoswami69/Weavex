@@ -34,7 +34,7 @@ function repository() {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test('sync analyzes eligible worktree files and skips idle reanalysis', () => {
+test('sync analyzes eligible worktree files and skips idle reanalysis', async () => {
   const repo = repository();
   try {
     writeFileSync(path.join(repo.root, 'main.ts'), 'export const value = 1;');
@@ -48,15 +48,15 @@ test('sync analyzes eligible worktree files and skips idle reanalysis', () => {
     writeFileSync(outside, 'linked');
     symlinkSync(outside, path.join(repo.root, 'linked.ts'));
 
-    const first = sync(repo.root, repo.store, repo.analyze);
+    const first = await sync(repo.root, repo.store, repo.analyze);
     assert.deepEqual(first.nodes, ['main.ts']);
     assert.equal(repo.analyzeCalls.length, 1);
     assert.equal(repo.store.load('WORKTREE'), first);
-    assert.equal(sync(repo.root, repo.store, repo.analyze), first);
+    assert.equal(await sync(repo.root, repo.store, repo.analyze), first);
     assert.equal(repo.analyzeCalls.length, 1);
 
     writeFileSync(path.join(repo.root, 'main.ts'), 'export const value = 2;');
-    const second = sync(repo.root, repo.store, repo.analyze);
+    const second = await sync(repo.root, repo.store, repo.analyze);
     assert.notEqual(second, first);
     assert.equal(repo.analyzeCalls.length, 2);
     assert.equal(repo.analyzeCalls[1].previous, first);
@@ -66,15 +66,15 @@ test('sync analyzes eligible worktree files and skips idle reanalysis', () => {
   }
 });
 
-test('sync detects HEAD changes and includes untracked source files', () => {
+test('sync detects HEAD changes and includes untracked source files', async () => {
   const repo = repository();
   try {
     writeFileSync(path.join(repo.root, 'one.js'), 'const one = 1;');
     const firstCommit = repo.commit('first');
-    const first = sync(repo.root, repo.store, repo.analyze);
+    const first = await sync(repo.root, repo.store, repo.analyze);
     writeFileSync(path.join(repo.root, 'two.tsx'), 'export default 2;');
     repo.commit('second');
-    const second = sync(repo.root, repo.store, repo.analyze);
+    const second = await sync(repo.root, repo.store, repo.analyze);
     assert.deepEqual(second.nodes, ['one.js', 'two.tsx']);
     assert.notEqual(second, first);
     assert.notEqual(firstCommit, execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo.root, encoding: 'utf8' }).trim());
@@ -83,23 +83,23 @@ test('sync detects HEAD changes and includes untracked source files', () => {
   }
 });
 
-test('history saves commit snapshots in chronological analysis order', () => {
+test('history saves commit snapshots in chronological analysis order', async () => {
   const repo = repository();
   try {
     writeFileSync(path.join(repo.root, 'app.jsx'), 'const version = 1;');
     const first = repo.commit('first');
     writeFileSync(path.join(repo.root, 'app.jsx'), 'const version = 2;');
     const second = repo.commit('second');
-    const revisions = history(repo.root, repo.store, repo.analyze, 2);
+    const revisions = await history(repo.root, repo.store, repo.analyze, 2);
     assert.deepEqual(revisions, [second, first]);
     assert.ok(repo.store.load(first));
     assert.ok(repo.store.load(second));
     assert.deepEqual(repo.analyzeCalls.map((call) => call.files['app.jsx']), ['const version = 1;', 'const version = 2;']);
     assert.equal(repo.analyzeCalls[1].previous, repo.store.load(first));
     const calls = repo.analyzeCalls.length;
-    assert.deepEqual(history(repo.root, repo.store, repo.analyze, 2), [second, first]);
+    assert.deepEqual(await history(repo.root, repo.store, repo.analyze, 2), [second, first]);
     assert.equal(repo.analyzeCalls.length, calls);
-    assert.deepEqual(history(repo.root, repo.store, repo.analyze, 0), []);
+    assert.deepEqual(await history(repo.root, repo.store, repo.analyze, 0), []);
   } finally {
     rmSync(repo.root, { recursive: true, force: true });
   }
@@ -111,7 +111,7 @@ test('watch publishes the initial graph and a later worktree update', async () =
   try {
     writeFileSync(path.join(repo.root, 'watch.ts'), 'export const count = 0;');
     const updates = [];
-    stop = watch(repo.root, repo.store, repo.analyze, (graph) => updates.push(graph));
+    stop = await watch(repo.root, repo.store, repo.analyze, (graph) => updates.push(graph));
     assert.equal(updates.length, 1);
     writeFileSync(path.join(repo.root, 'watch.ts'), 'export const count = 1;');
     const deadline = Date.now() + 7000;

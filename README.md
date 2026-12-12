@@ -1,10 +1,19 @@
 # Weavex
 
-Weavex builds a small, local graph of JavaScript and TypeScript code and saves snapshots alongside a Git repository. This is an early milestone: the graph is useful for browsing direct calls and asking which functions call a symbol, but it is not a complete program analysis.
+Weavex indexes JavaScript, TypeScript and Python in a local Git working tree. Trace callers, watch edits and pulls, or query a saved commit without checking it out.
 
 ## Install
 
-Requires Node.js 22.13 or newer and Git. Clone Weavex, install its dependencies, and link the CLI:
+Use Node.js 22.13 or newer and Git. Install directly from GitHub with npm.
+
+```sh
+npm install --global git+https://github.com/monojitgoswami69/Weavex.git
+weavex --help
+```
+
+npm installs the command and its parser dependencies. Python semantic analysis also needs Python 3 on PATH (`python3` or `python`). Tree-sitter can still extract Python structure without it.
+
+For development from a checkout, run these commands instead.
 
 ```sh
 git clone https://github.com/monojitgoswami69/Weavex.git
@@ -25,10 +34,10 @@ weavex init
 ## Commands
 
 ```text
-weavex init [directory]
+weavex init [directory] [--enrich]
 weavex status [directory]
-weavex sync [directory]
-weavex watch [directory]
+weavex sync [directory] [--enrich]
+weavex watch [directory] [--enrich]
 weavex history [limit] [directory]
 weavex impact <symbol> [--revision SHA]
 ```
@@ -49,11 +58,19 @@ weavex watch
 
 `sync` refreshes the current working tree snapshot. `watch` keeps it refreshed as files and Git state change; stop it with Ctrl-C. `history` analyzes and stores snapshots for recent commits, printing their full Git revision IDs. Those commit snapshots are separate from `WORKTREE`; `impact --revision SHA` queries a stored commit snapshot, while the default queries the latest synced working tree. `status` reports whether Weavex is initialized, the number of stored revisions, and the current working tree graph size.
 
-## What the graph covers
+## How analysis works
 
-The analyzer parses `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts` files with the TypeScript compiler API. It records files, named functions and classes, relative imports that resolve inside the repository, and statically recognizable local and imported function calls. Named, default, namespace, and aliased imports are handled for direct call links. Relative imports are resolved using source extensions and `index` files.
+Tree-sitter extracts declarations, containment and imports. The watcher reports this preliminary pass before the semantic pass finishes. It reuses unchanged file facts and keeps a bounded in-memory cache of editable syntax trees. Weavex still scans working files and resolves the project graph on refresh.
 
-This is syntax-based analysis, not type checking. It does not resolve external packages, arbitrary dynamic imports, computed call targets, or every re-export and alias pattern. A call is linked only when the target can be identified without ambiguity. Files under common dependency, build, generated, and output directories are skipped; Git-ignored files are excluded. Tracked files and non-ignored untracked files are considered.
+The TypeScript checker resolves JavaScript and TypeScript calls against the supplied project sources. Python uses isolated AST and symbol table analysis, with Pyright definition queries for typed method calls. Pyright uses a temporary copy of Python sources which Weavex removes after analysis. The CLI recognizes selected Express and Next.js routes and FastAPI and Flask decorators. Dynamic dispatch, external packages and framework conventions can leave unresolved references.
+
+Edges record whether a relationship was extracted from syntax, resolved to a declaration or inferred by a rule. Missing targets are excluded from traversal. Use `weavex status` to see unresolved counts and diagnostics.
+
+## Optional summaries
+
+Set `WEAVEX_AI_URL` to the full URL of an OpenAI-compatible chat completions endpoint and `WEAVEX_AI_MODEL` to its model name. Use `WEAVEX_AI_KEY` if that server requires a bearer token. Run `weavex sync --enrich` or `weavex watch --enrich` to generate summaries from graph metadata. The configured server receives symbol names, paths, hashes, locations and dependency context. Use a local endpoint for fully local processing.
+
+Each pass allows up to 24 requests and 30 seconds. Rerun sync with enrichment to continue. Weavex processes callees before callers and reuses matching summaries. Historical indexing runs without AI.
 
 ## Data and privacy
 
