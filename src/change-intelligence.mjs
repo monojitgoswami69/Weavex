@@ -20,6 +20,73 @@ const MAX_AFFECTED_NODES = 200;
 const MAX_PATHS = 25;
 const AST_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']);
 
+/**
+ * Scan a JS/TS string literal starting at `start` (quote char) and return the index just
+ * past its closing quote. Template-literal `${...}` interpolations are skipped with balanced
+ * braces so nested quotes/backticks do not terminate the literal early.
+ */
+function scanStringLiteral(text, start) {
+  const quote = text[start];
+  const n = text.length;
+  let i = start + 1;
+  while (i < n) {
+    const c = text[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === quote) return i + 1;
+    if (quote === '`' && c === '$' && text[i + 1] === '{') {
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        const ch = text[i];
+        if (ch === '"' || ch === "'" || ch === '`') { i = scanStringLiteral(text, i); continue; }
+        if (ch === '/' && text[i + 1] === '/') { while (i < n && text[i] !== '\n') i++; continue; }
+        if (ch === '/' && text[i + 1] === '*') {
+          i += 2;
+          while (i < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
+          i = Math.min(n, i + 2);
+          continue;
+        }
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return n;
+}
+
+/**
+ * Strip JS/TS comments WITHOUT touching string literals (GG-07): `//` inside quotes is part
+ * of the string (e.g. a URL) and must survive normalization so real value changes are not
+ * suppressed as formatting-only. String contents are preserved verbatim.
+ */
+function stripJsComments(text) {
+  let out = '';
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '/' && text[i + 1] === '/') {
+      while (i < n && text[i] !== '\n') i++;
+    } else if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i = Math.min(n, i + 2);
+      out += ' ';
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      const end = scanStringLiteral(text, i);
+      out += text.slice(i, end);
+      i = end;
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out;
+}
+
 /** Strip comments & normalize whitespace for formatting-only edit suppression. */
 function normalizeCodeNoise(text, ext = '') {
   if (typeof text !== 'string') return '';
@@ -29,9 +96,7 @@ function normalizeCodeNoise(text, ext = '') {
       .replace(/\s+/g, ' ')
       .trim();
   }
-  return text
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\/\/[^\n]*/g, '')
+  return stripJsComments(text)
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -50,7 +115,7 @@ function getAstCache(files) {
     const kind = ext === '.tsx' ? ts.ScriptKind.TSX
       : ext === '.jsx' ? ts.ScriptKind.JSX
       : ['.js', '.mjs', '.cjs'].includes(ext) ? ts.ScriptKind.JS
-      : ts.ScriptScriptKind ? ts.ScriptKind.TS : ts.ScriptKind.TS;
+      : ts.ScriptKind.TS;
     const sf = ts.createSourceFile(f, String(text), ts.ScriptTarget.Latest, true, kind);
     cache.set(f, sf);
     return sf;
@@ -189,6 +254,8 @@ function countCallArgumentsAtLine(sf, line, calleeName) {
 
 /**
  * Compute deterministic unified Change Intelligence Report v1 comparing two repository states.
+ * This is the CANONICAL live change-analysis path (buildChangeReport + impact.mjs); the orphaned
+ * legacy change-impact.mjs module was removed (GG-10) — nothing outside its own test imported it.
  */
 export function buildChangeReport({
   beforeGraph,
@@ -393,9 +460,11 @@ export function buildChangeReport({
     }
   }
 
-  // Dual-graph impact traversal: removed in BEFORE (filtered against surviving AFTER nodes), modified/added in AFTER
+  // Dual-graph impact traversal: removed in BEFORE (filtered against surviving AFTER nodes), modified/added in AFTER.
+  // Iterate EVERY symbol change (GG-08): the former slice(0, 24) silently dropped breaking
+  // findings beyond the cap. Output size stays bounded by MAX_AFFECTED_NODES / MAX_PATHS.
   const changedSymbolIds = symbolChanges.map((s) => s.nodeId);
-  for (const ch of symbolChanges.slice(0, 24)) {
+  for (const ch of symbolChanges) {
     const isRemoved = ch.status === 'removed';
     const refGraph = isRemoved ? beforeGraph : afterGraph;
     const originNode = (isRemoved ? older : newer).get(ch.nodeId);

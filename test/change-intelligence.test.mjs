@@ -209,3 +209,67 @@ app.listen(3021);
     repo.cleanup();
   }
 });
+
+test('GG-07: comment stripping is string-aware — real URL/value changes are not suppressed as formatting-only', async () => {
+  const mk = (url) => ({ 'src/config.js': `export const url = "${url}";\n` });
+  const beforeFiles = mk('http://old.example.com//path');
+  const afterFiles = mk('http://new.example.com//path');
+  const bg = await analyze(beforeFiles);
+  const ag = await analyze(afterFiles);
+  const rep = buildChangeReport({ beforeGraph: bg, afterGraph: ag, beforeFiles, afterFiles });
+  const fc = rep.fileChanges.find((c) => c.file === 'src/config.js');
+  assert.equal(fc.formattingOnly, false, 'a real URL change inside a string containing // must NOT be formatting-only');
+  assert.ok(rep.changes.some((c) => c.file === 'src/config.js'), 'the value change must surface as a symbol change');
+
+  // Template literals and block-comment-looking text inside strings are preserved too.
+  const tplBefore = { 'src/t.js': 'export const u = `http://old.example.com//x`;\nexport const s = "a/*keep*/b";\n' };
+  const tplAfter = { 'src/t.js': 'export const u = `http://new.example.com//x`;\nexport const s = "a/*keep*/b";\n' };
+  const tg1 = await analyze(tplBefore);
+  const tg2 = await analyze(tplAfter);
+  const tplRep = buildChangeReport({ beforeGraph: tg1, afterGraph: tg2, beforeFiles: tplBefore, afterFiles: tplAfter });
+  assert.equal(tplRep.fileChanges.find((c) => c.file === 'src/t.js').formattingOnly, false);
+
+  // Positive control 1: a genuine comment-only edit is STILL suppressed as formatting-only.
+  const commentBefore = { 'src/c.js': 'export const a = 1; // old note\n' };
+  const commentAfter = { 'src/c.js': 'export const a = 1; // new note\n' };
+  const cg1 = await analyze(commentBefore);
+  const cg2 = await analyze(commentAfter);
+  const commentRep = buildChangeReport({ beforeGraph: cg1, afterGraph: cg2, beforeFiles: commentBefore, afterFiles: commentAfter });
+  assert.equal(commentRep.fileChanges.find((c) => c.file === 'src/c.js').formattingOnly, true);
+
+  // Positive control 2: block comments outside strings are still stripped.
+  const blockBefore = { 'src/b.js': '/* old */\nexport const a = 1;\n' };
+  const blockAfter = { 'src/b.js': '/* new */\nexport const a = 1;\n' };
+  const bgb = await analyze(blockBefore);
+  const bga = await analyze(blockAfter);
+  const blockRep = buildChangeReport({ beforeGraph: bgb, afterGraph: bga, beforeFiles: blockBefore, afterFiles: blockAfter });
+  assert.equal(blockRep.fileChanges.find((c) => c.file === 'src/b.js').formattingOnly, true);
+});
+
+test('GG-08: breaking removal beyond the former 24-change cap is still reported (no silent truncation)', async () => {
+  const beforeFiles = {
+    'package.json': JSON.stringify({ name: 'trunc', type: 'module' }),
+    'src/lib.ts': 'export function target() {\n  return 1;\n}\nexport function caller() { return target(); }\n',
+  };
+  const fillers = Array.from({ length: 25 }, (_, i) => `export function filler${i}() { return ${i}; }`).join('\n');
+  const afterFiles = {
+    'package.json': beforeFiles['package.json'],
+    'src/lib.ts': 'export function caller() { return target(); }\n',
+    'src/fillers.ts': fillers + '\n',
+  };
+  const bg = await analyze(beforeFiles);
+  const ag = await analyze(afterFiles);
+  const rep = buildChangeReport({ beforeGraph: bg, afterGraph: ag, beforeFiles, afterFiles });
+  const removedIdx = rep.changes.findIndex((c) => c.status === 'removed' && c.name === 'target');
+  assert.ok(removedIdx >= 24, `fixture must place the removal beyond the old cap (got index ${removedIdx})`);
+  const removedUsed = rep.findings.find((f) => f.category === 'removed-used-symbol');
+  assert.ok(removedUsed, 'removed-used-symbol beyond index 24 must not be silently dropped');
+  assert.equal(removedUsed.severity, 'HIGH');
+  assert.ok(removedUsed.consumers.some((c) => c.name === 'caller'));
+
+  // Positive control: the same removal WITHOUT filler noise is flagged as well.
+  const afterSmall = { 'package.json': beforeFiles['package.json'], 'src/lib.ts': afterFiles['src/lib.ts'] };
+  const agSmall = await analyze(afterSmall);
+  const repSmall = buildChangeReport({ beforeGraph: bg, afterGraph: agSmall, beforeFiles, afterFiles: afterSmall });
+  assert.ok(repSmall.findings.some((f) => f.category === 'removed-used-symbol' && f.severity === 'HIGH'));
+});

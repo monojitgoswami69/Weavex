@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {
   guardStatus,
   installGuard,
+  parsePrePushRefs,
   readStagedFiles,
   uninstallGuard,
 } from '../src/git-guard.mjs';
@@ -261,6 +262,181 @@ app.listen(3031);
   } finally {
     withBin.cleanup();
     rmSync(bareDir, { recursive: true, force: true });
+    repo.cleanup();
+  }
+});
+
+const ZERO_OID = '0000000000000000000000000000000000000000';
+
+test('GG-03: new remote branch with >=2 commits baselines at the remote fork point and strict pre-push blocks the break', async () => {
+  const bareDir = mkdtempSync(join(tmpdir(), 'weavex-gg03-bare-'));
+  const repo = makeRepo();
+  const withBin = makeFakeWeavexBinDir(CLI_PATH, true);
+  try {
+    execFileSync('git', ['init', '--bare', '-q'], { cwd: bareDir });
+    writeSampleFullstack(repo, 'username');
+    const initialSha = repo.commit('initial');
+    repo.git('remote', 'add', 'origin', bareDir);
+    repo.git('push', '-q', '-u', 'origin', 'HEAD');
+
+    // New branch with TWO commits; HEAD is the branch tip (the audited failure shape).
+    repo.git('checkout', '-q', '-b', 'feature');
+    repo.write('notes.txt', 'harmless first commit\n');
+    repo.commit('feature commit 1');
+    repo.write('apps/api/src/server.ts', `import express from 'express';
+const app = express();
+app.get('/api/users', (req, res) => res.json({ id: 1, name: 'ada' }));
+app.listen(3031);
+`);
+    const breakingTip = repo.commit('feature commit 2 BREAKING');
+
+    const stdin = `refs/heads/feature ${breakingTip} refs/heads/feature ${ZERO_OID}\n`;
+    const parsed = parsePrePushRefs(repo.dir, stdin);
+    assert.equal(parsed.refs.length, 1);
+    assert.equal(parsed.refs[0].status, 'new-branch');
+    assert.equal(parsed.refs[0].base, initialSha, 'baseline must be the remote-known fork point, not empty');
+    assert.equal(parsed.refs[0].target, breakingTip);
+    assert.equal(parsed.incomplete, false);
+
+    // All outgoing commits are analyzed: the breaking second commit is caught.
+    const report = await analyzeChangeReport({ root: repo.dir, base: parsed.refs[0].base, target: breakingTip });
+    assert.ok(report.summary.breakingChanges >= 1, 'breaking change in the second outgoing commit must be detected');
+
+    // End-to-end: installed strict pre-push hook blocks the real new-branch push.
+    initStore(repo.dir);
+    installGuard(repo.dir, { strict: true, prePush: true });
+    const pushRes = spawnSync('git', ['push', 'origin', 'feature'], {
+      cwd: repo.dir, env: withBin.env, encoding: 'utf8',
+    });
+    assert.notEqual(pushRes.status, 0, 'strict pre-push must block a breaking NEW branch push');
+    assert.match(`${pushRes.stdout}\n${pushRes.stderr}`, /CRITICAL RISK|breaking/i);
+
+    uninstallGuard(repo.dir);
+
+    // Positive control: a single-commit new branch also baselines at the fork point.
+    repo.git('checkout', '-q', '-b', 'feature-one', initialSha);
+    repo.write('notes.txt', 'single commit branch\n');
+    const oneTip = repo.commit('single outgoing commit');
+    const parsedOne = parsePrePushRefs(repo.dir, `refs/heads/feature-one ${oneTip} refs/heads/feature-one ${ZERO_OID}\n`);
+    assert.equal(parsedOne.refs[0].status, 'new-branch');
+    assert.equal(parsedOne.refs[0].base, initialSha);
+  } finally {
+    withBin.cleanup();
+    rmSync(bareDir, { recursive: true, force: true });
+    repo.cleanup();
+  }
+});
+
+test('GG-03: root history without any remote baseline stays explicitly unbaselined (empty baseline is legitimate)', () => {
+  const repo = makeRepo();
+  try {
+    repo.write('a.js', 'export const a = 1;\n');
+    repo.commit('root commit');
+    repo.git('checkout', '-q', '-b', 'orphan');
+    repo.write('b.js', 'export const b = 2;\n');
+    const tip = repo.commit('second commit');
+    // No remotes at all and HEAD is the tip: nothing remote-known to baseline against.
+    const parsed = parsePrePushRefs(repo.dir, `refs/heads/orphan ${tip} refs/heads/orphan ${ZERO_OID}\n`);
+    assert.equal(parsed.refs[0].status, 'new-branch-unbaselined');
+    assert.equal(parsed.refs[0].base, null);
+    assert.ok(parsed.diagnostics.some((d) => d.kind === 'new-branch-baseline'));
+    assert.equal(parsed.incomplete, false, 'a genuinely rootless new history is fully analyzed against empty, not incomplete');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('GG-09: parsePrePushRefs exposes an incomplete-analysis signal for missing local/remote objects', () => {
+  const bareDir = mkdtempSync(join(tmpdir(), 'weavex-gg09-bare-'));
+  const repoA = makeRepo();
+  const repoB = makeRepo();
+  try {
+    execFileSync('git', ['init', '--bare', '-q'], { cwd: bareDir });
+    writeSampleFullstack(repoA, 'username');
+    repoA.commit('initial');
+    repoA.git('remote', 'add', 'origin', bareDir);
+    repoA.git('push', '-q', '-u', 'origin', 'HEAD');
+    const oldRemoteSha = repoA.git('rev-parse', 'HEAD').trim();
+
+    // B clones the OLD remote state.
+    repoB.git('remote', 'add', 'origin', bareDir);
+    repoB.git('fetch', '-q', 'origin');
+    repoB.git('checkout', '-q', '-B', 'main', 'origin/main');
+
+    // A pushes a new commit X that B never fetches.
+    repoA.write('a.txt', 'A was here\n');
+    const newRemoteSha = repoA.commit('A new commit');
+    repoA.git('push', '-q', 'origin', 'HEAD');
+
+    // B commits Y on the old base; its pre-push stdin names remote baseline X, missing locally.
+    repoB.write('b.txt', 'B was here\n');
+    const localSha = repoB.commit('B new commit');
+    const stdin = `refs/heads/main ${localSha} refs/heads/main ${newRemoteSha}\n`;
+    const parsed = parsePrePushRefs(repoB.dir, stdin);
+    assert.equal(parsed.refs.length, 0, 'unanalyzable ref must not be silently analyzed against empty');
+    assert.ok(parsed.diagnostics.some((d) => d.kind === 'missing-remote-baseline'));
+    assert.equal(parsed.incomplete, true, 'strict callers must be able to block/hold on incomplete analysis');
+
+    // Missing LOCAL commit object also signals incomplete.
+    const fakeLocal = '1234567890abcdef1234567890abcdef12345678';
+    const parsedMissingLocal = parsePrePushRefs(repoB.dir, `refs/heads/main ${fakeLocal} refs/heads/main ${oldRemoteSha}\n`);
+    assert.ok(parsedMissingLocal.diagnostics.some((d) => d.kind === 'missing-local-commit'));
+    assert.equal(parsedMissingLocal.incomplete, true);
+
+    // Positive control: a clean, fully-analyzable update reports incomplete=false.
+    const parsedClean = parsePrePushRefs(repoA.dir, `refs/heads/main ${newRemoteSha} refs/heads/main ${oldRemoteSha}\n`);
+    assert.equal(parsedClean.refs[0].status, 'update');
+    assert.equal(parsedClean.refs[0].base, oldRemoteSha);
+    assert.equal(parsedClean.incomplete, false);
+
+    // Deleted refs never analyze and are not incomplete.
+    const parsedDelete = parsePrePushRefs(repoA.dir, `refs/heads/gone ${ZERO_OID} refs/heads/gone ${oldRemoteSha}\n`);
+    assert.equal(parsedDelete.refs[0].status, 'deleted-ref');
+    assert.equal(parsedDelete.incomplete, false);
+  } finally {
+    repoA.cleanup();
+    repoB.cleanup();
+    rmSync(bareDir, { recursive: true, force: true });
+  }
+});
+
+test('RELIO coexistence: guard status reports legacy relio markers report-only, never rewriting hooks', () => {
+  const repo = makeRepo();
+  try {
+    repo.write('x.txt', 'x\n');
+    repo.commit('init');
+    const hooksDir = join(repo.dir, '.git/hooks');
+    const preCommit = join(hooksDir, 'pre-commit');
+    const legacy = '#!/bin/sh\n# >>> relio-guard >>>\n# RELIO-GUARD-WRAPPER v1\nrelio check --staged --strict\n# <<< relio-guard <<<\n';
+    writeFileSync(preCommit, legacy, { mode: 0o755 });
+
+    const status = guardStatus(repo.dir);
+    const pc = status.hooks.find((h) => h.hook === 'pre-commit');
+    assert.equal(pc.legacyRelio, true);
+    assert.ok(pc.legacyRelioMarkers.some((m) => m.includes('relio-guard')));
+    assert.equal(status.legacyRelio, true);
+    assert.equal(readFileSync(preCommit, 'utf8'), legacy, 'status must be report-only');
+
+    // Clean Weavex-only installation reports no legacy markers.
+    installGuard(repo.dir, { strict: false });
+    const composed = guardStatus(repo.dir);
+    const pcComposed = composed.hooks.find((h) => h.hook === 'pre-commit');
+    assert.equal(pcComposed.installed, true);
+    assert.equal(pcComposed.legacyRelio, true, 'legacy markers preserved inside .weavex-orig are still reported');
+    assert.equal(composed.hooks.find((h) => h.hook === 'pre-push').legacyRelio, false);
+
+    // Uninstall restores the legacy hook byte-for-byte; markers remain detected, nothing rewritten.
+    uninstallGuard(repo.dir);
+    assert.equal(readFileSync(preCommit, 'utf8'), legacy);
+    assert.equal(guardStatus(repo.dir).legacyRelio, true);
+
+    // Leftover .relio-orig residue is detected even without a hook file.
+    rmSync(preCommit, { force: true });
+    writeFileSync(`${preCommit}.relio-orig`, legacy, { mode: 0o755 });
+    const residue = guardStatus(repo.dir);
+    assert.equal(residue.hooks.find((h) => h.hook === 'pre-commit').legacyRelio, true);
+    assert.equal(residue.legacyRelio, true);
+  } finally {
     repo.cleanup();
   }
 });

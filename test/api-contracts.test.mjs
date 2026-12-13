@@ -417,3 +417,252 @@ export async function View() {
   const res = diffApiContracts({ beforeGraph, beforeFiles, afterGraph: beforeGraph, afterFiles: beforeFiles });
   assert.equal(res.findings.filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH').length, 0);
 });
+
+test('GG-01: adjacent inline routes keep their exact handlers; no phantom contract diff or false CRITICAL', async () => {
+  const beforeFiles = {
+    ...basePackages,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.get('/api/users', (req, res) => res.json({ id: 1, username: 'ada' }));
+app.get('/api/profile', (req, res) => res.json({ id: 2, username: 'bob', bio: 'x' }));
+app.listen(3041);
+`,
+    'apps/frontend/src/Profile.tsx': `import React from 'react';
+export async function Profile() {
+  const res = await fetch('http://localhost:3041/api/profile');
+  const d = await res.json();
+  return <span>{d.username}</span>;
+}
+`,
+  };
+  // Only the ADJACENT /api/users route changes; /api/profile and its consumer are untouched.
+  const afterFiles = {
+    ...beforeFiles,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.get('/api/users', (req, res) => res.json({ id: 1, name: 'ada' }));
+app.get('/api/profile', (req, res) => res.json({ id: 2, username: 'bob', bio: 'x' }));
+app.listen(3041);
+`,
+  };
+  const beforeGraph = await analyze(beforeFiles);
+  const afterGraph = await analyze(afterFiles);
+
+  const contracts = extractBackendContracts(beforeGraph, beforeFiles);
+  const byPath = Object.fromEntries([...contracts.values()].map((c) => [c.routeNode.path, c]));
+  assert.ok(byPath['/api/profile'].possibleFields.has('bio'), 'profile must keep its OWN handler fields');
+  assert.ok(byPath['/api/profile'].possibleFields.has('username'));
+  assert.ok(!byPath['/api/users'].possibleFields.has('bio'), 'users must not steal profile fields');
+
+  const diff = diffApiContracts({ beforeGraph, beforeFiles, afterGraph, afterFiles });
+  assert.ok(!diff.findings.some((f) => (f.severity === 'CRITICAL' || f.severity === 'HIGH') && f.title.includes('/api/profile')),
+    'unchanged /api/profile must not get a phantom breaking finding');
+  assert.ok(diff.contractDiffs.every((d) => d.path === '/api/users'), 'contract diff must only touch the route that actually changed');
+
+  // Positive control: a REAL removal on /api/profile itself still flags CRITICAL for its consumer.
+  const afterRealBreak = {
+    ...beforeFiles,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.get('/api/users', (req, res) => res.json({ id: 1, username: 'ada' }));
+app.get('/api/profile', (req, res) => res.json({ id: 2, handle: 'bob', bio: 'x' }));
+app.listen(3041);
+`,
+  };
+  const agReal = await analyze(afterRealBreak);
+  const diffReal = diffApiContracts({ beforeGraph, beforeFiles, afterGraph: agReal, afterFiles: afterRealBreak });
+  const realBreaking = diffReal.findings.find((f) => f.category === 'api-contract-breaking' && f.title.includes('/api/profile'));
+  assert.ok(realBreaking, 'real profile field removal must still be detected');
+  assert.equal(realBreaking.severity, 'CRITICAL');
+});
+
+test('GG-01: chained app.route().get() and mounted-prefix inline handlers match exactly', async () => {
+  const files = {
+    ...basePackages,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.route('/api/chained').get((req, res) => res.json({ chainedField: 1 }));
+app.get('/api/other', (req, res) => res.json({ otherField: 2 }));
+app.listen(3042);
+`,
+  };
+  const graph = await analyze(files);
+  const contracts = extractBackendContracts(graph, files);
+  const byPath = Object.fromEntries([...contracts.values()].map((c) => [c.routeNode.path, c]));
+  assert.ok(byPath['/api/chained'].possibleFields.has('chainedField'), 'chained route must resolve its own inline handler');
+  assert.ok(!byPath['/api/chained'].possibleFields.has('otherField'));
+  assert.ok(byPath['/api/other'].possibleFields.has('otherField'));
+});
+
+test('GG-02: required reads as comparison/logical LHS are preserved; only plain assignment LHS is a write', async () => {
+  const beforeFiles = {
+    ...basePackages,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.get('/api/users', (req, res) => res.json({ id: 1, username: 'ada' }));
+app.listen(3043);
+`,
+    'apps/frontend/src/Page.tsx': `import React from 'react';
+export async function Page() {
+  const res = await fetch('http://localhost:3043/api/users');
+  const d = await res.json();
+  if (d.username === 'ada') return 'ok';
+  return d.username || 'anon';
+}
+`,
+  };
+  const afterFiles = {
+    ...beforeFiles,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.get('/api/users', (req, res) => res.json({ id: 1, name: 'ada' }));
+app.listen(3043);
+`,
+  };
+  const beforeGraph = await analyze(beforeFiles);
+  const afterGraph = await analyze(afterFiles);
+  const diff = diffApiContracts({ beforeGraph, beforeFiles, afterGraph, afterFiles });
+  const breaking = diff.findings.find((f) => f.category === 'api-contract-breaking');
+  assert.ok(breaking, 'comparison/logical LHS reads must survive as required reads');
+  assert.equal(breaking.severity, 'CRITICAL');
+
+  // Positive control: a plain `=` assignment LHS is a WRITE, not a read -> no breaking finding.
+  const writeOnly = {
+    ...beforeFiles,
+    'apps/frontend/src/Page.tsx': `import React from 'react';
+export async function Page() {
+  const res = await fetch('http://localhost:3043/api/users');
+  const d = await res.json();
+  d.username = 'overwrite';
+  return d.id;
+}
+`,
+  };
+  const afterWriteOnly = { ...writeOnly, 'apps/backend/src/server.ts': afterFiles['apps/backend/src/server.ts'] };
+  const wg = await analyze(writeOnly);
+  const agWrite = await analyze(afterWriteOnly);
+  const diffWrite = diffApiContracts({ beforeGraph: wg, beforeFiles: writeOnly, afterGraph: agWrite, afterFiles: afterWriteOnly });
+  assert.equal(diffWrite.findings.filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH').length, 0,
+    'assignment-only usage must not count as a required read');
+});
+
+test('GG-06: optional-chain base reads are optional (no false CRITICAL); required reads elsewhere still dominate', async () => {
+  const beforeFiles = {
+    ...basePackages,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.get('/api/users', (req, res) => res.json({ id: 1, nick: 'ada' }));
+app.listen(3044);
+`,
+    'apps/frontend/src/Page.tsx': `import React from 'react';
+export async function Page() {
+  const res = await fetch('http://localhost:3044/api/users');
+  const d = await res.json();
+  return d.nick?.length ?? 0;
+}
+`,
+  };
+  const afterFiles = {
+    ...beforeFiles,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.get('/api/users', (req, res) => res.json({ id: 1 }));
+app.listen(3044);
+`,
+  };
+  const beforeGraph = await analyze(beforeFiles);
+  const afterGraph = await analyze(afterFiles);
+  const diff = diffApiContracts({ beforeGraph, beforeFiles, afterGraph, afterFiles });
+  const nickFinding = diff.findings.find((f) => f.id.includes(':nick'));
+  assert.ok(nickFinding, 'removal must still be reported');
+  assert.equal(nickFinding.severity, 'MEDIUM');
+  assert.equal(nickFinding.confidence, 'potential');
+  assert.ok(nickFinding.consumers.every((c) => c.optional === true), 'optional-chain base read must be optional');
+
+  // Positive control: a REQUIRED read of the same field keeps CRITICAL severity.
+  const requiredConsumer = {
+    ...beforeFiles,
+    'apps/frontend/src/Page.tsx': `import React from 'react';
+export async function Page() {
+  const res = await fetch('http://localhost:3044/api/users');
+  const d = await res.json();
+  return <span>{d.nick}</span>;
+}
+`,
+  };
+  const afterRequired = { ...requiredConsumer, 'apps/backend/src/server.ts': afterFiles['apps/backend/src/server.ts'] };
+  const rg = await analyze(requiredConsumer);
+  const agRequired = await analyze(afterRequired);
+  const diffRequired = diffApiContracts({ beforeGraph: rg, beforeFiles: requiredConsumer, afterGraph: agRequired, afterFiles: afterRequired });
+  const requiredFinding = diffRequired.findings.find((f) => f.id.includes(':nick'));
+  assert.equal(requiredFinding.severity, 'CRITICAL');
+});
+
+test('GG-05: removed endpoint with substring-only mention downgrades to MEDIUM inferred; verified requests stay HIGH confirmed', async () => {
+  const beforeFiles = {
+    ...basePackages,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.get('/api/users', (req, res) => res.json({ id: 1, username: 'ada' }));
+app.listen(3045);
+`,
+    'apps/frontend/src/Page.tsx': `import React from 'react';
+export async function Page() {
+  const res = await fetch('http://localhost:3045/api/users');
+  const d = await res.json();
+  return <span>{d.username}</span>;
+}
+`,
+  };
+  const backendRemoved = {
+    ...beforeFiles,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+app.listen(3045);
+`,
+  };
+  // Weak: the word "users" survives only in a comment and a local variable — no request call.
+  const afterWeak = {
+    ...backendRemoved,
+    'apps/frontend/src/Page.tsx': `import React from 'react';
+export async function Page() {
+  // users used to be fetched here
+  const users = ['ada'];
+  return <span>{users.length}</span>;
+}
+`,
+  };
+  const beforeGraph = await analyze(beforeFiles);
+  const agWeak = await analyze(afterWeak);
+  const diffWeak = diffApiContracts({ beforeGraph, beforeFiles, afterGraph: agWeak, afterFiles: afterWeak });
+  const weakFinding = diffWeak.findings.find((f) => f.category === 'api-endpoint-removed');
+  assert.ok(weakFinding, 'weak reference should still surface as advisory');
+  assert.equal(weakFinding.severity, 'MEDIUM');
+  assert.equal(weakFinding.confidence, 'inferred');
+  assert.equal(diffWeak.findings.filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH').length, 0,
+    'substring-only evidence must not block strict mode');
+
+  // Positive control 1: the fetch call survives in AFTER -> HIGH confirmed.
+  const afterStrong = { ...backendRemoved, 'apps/frontend/src/Page.tsx': beforeFiles['apps/frontend/src/Page.tsx'] };
+  const agStrong = await analyze(afterStrong);
+  const diffStrong = diffApiContracts({ beforeGraph, beforeFiles, afterGraph: agStrong, afterFiles: afterStrong });
+  const strongFinding = diffStrong.findings.find((f) => f.category === 'api-endpoint-removed');
+  assert.equal(strongFinding.severity, 'HIGH');
+  assert.equal(strongFinding.confidence, 'confirmed');
+
+  // Positive control 2: an axios.get request to the removed path is also a verified reference.
+  const afterAxios = {
+    ...backendRemoved,
+    'apps/frontend/src/Page.tsx': `import axios from 'axios';
+export async function Page() {
+  const { data } = await axios.get('http://localhost:3045/api/users');
+  return data.username;
+}
+`,
+  };
+  const agAxios = await analyze(afterAxios);
+  const diffAxios = diffApiContracts({ beforeGraph, beforeFiles, afterGraph: agAxios, afterFiles: afterAxios });
+  const axiosFinding = diffAxios.findings.find((f) => f.category === 'api-endpoint-removed');
+  assert.equal(axiosFinding.severity, 'HIGH');
+  assert.equal(axiosFinding.confidence, 'confirmed');
+});

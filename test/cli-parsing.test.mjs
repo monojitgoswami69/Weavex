@@ -136,3 +136,31 @@ test('CW-03 control: status without --json keeps human output', (t) => {
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /Weavex is initialized/);
 });
+
+// GG-09: strict pre-push must hold (non-zero) when analysis is incomplete,
+// rather than exiting 0 and misleadingly signaling success.
+const spawnCliStdin = (root, input, ...args) => spawnSync(process.execPath, [cli, ...args], {
+  cwd: root, encoding: 'utf8', input, env: { ...process.env, TERM: 'xterm-256color' },
+  stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000,
+});
+
+test('GG-09: strict pre-push holds (exit 1) when remote baseline is missing', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const sha = git(root, 'rev-parse', 'HEAD').trim();
+  const fake = '1111111111111111111111111111111111111111';
+  const res = spawnCliStdin(root, `refs/heads/main ${sha} refs/heads/main ${fake}\n`, 'check', '--pre-push', '--strict', '--json');
+  assert.equal(res.status, 1, `expected strict hold, got ${res.status}: ${res.stdout} ${res.stderr}`);
+  const j = JSON.parse(res.stdout);
+  assert.equal(j.incomplete, true);
+});
+
+test('GG-09 control: strict pre-push passes when baseline present and no breaking changes', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const sha = git(root, 'rev-parse', 'HEAD').trim();
+  const res = spawnCliStdin(root, `refs/heads/main ${sha} refs/heads/main ${sha}\n`, 'check', '--pre-push', '--strict', '--json');
+  assert.equal(res.status, 0, `${res.stdout} ${res.stderr}`);
+  const j = JSON.parse(res.stdout);
+  assert.equal(j.incomplete, false);
+});

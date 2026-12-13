@@ -615,7 +615,7 @@ try {
         totalBreaking += rep.summary?.breakingChanges ?? 0;
         reports.push(rep);
       }
-      const payload = { version: 1, mode: 'pre-push', breakingChanges: totalBreaking, refs: reports, diagnostics: pushDiags };
+      const payload = { version: 1, mode: 'pre-push', breakingChanges: totalBreaking, incomplete: !!parsed.incomplete, refs: reports, diagnostics: pushDiags };
       if (jsonOut) {
         console.log(JSON.stringify(payload, null, 2));
       } else {
@@ -625,8 +625,11 @@ try {
           fmt.blank();
           fmt.print(formatChangeReportText(r, { explain, strict, color: fmt.useColor, unicode: fmt.useUnicode }));
         }
+        if (parsed.incomplete) {
+          fmt.print(`${fmt.warn(`${fmt.sym.warn} Pre-push analysis incomplete`)} ${fmt.dim('— some outgoing refs could not be baselined against the remote; strict mode holds the push.')}`);
+        }
       }
-      if (strict && totalBreaking > 0) process.exitCode = 1;
+      if (strict && (totalBreaking > 0 || parsed.incomplete)) process.exitCode = 1;
     } else if (incoming) {
       const transition = store?.getMeta?.('last_head_transition') ?? null;
       if (!transition?.previousHead || !transition?.currentHead) {
@@ -710,6 +713,9 @@ try {
           '',
           ...fmt.kv(rows, { indent: 2, minWidth: 16 }),
         ]);
+        if (status.legacyRelio) {
+          fmt.print(`${fmt.warn(`${fmt.sym.warn} Legacy Relio hook markers detected`)} ${fmt.dim('— existing hooks reference the former Relio name; Weavex composes with them and never rewrites them automatically.')}`);
+        }
       }
     } else {
       const result = uninstallGuard(root);

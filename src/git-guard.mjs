@@ -401,6 +401,11 @@ function upsertHookFile(absRoot, hookPath, modeName, { strict = false } = {}) {
 
 /**
  * Parse `git pre-push` stdin ref lines into structured comparisons without reading unstaged worktree content.
+ *
+ * Returns `{ refs, diagnostics, incomplete }`. `incomplete` is true when at least one ref could
+ * NOT be analyzed (missing local commit or missing remote baseline object). Strict callers MUST
+ * block/hold on `incomplete` instead of reporting success (GG-09); advisory callers may surface
+ * the diagnostics and continue.
  */
 export function parsePrePushRefs(root, stdinText = '') {
   const absRoot = path.resolve(root);
@@ -447,14 +452,16 @@ export function parsePrePushRefs(root, stdinText = '') {
       continue;
     }
 
-    // New remote branch (`remoteSha === ZERO_OID`): find committed merge-base against existing remotes or root ancestor
+    // New remote branch (`remoteSha === ZERO_OID`): the baseline is where the OUTGOING history
+    // (commits reachable from localSha but not from any remote) meets remote-known history.
+    // `rev-list --boundary ... --not --remotes` marks exactly those boundary commits with `-`,
+    // so a branch with any number of new commits gets the real fork point (GG-03) instead of
+    // silently falling back to an empty baseline.
     let baseRev = null;
     try {
-      const candidates = runGit(absRoot, ['rev-list', '--max-count=1', `${localSha}^@`, '--not', '--remotes'], { encoding: 'utf8' }).trim();
-      if (!candidates) {
-        const parents = runGit(absRoot, ['rev-list', '--parents', '-n', '1', localSha], { encoding: 'utf8' }).trim().split(/\s+/);
-        if (parents.length > 1) baseRev = parents[1];
-      }
+      const boundaryOut = runGit(absRoot, ['rev-list', '--boundary', localSha, '--not', '--remotes'], { encoding: 'utf8' });
+      const boundaryLine = boundaryOut.split(/\r?\n/).find((l) => l.startsWith('-'));
+      if (boundaryLine) baseRev = boundaryLine.slice(1).trim();
     } catch {}
     if (!baseRev) {
       try {
@@ -475,7 +482,9 @@ export function parsePrePushRefs(root, stdinText = '') {
     }
   }
 
-  return { refs, diagnostics };
+  // GG-09: signal incomplete analysis so strict mode can block/hold rather than exit 0.
+  const incomplete = diagnostics.some((d) => d.kind === 'missing-remote-baseline' || d.kind === 'missing-local-commit');
+  return { refs, diagnostics, incomplete };
 }
 
 /**
@@ -507,13 +516,26 @@ export function installGuard(root, { strict = false, prePush = false } = {}) {
 
 /**
  * Inspect Weavex Guard installation state.
+ * Report-only detection of legacy `relio` hook markers (Weavex was renamed from Relio):
+ * legacy markers are surfaced, never rewritten or removed.
  */
 export function guardStatus(root) {
   const { hooksDir, source } = resolveHooksInfo(root);
+  const RELIO_MARKER_RE = /\brelio\b/i;
+  const collectRelioMarkers = (texts) => {
+    const markers = [];
+    for (const t of texts) {
+      for (const line of String(t ?? '').split(/\r?\n/)) {
+        if (RELIO_MARKER_RE.test(line) && markers.length < 5) markers.push(line.trim());
+      }
+    }
+    return markers;
+  };
   const checkHook = (name) => {
     const p = path.join(hooksDir, name);
     const origPath = `${p}${ORIG_SUFFIX}`;
     const hasOrig = existsSync(origPath);
+    const legacyRelioOrig = existsSync(`${p}.relio-orig`);
     if (!existsSync(p)) {
       return {
         hook: name,
@@ -523,6 +545,8 @@ export function guardStatus(root) {
         wrapper: false,
         preservedOriginal: hasOrig,
         hasOtherContent: false,
+        legacyRelio: legacyRelioOrig,
+        legacyRelioMarkers: [],
       };
     }
     const text = readFileSync(p, 'utf8');
@@ -530,6 +554,8 @@ export function guardStatus(root) {
     const strict = hasBlock && text.includes('--strict');
     const wrapper = hasBlock && text.includes(WRAPPER_TAG);
     const without = wrapper ? '' : stripGuardBlock(text).replace(/^#!.*\n?/, '').trim();
+    const origText = hasOrig ? readFileSync(origPath, 'utf8') : '';
+    const legacyRelioMarkers = collectRelioMarkers([text, origText]);
     return {
       hook: name,
       path: p,
@@ -538,6 +564,8 @@ export function guardStatus(root) {
       wrapper,
       preservedOriginal: hasOrig,
       hasOtherContent: hasOrig || Boolean(without),
+      legacyRelio: legacyRelioMarkers.length > 0 || legacyRelioOrig,
+      legacyRelioMarkers,
     };
   };
   const preCommit = checkHook('pre-commit');
@@ -547,6 +575,7 @@ export function guardStatus(root) {
     source,
     installed: preCommit.installed || prePush.installed,
     strict: preCommit.strict || prePush.strict,
+    legacyRelio: preCommit.legacyRelio || prePush.legacyRelio,
     hooks: [preCommit, prePush],
   };
 }

@@ -2,6 +2,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { ownerOf } from './applications.mjs';
 import { contextOf } from './contexts.mjs';
+import { normalizeRoutePath } from './detectors/route-paths.mjs';
 import { canonicalLabel } from './schema.mjs';
 
 const clean = (p) => String(p ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
@@ -142,20 +143,53 @@ function findHandlerDeclInSf(sf, fnNode) {
   return exact ?? fallback;
 }
 
-/** Locate Express inline route handler AST `(req, res) => ...` at `routeNode.line` */
+/**
+ * Locate the inline Express route handler AST `(req, res) => ...` registered at exactly
+ * `routeNode.line` for the exact route method/path (GG-01). Fuzzy ±1-line matching used to
+ * steal an adjacent route's callback and fabricate phantom contract diffs; when no exact
+ * registration matches we return null (dynamic contract) instead of guessing.
+ */
 function findInlineRouteCallbackInSf(sf, routeNode) {
   if (!sf || !routeNode?.line) return null;
+  const wantMethod = String(routeNode.method ?? '').toUpperCase();
+  const wantPath = routeNode.path ? normalizeRoutePath(routeNode.path) : null;
+  const ROUTE_METHODS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete', 'options', 'all']);
+  const methodMatches = (name) => {
+    const m = name.toLowerCase();
+    if (!ROUTE_METHODS.has(m)) return false;
+    if (!wantMethod || wantMethod === 'ANY') return true;
+    if (wantMethod === 'ALL') return m === 'all';
+    return m === wantMethod.toLowerCase();
+  };
+  const pathMatches = (lit) => {
+    if (!wantPath) return true; // no path recorded: exact line + method is the identity
+    if (typeof lit !== 'string' || !lit) return false;
+    const norm = normalizeRoutePath(lit);
+    // Exact match, or the registration literal is a mount-prefixed suffix of the full path.
+    return wantPath === norm || wantPath.endsWith(`/${norm.replace(/^\//, '')}`);
+  };
+  const staticPathArg = (call) => {
+    const arg = call.arguments[0] ? unwrapTs(call.arguments[0]) : null;
+    return arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) ? arg.text : null;
+  };
   let hit = null;
   const visit = (node) => {
     if (hit) return;
-    if (ts.isCallExpression(node)) {
-      const ln = lineOf(sf, node);
-      if (Math.abs(ln - routeNode.line) <= 1) {
-        for (let i = node.arguments.length - 1; i >= 0; i--) {
-          const arg = unwrapTs(node.arguments[i]);
-          if (arg && (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg))) {
-            hit = arg;
-            return;
+    if (ts.isCallExpression(node) && lineOf(sf, node) === routeNode.line) {
+      const callee = unwrapTs(node.expression);
+      if (ts.isPropertyAccessExpression(callee) && methodMatches(callee.name.text)) {
+        // Direct `app.get('/path', handler)` or chained `app.route('/path').get(handler)`.
+        const recv = unwrapTs(callee.expression);
+        const chainedRoute = ts.isCallExpression(recv) && ts.isPropertyAccessExpression(recv.expression) &&
+          recv.expression.name.text === 'route' ? recv : null;
+        const pathLit = chainedRoute ? staticPathArg(chainedRoute) : staticPathArg(node);
+        if (pathMatches(pathLit)) {
+          for (let i = node.arguments.length - 1; i >= 0; i--) {
+            const arg = unwrapTs(node.arguments[i]);
+            if (arg && (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg))) {
+              hit = arg;
+              return;
+            }
           }
         }
       }
@@ -781,8 +815,19 @@ function collectResponseBindingsAndReads(fnAst, sf, targetHttpLine, assumeJson =
     if (ts.isPropertyAccessExpression(node)) {
       const ln = lineOf(sf, node);
       const prop = node.name.text;
-      // Only check outermost or nested chain cleanly
-      const isOuterPartOfAssignLhs = ts.isBinaryExpression(node.parent) && node.parent.left === node;
+      // Only a plain `=` assignment LHS is a write, not a read (GG-02). Comparison/logical
+      // operators (`d.username === 'ada'`, `d.username || x`) still READ the field.
+      const isOuterPartOfAssignLhs = ts.isBinaryExpression(node.parent) &&
+        node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        node.parent.left === node;
+      // A base read that feeds an optional chain (`d.nick?.length`, `d.cb?.()`, `d.arr?.[0]`)
+      // cannot throw when the field is missing, so it is an optional read (GG-06).
+      const parent = node.parent;
+      const isOptionalChainReceiver = Boolean(parent && (
+        (ts.isPropertyAccessExpression(parent) && parent.expression === node && parent.questionDotToken) ||
+        (ts.isCallExpression(parent) && parent.expression === node && parent.questionDotToken) ||
+        (ts.isElementAccessExpression(parent) && parent.expression === node && parent.questionDotToken)
+      ));
       if (!isOuterPartOfAssignLhs) {
         const expr = unwrapTs(node.expression);
         if (ts.isIdentifier(expr) && trackedVars.has(expr.text)) {
@@ -791,7 +836,7 @@ function collectResponseBindingsAndReads(fnAst, sf, targetHttpLine, assumeJson =
             const fieldPath = bound.prefix ? `${bound.prefix}.${prop}` : prop;
             reads.push({
               field: fieldPath,
-              optional: Boolean(node.questionDotToken),
+              optional: Boolean(node.questionDotToken) || isOptionalChainReceiver,
               line: ln,
             });
           } else if (bound.isAxiosResponse && prop === 'data' && ts.isPropertyAccessExpression(node.parent)) {
@@ -942,6 +987,60 @@ export function extractFrontendConsumers(graph, files = {}) {
 }
 
 /**
+ * True when `text` issues an actual HTTP request referencing `routePath` (GG-05):
+ * a fetch/axios/HTTP-verb call with a static string argument containing the route path.
+ * A bare substring mention (comment, identifier, unrelated URL) is NOT a request reference.
+ */
+const REQUEST_METHOD_NAMES = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'request', 'fetch']);
+const REQUEST_RECEIVER_RE = /axios|https?|api|client|request|fetch|superagent|ajax|jquery|\$|\bky\b|\bgot\b/i;
+
+function staticStringText(arg) {
+  const u = unwrapTs(arg);
+  if (!u) return null;
+  if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) return u.text;
+  if (ts.isTemplateExpression(u)) {
+    let text = u.head.text;
+    for (const span of u.templateSpans) text += span.literal.text;
+    return text;
+  }
+  return null;
+}
+
+function hasRequestReferenceToRoute(text, file, routePath) {
+  if (typeof text !== 'string' || !routePath) return false;
+  const mentionsPath = (s) => typeof s === 'string' && (routePath.length > 1 ? s.includes(routePath) : s === routePath);
+  const sf = getSourceFileCached(new Map(), file, text);
+  if (sf) {
+    let found = false;
+    const visit = (node) => {
+      if (found) return;
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapTs(node.expression);
+        let isRequest = false;
+        if (ts.isIdentifier(callee)) {
+          isRequest = callee.text === 'fetch';
+        } else if (ts.isPropertyAccessExpression(callee)) {
+          const meth = callee.name.text.toLowerCase();
+          isRequest = REQUEST_METHOD_NAMES.has(meth) &&
+            (meth === 'fetch' || meth === 'request' || REQUEST_RECEIVER_RE.test(callee.expression.getText(sf)));
+        }
+        if (isRequest && node.arguments.some((arg) => mentionsPath(staticStringText(arg)))) {
+          found = true;
+          return;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return found;
+  }
+  // Non-JS/TS consumer files (e.g. Python requests/httpx): require a request call and the
+  // route path on the same line instead of a bare substring anywhere in the file.
+  return text.split(/\r?\n/).some((line) =>
+    mentionsPath(line) && /\bfetch\s*\(|\baxios\b|\.\s*(?:get|post|put|patch|delete|request)\s*\(/.test(line));
+}
+
+/**
  * Compare backend API contracts & frontend consumer field reads between BEFORE and AFTER snapshots.
  * Enforces safeguards: optional chaining confidence, additive fields = INFO, dynamic ambiguity = uncertain,
  * updated consumers cleared, unused removals separated from broken consumer findings, RHS-backed rename hints.
@@ -972,12 +1071,26 @@ export function diffApiContracts({ beforeGraph, beforeFiles = {}, afterGraph, af
         ac.routeNode.method !== method,
       );
 
-      // Surviving consumers that still reference the old endpoint (in afterGraph or pointing to old route in beforeGraph whose source still has the request!)
-      const surviving = consumersAfter.length ? consumersAfter : consumersBefore.filter((bc) => {
-        const afterText = afterFiles[bc.file];
-        return typeof afterText === 'string' && afterText.includes(routePath.split('/').at(-1));
-      });
-      const prodConsumers = surviving.filter((c) => c.context === 'production');
+      // Surviving consumers (GG-05): AFTER request edges are direct evidence. Otherwise a
+      // BEFORE consumer only survives strongly when its file still issues a verified request
+      // to this route; bare path-substring mentions are weak references with downgraded
+      // confidence/severity so they cannot fabricate a HIGH confirmed block.
+      const survivingStrong = [];
+      const survivingWeak = [];
+      if (consumersAfter.length) {
+        survivingStrong.push(...consumersAfter);
+      } else {
+        const lastSegment = routePath.split('/').at(-1);
+        for (const bc of consumersBefore) {
+          const afterText = afterFiles[bc.file];
+          if (typeof afterText !== 'string') continue;
+          if (hasRequestReferenceToRoute(afterText, bc.file, routePath)) survivingStrong.push(bc);
+          else if (lastSegment && afterText.includes(lastSegment)) survivingWeak.push(bc);
+        }
+      }
+      const surviving = [...survivingStrong, ...survivingWeak];
+      const prodConsumers = survivingStrong.filter((c) => c.context === 'production');
+      const weakOnly = survivingStrong.length === 0 && survivingWeak.length > 0;
 
       if (samePathNewMethod) {
         const severity = prodConsumers.length ? 'HIGH' : surviving.length ? 'MEDIUM' : 'LOW';
@@ -1008,10 +1121,12 @@ export function diffApiContracts({ beforeGraph, beforeFiles = {}, afterGraph, af
         findings.push({
           id: `contract:removed-endpoint:${rKey}`,
           category: 'api-endpoint-removed',
-          severity: prodConsumers.length ? 'HIGH' : 'MEDIUM',
-          confidence: 'confirmed',
+          severity: weakOnly ? 'MEDIUM' : prodConsumers.length ? 'HIGH' : 'MEDIUM',
+          confidence: weakOnly ? 'inferred' : 'confirmed',
           title: `Removed endpoint with surviving consumers: ${method} ${routePath}`,
-          explanation: `${method} ${routePath} was removed while ${surviving.length} consumer reference(s) still target it.`,
+          explanation: weakOnly
+            ? `${method} ${routePath} was removed; ${surviving.length} former consumer file(s) still mention "${routePath.split('/').at(-1)}" but no verified request call to the endpoint was found (reference unconfirmed).`
+            : `${method} ${routePath} was removed while ${surviving.length} consumer reference(s) still target it.`,
           file: route.file ?? null,
           line: route.line ?? null,
           before: { method, path: routePath, routeId: route.id },
