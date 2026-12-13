@@ -22,7 +22,7 @@ paths only, no credentials, no personal machine contents.
 | AN-05 | med-high | python.mjs:1403; structural-python.mjs:1906 | unresolved suppression keyed on last segment hides other receiver | suppress by exact call site (source+line) | verified |
 | AN-06 | med | structural-python.mjs:1903 | auto mode strips structural import-unresolved for syntax-error files | keep for files semantic did not cleanly process | verified |
 | AN-07 | med | structural-js.mjs:330 | `module.exports.foo=` not extracted (object is member_expression) | recognize `module.exports` member assignments | verified |
-| AN-08 | med | structural.mjs; typescript.mjs:337 | class-field arrow initializers not extracted as symbols | treat class property fn/arrow initializers as methods | open |
+| AN-08 | med | structural.mjs; typescript.mjs:170-212 | class-field arrow initializers not extracted as symbols | extract public_field/field_definition fn initializers as className-scoped methods; TS mapper handles PropertyDeclaration | verified (checkpoint 5) |
 | AN-09 | med | structural-js.mjs:764 | deepest tsconfig borrowed for out-of-scope files | no covering config → no alias resolution | verified |
 
 ### CLI / packaging / web (audit-cli-web)
@@ -30,7 +30,7 @@ paths only, no credentials, no personal machine contents.
 | ID | Sev | Evidence | Root cause | Correction | Status |
 |----|-----|----------|------------|------------|--------|
 | CW-01 | high | cli.mjs:13-17,526,743 | `--flag=value` equals-form silently ignored → wrong CI results | normalize equals-form into two tokens before parsing | verified (checkpoint 2) |
-| CW-02 | high | InstallTabs.tsx:11-20; docsPages.tsx:43,90; Footer.tsx:64 | claims npm publication; package unpublished (E404) | gate npm/npx + "published" wording behind release flag | reproduced |
+| CW-02 | high | InstallTabs.tsx:11-20; docsPages.tsx:43,90; Footer.tsx:64 | claims npm publication; package unpublished (E404) | SITE.npmPublished release gate (false); source-first, npm/npx "coming soon" | verified (checkpoint 3) |
 | CW-03 | med | cli.mjs:19-29 | unknown flags silently accepted; `status` has no `--json` | reject unknown flags; add status JSON mode | reproduced |
 | CW-04 | med | integrations-cli.mjs:564 | `mcp skills remove --json` emits human text when empty | mirror `mcp remove` JSON branch | reproduced |
 | CW-05 | med | integrations-cli.mjs:354,431,539,595 | `--json` exits 0 despite result errors | set exitCode=1 on any error result | reproduced |
@@ -38,14 +38,14 @@ paths only, no credentials, no personal machine contents.
 | CW-07 | med | cli.mjs:158,671; README:51 | `test --affected` documented no-op | implement or drop from usage/README | reproduced |
 | CW-08 | med | analysis-mode.mjs:93 | doctor hardcodes tree-sitter/ts available | real load/probe check | code-confirmed |
 | CW-09 | med | docsPages.tsx:233,288 | docs overclaim invalid-option exit behavior | align docs with fixed CLI | reproduced |
-| CW-10 | med | explorer/App.tsx:600 | node detail attaches unrelated unresolved refs (file/name-only match) | match by source node id + exact scope | code-confirmed |
+| CW-10 | med | explorer/App.tsx:600 | node detail attaches unrelated unresolved refs (file/name-only match) | match exact source node id; file-scoped only for file nodes | verified (checkpoint 4) |
 | CW-11 | low | cli.mjs:32,386 | `history <dir>` alone parsed as limit | non-numeric first positional → directory, default limit | verified (checkpoint 2) |
 | CW-12 | low | cli.mjs:743 | trailing value-less `--port` binds random port | missing-value error | verified (checkpoint 2) |
 | CW-13 | low | term.mjs | no width-aware wrapping; long paths overflow | wrap/truncate to terminal width | reproduced |
 | CW-14 | low | package.json | no `license` field / LICENSE file | add SPDX license + LICENSE | reproduced |
 | CW-15 | low | package.json:37 | pyright (35MB) hard runtime dep though optional | move to optionalDependencies | reproduced |
 | CW-16 | low | landing layout.tsx:38 | OG lacks image / twitter card | add openGraph.images + twitter | code-confirmed |
-| CW-17 | low | explorer/App.tsx:453 | edge-label filter stale after live sync adds label | reconcile enabled set on graph update | code-confirmed |
+| CW-17 | low | explorer/App.tsx:453 | edge-label filter stale after live sync adds label | reconcile enabled set on graph update (new labels default enabled) | verified (checkpoint 4) |
 | CW-18 | low | cli.mjs:414; sync.mjs:303 | `history 0` says "no commits" though commits exist | distinguish limit 0 from empty | verified (checkpoint 2) |
 
 ### Frameworks / services (audit-frameworks)
@@ -109,6 +109,9 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 - Cycle A (baseline): all six wave-1 audits complete (analyzer 9, CLI/web 18, frameworks 15, guard 10, store/sync 15, MCP 20 = 87 findings).
   - Checkpoint 1 (`af355f3`) = analyzer correctness (AN-01,02,03,05,06,07,09) + 13 regression tests; suite 194/194.
   - Checkpoint 2 = CLI parsing (CW-01,06,11,12,18) + 8 regression tests.
+  - Checkpoint 3 (`3265d04`) = identity/docs CW-02 npm-publication release gate; landing typecheck + build pass.
+  - Checkpoint 4 (`d67171a`) = explorer CW-10/CW-17; rebuilt stale tracked explorer/dist; tsc + vite build pass.
+  - Checkpoint 5 (`fa4a37a`) = analyzer AN-08 class-field arrows (structural + semantic); analyzer-correctness 17/17, core 21/21.
   - Implementation workers (disjoint write scopes, lead integrates/commits): impl-mcp (MCP-01..05,07..19 + CW-04,05 + Relio coexistence), impl-guard (GG-01,02,03,05..10 + Relio hook detection), impl-frameworks (FW-01..15 + GG-04 + AN-04), impl-store (ST-01..15 + MCP-06 + CW-08).
   - Lead lane: CLI output contract (CW-03, MCP-20), explorer (CW-10,17), identity/docs/packaging (CW-02,07,09,13,14,15,16), AN-08, security, integration, cycles B–E, morning report.
 - Cycles B–E: pending.

@@ -1,0 +1,24 @@
+Weavex
+Copyright (c) 2026 Monojit Goswami
+
+This product includes software developed by Monojit Goswami.
+
+Provenance / heritage
+---------------------
+Weavex is derived from the author's earlier "Relio" project. The inherited
+baseline was imported at commit 5f1a8ac ("release: weavex v1.0.0 with Live
+Impact Explorer, CLI polish, and unified weavex mcp setup"), after which the
+project was renamed Relio -> Weavex (package, CLI, docs, and assets) and
+stabilized. Commits after that baseline are Weavex stabilization contributions
+(correctness, reliability, performance, packaging, and documentation).
+
+The Relio name is retained only as historical provenance. Weavex is local-first:
+indexing performs no background AI enrichment, no telemetry, and no external
+network calls. Legacy Relio MCP entries / hooks / skills are detected and
+reported, never silently migrated or removed.
+
+License
+-------
+Licensed under the MIT License (see LICENSE). MIT was selected as a permissive
+default that preserves author attribution; the owner may replace it with their
+preferred license.

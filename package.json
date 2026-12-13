@@ -2,6 +2,7 @@
   "name": "@monojitgoswami69/weavex",
   "version": "1.0.0",
   "description": "Local-first architecture graph, API contract checker, and MCP server for codebases",
+  "license": "MIT",
   "homepage": "https://weavex.mgbuilds.in/",
   "keywords": [
     "cli",

@@ -255,3 +255,7 @@ npm run verify:flagship  # End-to-end Playwright + CLI flagship demo acceptance 
 - If Python semantic resolution falls back to AST-only mode, verify `python3` or `python` is available on `PATH`.
 - If a setup run fails with `Malformed JSON/TOML`, repair the syntax error in that client config file first; Weavex refuses to overwrite malformed user configs.
 - If `weavex` is not on your `PATH`, Weavex records the local Node executable + launcher path cleanly; link or install `weavex` globally for portable team-shared `.mcp.json` / `.codex/config.toml` configs. Restart or reload your coding client after modifying MCP settings.
+
+## License
+
+MIT © Monojit Goswami. See [LICENSE](LICENSE). Weavex is derived from the author's earlier Relio project; see [NOTICE](NOTICE) for provenance and the inherited baseline.
