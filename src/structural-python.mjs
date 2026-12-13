@@ -1788,10 +1788,13 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
           }
         }
         // Unambiguous constructor instance `svc = Service(); svc.run()` or param annotation `svc: Service`
-        if (!targetId && callee.length === 2) {
+        if (!targetId && callee.length === 2 && !rebound.has(callee[0])) {
+          // A parameter shadows any module-level constructor binding of the same name;
+          // only an explicit type annotation may resolve it (never the module variable).
+          const headIsParam = (callerFn?.params ?? []).some((p) => p.replace(/^\*+/, '') === callee[0]);
           const ctorExpr = callerFn?.localBindings?.[callee[0]]
-            ?? moduleVarConstructors.get(`${file}\0${callee[0]}`)
-            ?? (callerFn?.paramTypes?.[callee[0]]?.length === 1 ? callerFn.paramTypes[callee[0]][0] : null);
+            ?? (callerFn?.paramTypes?.[callee[0]]?.length === 1 ? callerFn.paramTypes[callee[0]][0] : null)
+            ?? (headIsParam ? null : moduleVarConstructors.get(`${file}\0${callee[0]}`));
           if (ctorExpr) {
             const clsHit = resolveSymbolRef(file, ctorExpr.split('.'), scopeStr);
             if (clsHit?.kind === 'class' && clsHit.nodeId) {
@@ -1895,15 +1898,23 @@ export function reconcilePythonSemantic(graph, pyFiles, semantic, structuralMeta
   graph.edges = [...edgeMap.values()];
 
   // Merge unresolved: keep non-Python entries and drop structural Python entries superseded by semantic resolution
-  const pyResCallKeys = new Set(
+  // Suppress an unresolved call only at the exact call site (source + line) covered by a
+  // resolved edge — never by last-segment name, which would hide a different receiver's
+  // unresolved call (e.g. other.save() vs self.save()).
+  const pyResCallSites = new Set(
     graph.edges
-      .filter((e) => e.label === 'calls' && (e.source.startsWith('function:') && e.source.includes('.py:')))
-      .map((e) => `${e.source}\0${nodes.get(e.target)?.name ?? ''}`),
+      .filter((e) => e.label === 'calls' && e.source.startsWith('function:') && e.source.includes('.py:'))
+      .map((e) => `${e.source}\0${e.line ?? ''}`),
   );
-  const nonPyUnresolved = (graph.unresolved ?? []).filter((u) => !(u.file?.endsWith('.py') && u.kind === 'import'));
+  // Keep structural import-unresolved for files the semantic pass did not cleanly process
+  // (syntax-error files produce no semantic imports, so their evidence must survive).
+  const nonPyUnresolved = (graph.unresolved ?? []).filter((u) => {
+    if (!(u.file?.endsWith('.py') && u.kind === 'import')) return true;
+    return brokenPyFiles.has(u.file) || !semanticImportedFiles.has(`file:${u.file}`);
+  });
   const mergedUnresolved = [...nonPyUnresolved];
   for (const u of semantic.unresolved ?? []) {
-    if (!pyResCallKeys.has(`${u.from}\0${u.name?.split('.').at(-1) ?? ''}`)) {
+    if (!(u.kind === 'call' && pyResCallSites.has(`${u.from}\0${u.line ?? ''}`))) {
       mergedUnresolved.push(structuredClone(u));
     }
   }

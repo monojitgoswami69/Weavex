@@ -362,6 +362,14 @@ export function extractJsStructural(file, source, rootNode, _language) {
             } else if (right.type === 'function_expression' || right.type === 'arrow_function') {
               exportsMap[prop] = { localName: `exports.${prop}`, kind: 'function', line: right.startPosition.row + 1 };
             }
+          } else if (obj === 'module.exports' && prop && right) {
+            // `module.exports.foo = impl` / `module.exports.bar = function(){}`
+            if (right.type === 'identifier') {
+              const ref = topLevelDecls[right.text];
+              exportsMap[prop] = { localName: right.text, kind: ref?.kind ?? 'var', line: ref?.line ?? line };
+            } else if (right.type === 'function_expression' || right.type === 'arrow_function') {
+              exportsMap[prop] = { localName: `module.exports.${prop}`, kind: 'function', line: right.startPosition.row + 1 };
+            }
           }
         }
       }
@@ -392,6 +400,16 @@ export function extractJsStructural(file, source, rootNode, _language) {
       return b;
     }
     return null;
+  };
+
+  // True when `name` is bound (even to a shadowing null parameter/local) in any
+  // enclosing scope. Distinguishes a shadowed name from a genuinely unbound one
+  // so the hoisted top-level fallback never fabricates an edge past a shadow.
+  const isBoundInScope = (scope, name) => {
+    for (let cur = scope; cur; cur = cur.parent) {
+      if (cur.bindings.has(name)) return true;
+    }
+    return false;
   };
 
   for (const imp of imports) {
@@ -608,7 +626,7 @@ export function extractJsStructural(file, source, rootNode, _language) {
             source: b.source,
             imported: b.imported,
           });
-        } else if (!b && topLevelDecls[callee.text]?.kind === 'function') {
+        } else if (!b && !isBoundInScope(scope, callee.text) && topLevelDecls[callee.text]?.kind === 'function') {
           // Hoisted top-level function declaration not shadowed
           callSites.push({
             callerName: caller.name,
@@ -686,7 +704,7 @@ export function extractJsStructural(file, source, rootNode, _language) {
           tagName: tag.text,
           ...(b?.kind === 'import' ? { kind: 'import', source: b.source, imported: b.imported }
             : b?.kind === 'local' ? { kind: 'local', targetName: b.name, targetLine: b.line }
-            : topLevelDecls[tag.text] ? { kind: 'local', targetName: tag.text, targetLine: topLevelDecls[tag.text].line }
+            : (!isBoundInScope(scope, tag.text) && topLevelDecls[tag.text]) ? { kind: 'local', targetName: tag.text, targetLine: topLevelDecls[tag.text].line }
             : { kind: 'bare' }),
         });
       }
@@ -761,7 +779,8 @@ export function buildTsConfigAliasResolver(configs = {}) {
 
   return (fromFile, specifier) => {
     const cleanFrom = clean(fromFile);
-    const matching = entries.find((e) => !e.dir || cleanFrom.startsWith(`${e.dir}/`)) ?? entries[0];
+    // No covering tsconfig => no alias resolution (never borrow another package's paths).
+    const matching = entries.find((e) => !e.dir || cleanFrom.startsWith(`${e.dir}/`));
     if (!matching) return [];
     const out = [];
     for (const rule of matching.rules) {
@@ -1034,9 +1053,15 @@ export function resolveStructuralJs(jsFiles, graph, appModel = null, configs = {
     if (imp.imported === '*') return { file: targetFile, kind: 'namespace', importedName: '*' };
     const hit = resolveExportedSymbol(targetFile, imp.imported);
     if (hit?.node) return hit;
-    // Direct fallback to non-exported default or same-name declaration in target file if single unambiguous match
-    const fallback = findDeclNode(targetFile, imp.imported === 'default' ? 'default' : imp.imported);
-    return fallback ? { file: targetFile, node: fallback, line: fallback.line, name: fallback.name } : { file: targetFile, importedName: imp.imported };
+    // Only fall back to a same-name declaration when the target file actually exports it.
+    // Importing a non-exported symbol must stay unresolved (no fabricated cross-file edge).
+    const targetExports = facts[clean(targetFile)]?.js?.exports ?? {};
+    const exportKey = imp.imported === 'default' ? 'default' : imp.imported;
+    if (targetExports[exportKey]) {
+      const fallback = findDeclNode(targetFile, exportKey);
+      if (fallback) return { file: targetFile, node: fallback, line: fallback.line, name: fallback.name };
+    }
+    return { file: targetFile, importedName: imp.imported };
   };
 
   const resolveClassMethod = (file, className, methodName, seen = new Set()) => {

@@ -1396,11 +1396,13 @@ export async function analyzePython(files, { applications, pythonBin, mode = 'au
   }
   const edges = new Map();
   for (const edge of [...facts.edges, ...semanticEdges]) edges.set(`${edge.source}\0${edge.target}\0${edge.label}`, edge);
-  const nodeById = new Map(facts.nodes.map((node) => [node.id, node]));
-  const resolvedCalls = new Set([...edges.values()]
+  // Suppress unresolved calls only at the exact resolved call site (source + line),
+  // not by last-segment name (which would hide a different receiver's unresolved call).
+  const resolvedCallSites = new Set([...edges.values()]
     .filter((edge) => edge.label === 'calls')
-    .map((edge) => `${edge.source}\0${nodeById.get(edge.target)?.name ?? ''}`));
-  const unresolved = facts.unresolved.filter((entry) => !resolvedCalls.has(`${entry.from}\0${entry.name?.split('.').at(-1) ?? ''}`));
+    .map((edge) => `${edge.source}\0${edge.line ?? ''}`));
+  const unresolved = facts.unresolved.filter((entry) =>
+    !(entry.kind === 'call' && resolvedCallSites.has(`${entry.from}\0${entry.line ?? ''}`)));
   return {
     unavailable: false,
     pythonStatus: 'active',
