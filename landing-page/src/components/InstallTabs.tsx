@@ -8,16 +8,24 @@ const INSTALL_MODES = [
   {
     id: 'npm',
     label: 'npm global',
-    note: `Verified on npm (${SITE.packageName}@${SITE.packageVersion})`,
+    note: SITE.npmPublished
+      ? `Verified on npm (${SITE.packageName}@${SITE.packageVersion})`
+      : 'Coming soon — not yet published to npm',
     heading: 'Install CLI globally',
-    code: `npm install -g ${SITE.packageName}\nweavex --help\nweavex doctor`,
+    code: SITE.npmPublished
+      ? `npm install -g ${SITE.packageName}\nweavex --help\nweavex doctor`
+      : `# Planned — package not yet published to npm\nnpm install -g ${SITE.packageName}\nweavex --help\nweavex doctor`,
   },
   {
     id: 'npx',
     label: 'npx (zero-install)',
-    note: 'Run inside a target repository outside the Weavex clone',
+    note: SITE.npmPublished
+      ? 'Run inside a target repository outside the Weavex clone'
+      : 'Coming soon — available after npm publication',
     heading: 'Run directly with npx',
-    code: `npx ${SITE.packageName} --help\nnpx ${SITE.packageName} doctor`,
+    code: SITE.npmPublished
+      ? `npx ${SITE.packageName} --help\nnpx ${SITE.packageName} doctor`
+      : `# Planned — package not yet published to npm\nnpx ${SITE.packageName} --help\nnpx ${SITE.packageName} doctor`,
   },
   {
     id: 'source',
@@ -29,7 +37,7 @@ const INSTALL_MODES = [
 ] as const;
 
 export function InstallTabs() {
-  const [activeId, setActiveId] = useState<(typeof INSTALL_MODES)[number]['id']>('npm');
+  const [activeId, setActiveId] = useState<(typeof INSTALL_MODES)[number]['id']>(SITE.npmPublished ? 'npm' : 'source');
   const active = INSTALL_MODES.find((m) => m.id === activeId) ?? INSTALL_MODES[0];
 
   function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, idx: number) {

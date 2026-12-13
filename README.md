@@ -2,7 +2,7 @@
 
 Weavex is a local-first code intelligence CLI that maps your repository’s services, routes, and dependencies into a local graph so you can check blast radius and API contract changes before committing.
 
-Website: [weavex.mgbuilds.in](https://weavex.mgbuilds.in/) · [GitHub](https://github.com/monojitgoswami69/Weavex) · [npm](https://www.npmjs.com/package/@monojitgoswami69/weavex)
+Website: [weavex.mgbuilds.in](https://weavex.mgbuilds.in/) · [GitHub](https://github.com/monojitgoswami69/Weavex) · npm: coming soon (not yet published)
 
 It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, MongoDB, Qdrant, Redis, Docker, Compose, Kubernetes, GitHub Actions, Terraform, manifests, and project documentation inside a local Git repository using Tree-sitter WASM and optional compiler-backed semantic analysis. Indexing needs no background AI enrichment, no API keys, and no external model servers.
 
@@ -15,13 +15,7 @@ It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, Mongo
 
 ## Quick Start
 
-1. **Install Weavex** globally from npm (or run without installing via `npx`):
-   ```sh
-   npm install -g @monojitgoswami69/weavex
-   weavex --help
-   weavex doctor
-   ```
-   Or build and link from source:
+1. **Install Weavex** from source. The package is **not yet published to npm**; `npm install -g` / `npx` will be available after publication.
    ```sh
    git clone https://github.com/monojitgoswami69/Weavex.git
    cd Weavex
@@ -29,6 +23,12 @@ It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, Mongo
    npm --prefix explorer ci
    npm run build:explorer
    npm link
+   ```
+   Once published to npm, global install will be:
+   ```sh
+   npm install -g @monojitgoswami69/weavex
+   weavex --help
+   weavex doctor
    ```
 2. **Navigate to a Git repository**:
    ```sh

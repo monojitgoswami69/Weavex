@@ -61,9 +61,13 @@ export function Footer() {
                 </a>
               </li>
               <li>
-                <a href={SITE.npmUrl} target="_blank" rel="noopener noreferrer">
-                  npm package
-                </a>
+                {SITE.npmPublished ? (
+                  <a href={SITE.npmUrl} target="_blank" rel="noopener noreferrer">
+                    npm package
+                  </a>
+                ) : (
+                  <span title="Not yet published to npm">npm package (coming soon)</span>
+                )}
               </li>
               <li>
                 <a href={`${SITE.githubUrl}/issues`} target="_blank" rel="noopener noreferrer">

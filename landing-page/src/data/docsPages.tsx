@@ -18,7 +18,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
     slug: 'getting-started',
     title: 'Getting started',
     metaTitle: 'Getting started | Weavex Docs',
-    description: 'Requirements, npm/npx and source install options, first commands, and the change-check loop.',
+    description: 'Requirements, source install (npm/npx once published), first commands, and the change-check loop.',
     prev: { href: '/docs', label: 'Overview' },
     next: { href: '/docs/installation', label: 'Installation' },
     render: () => (
@@ -40,12 +40,18 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         </p>
 
         <h2>Shortest setup</h2>
-        <p>Install the published CLI globally from npm or run it with <code>npx</code>:</p>
-        <CodeBlock
-          label="npm global install"
-          code={`npm install -g ${SITE.packageName}\nweavex --help\nweavex doctor`}
-        />
-        <p style={{ marginTop: '0.9rem' }}>Or clone and link from GitHub (see <Link href="/docs/installation">Installation</Link> for details):</p>
+        {SITE.npmPublished ? (
+          <p>Install the published CLI globally from npm or run it with <code>npx</code>:</p>
+        ) : (
+          <p>Weavex is <strong>not yet published to npm</strong>. Clone and link from GitHub source (npm/npx install will be available after publication):</p>
+        )}
+        {SITE.npmPublished && (
+          <CodeBlock
+            label="npm global install"
+            code={`npm install -g ${SITE.packageName}\nweavex --help\nweavex doctor`}
+          />
+        )}
+        <p style={{ marginTop: '0.9rem' }}>Clone and link from GitHub (see <Link href="/docs/installation">Installation</Link> for details):</p>
         <CodeBlock
           label="source setup"
           code={`git clone ${SITE.githubUrl}.git\ncd Weavex\nnpm ci\nnpm --prefix explorer ci\nnpm run build:explorer\nnpm link`}
@@ -79,7 +85,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
     slug: 'installation',
     title: 'Installation',
     metaTitle: 'Installation | Weavex Docs',
-    description: 'Install @monojitgoswami69/weavex via npm/npx or build and link from GitHub source.',
+    description: 'Build and link @monojitgoswami69/weavex from GitHub source (npm/npx install once published).',
     prev: { href: '/docs/getting-started', label: 'Getting started' },
     next: { href: '/docs/configuration', label: 'Configuration' },
     render: () => (
@@ -87,20 +93,37 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <p className="crumbs"><Link href="/docs">Docs</Link> / Installation</p>
         <h1>Installation</h1>
         <p>
-          The published npm package is <code>{SITE.packageName}</code> (release <code>{SITE.packageVersion}</code>) with executable entry <code>bin/weavex.js</code> exposing the <code>weavex</code> command. You can install from npm or build from the GitHub source repository.
+          {SITE.npmPublished ? (
+            <>The published npm package is <code>{SITE.packageName}</code> (release <code>{SITE.packageVersion}</code>) with executable entry <code>bin/weavex.js</code> exposing the <code>weavex</code> command. You can install from npm or build from the GitHub source repository.</>
+          ) : (
+            <>The package is <code>{SITE.packageName}</code> (release <code>{SITE.packageVersion}</code>) with executable entry <code>bin/weavex.js</code> exposing the <code>weavex</code> command. It is <strong>not yet published to npm</strong>; build and link from the GitHub source repository. npm/npx install will be available after publication.</>
+          )}
         </p>
 
         <div className="callout pink">
-          <p>Do not download standalone binaries from unofficial sites. Install only via npm (<code>{SITE.packageName}</code>) or by cloning <a href={SITE.githubUrl} target="_blank" rel="noopener noreferrer">{SITE.githubUrl}</a>.</p>
+          <p>Do not download standalone binaries from unofficial sites. Install only by cloning <a href={SITE.githubUrl} target="_blank" rel="noopener noreferrer">{SITE.githubUrl}</a>{SITE.npmPublished ? <> or via npm (<code>{SITE.packageName}</code>)</> : null}.</p>
         </div>
 
-        <h2>Install from npm or run with npx</h2>
-        <CodeBlock
-          label="npm / npx"
-          code={`# Global install (exposes \`weavex\` on PATH)\nnpm install -g ${SITE.packageName}\nweavex --help\n\n# Or run without global installation (outside the Weavex repo)\nnpx ${SITE.packageName} --help`}
-        />
+        {SITE.npmPublished ? (
+          <>
+            <h2>Install from npm or run with npx</h2>
+            <CodeBlock
+              label="npm / npx"
+              code={`# Global install (exposes \`weavex\` on PATH)\nnpm install -g ${SITE.packageName}\nweavex --help\n\n# Or run without global installation (outside the Weavex repo)\nnpx ${SITE.packageName} --help`}
+            />
+          </>
+        ) : (
+          <>
+            <h2>npm / npx (coming soon)</h2>
+            <p>The package is not yet published to npm. Once published, you will be able to run:</p>
+            <CodeBlock
+              label="planned npm / npx"
+              code={`# Available after npm publication\nnpm install -g ${SITE.packageName}\nweavex --help\nnpx ${SITE.packageName} --help`}
+            />
+          </>
+        )}
         <p style={{ marginTop: '0.8rem' }}>
-          The npm package includes prebuilt <code>explorer/dist</code> assets, Tree-sitter WASMs, TypeScript, and Pyright.
+          The package includes prebuilt <code>explorer/dist</code> assets, Tree-sitter WASMs, TypeScript, and Pyright.
         </p>
 
         <h2>Clone and build from source</h2>

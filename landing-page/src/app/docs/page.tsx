@@ -18,14 +18,14 @@ export default function DocsOverviewPage() {
 
       <div className="callout yellow">
         <p>
-          <strong>Verified against the CLI and package.</strong> These docs match the command handlers in <code>src/cli.mjs</code> and the npm package <code>{SITE.packageName}@{SITE.packageVersion}</code>.
+          <strong>Verified against the CLI in this repository.</strong> These docs match the command handlers in <code>src/cli.mjs</code> for package <code>{SITE.packageName}</code> (not yet published to npm).
         </p>
       </div>
 
       <h2>Read in order</h2>
       <ol>
         <li><Link href="/docs/getting-started">Getting started</Link>: requirements, quick setup, and first commands.</li>
-        <li><Link href="/docs/installation">Installation</Link>: npm/npx install, building from source, OS notes, and uninstall.</li>
+        <li><Link href="/docs/installation">Installation</Link>: building from source (npm/npx once published), OS notes, and uninstall.</li>
         <li><Link href="/docs/configuration">Configuration</Link>: analysis modes, environment variables, and loopback Explorer settings.</li>
         <li><Link href="/docs/commands">Commands</Link>: full CLI command reference and exit codes.</li>
         <li><Link href="/docs/architecture">Architecture</Link>: indexing pipeline, schema nodes, edge direction, Git guards, and Explorer.</li>

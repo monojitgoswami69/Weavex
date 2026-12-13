@@ -25,7 +25,7 @@ const FAQS: FaqEntry[] = [
     q: 'How do I install the Weavex CLI?',
     a: (
       <>
-        Install globally with <code>npm install -g @monojitgoswami69/weavex</code> (or run <code>npx @monojitgoswami69/weavex --help</code>), or clone from GitHub, build the Explorer, and run <code>npm link</code>. Details are in <Link href="/docs/installation">Installation</Link>.
+        Clone from GitHub, build the Explorer, and run <code>npm link</code>. Weavex is <strong>not yet published to npm</strong>; <code>npm install -g @monojitgoswami69/weavex</code> and <code>npx @monojitgoswami69/weavex --help</code> will be available after publication. Details are in <Link href="/docs/installation">Installation</Link>.
       </>
     ),
   },
