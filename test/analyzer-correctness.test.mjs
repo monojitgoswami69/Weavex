@@ -142,3 +142,37 @@ test('AN-06: reconcile keeps import-unresolved for syntax-error Python files', (
   assert.ok((out.unresolved ?? []).some((u) => u.kind === 'import' && u.name === 'nonexistent_module_xyz'),
     `import-unresolved evidence lost for broken file: ${JSON.stringify(out.unresolved)}`);
 });
+
+// AN-08: class fields initialized with a function/arrow are method symbols.
+test('AN-08: class-field arrow is extracted as a method symbol (structural)', async () => {
+  const g = await analyze({
+    'a.ts': 'export class A {\n  handler = () => { return 1; };\n  run() { return this.handler(); }\n}\n',
+  }, null, null, STRUCTURAL);
+  const node = g.nodes.find((n) => n.id === 'function:a.ts:A.handler');
+  assert.ok(node, `class-field arrow not extracted: ${g.nodes.filter((n) => n.type === 'function').map((n) => n.id).join(', ')}`);
+  assert.equal(node.className, 'A');
+});
+
+test('AN-08: JS class-field function expression is extracted (structural)', async () => {
+  const g = await analyze({
+    'a.js': 'class B {\n  cb = function () { return 2; };\n}\n',
+  }, null, null, STRUCTURAL);
+  assert.ok(g.nodes.some((n) => n.id === 'function:a.js:B.cb'), 'JS class-field function not extracted');
+});
+
+test('AN-08 control: non-function class field is not a function symbol', async () => {
+  const g = await analyze({
+    'a.ts': 'export class A {\n  count = 0;\n  handler = () => 1;\n}\n',
+  }, null, null, STRUCTURAL);
+  assert.ok(!g.nodes.some((n) => n.id === 'function:a.ts:A.count'), 'non-function field wrongly extracted');
+  assert.ok(g.nodes.some((n) => n.id === 'function:a.ts:A.handler'));
+});
+
+test('AN-08: class-field arrow call resolves in auto (semantic) mode', async () => {
+  const g = await analyze({
+    'a.ts': 'export class A {\n  handler = () => { return 1; };\n  run() { return this.handler(); }\n}\n',
+  });
+  assert.ok(g.nodes.some((n) => n.id === 'function:a.ts:A.handler'), 'semantic: field arrow missing');
+  assert.ok(calls(g).includes('function:a.ts:A.run -> function:a.ts:A.handler'),
+    `semantic call not resolved: ${calls(g).join(', ')}`);
+});

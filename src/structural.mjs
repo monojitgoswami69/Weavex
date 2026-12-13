@@ -276,12 +276,24 @@ function extract(file, source, root, language) {
       const property = getField(node, 'name') ?? node.namedChildren[0];
       return textOf(property).replace(/^['"]|['"]$/g, '') || null;
     }
+    if (node.type === 'field_definition' || node.type === 'public_field_definition') {
+      const property = node.namedChildren.find((c) => c.type === 'property_identifier' || c.type === 'identifier');
+      return textOf(property).replace(/^['"]|['"]$/g, '') || null;
+    }
     return null;
   };
   const isFunctionValueDeclaration = (node) => {
     if (python || node.type !== 'variable_declarator') return false;
     const value = getField(node, 'value');
     return value && ['arrow_function', 'function_expression', 'generator_function'].includes(value.type);
+  };
+  // AN-08: a class field initialized with a function/arrow is a method symbol
+  // (e.g. `handler = () => {}`), not just a property. Extract it so calls resolve.
+  const isClassFunctionField = (node) => {
+    if (python || (node.type !== 'public_field_definition' && node.type !== 'field_definition')) return false;
+    const fnTypes = ['arrow_function', 'function_expression', 'generator_function'];
+    const value = getField(node, 'value') ?? node.namedChildren.find((c) => fnTypes.includes(c.type));
+    return !!value && fnTypes.includes(value.type);
   };
   const isErrorNode = (node) => node.isError || node.isMissing;
   const visit = (node, parentId, scopeNames, className) => {
@@ -320,7 +332,7 @@ function extract(file, source, root, language) {
       ['arrow_function', 'function_expression', 'generator_function'].includes(getField(node, 'right')?.type);
     const left = assignment ? getField(node, 'left') : null;
     const assigned = left && /^(?:[\w$]+\.)*[\w$]+$/.test(left.text) ? left.text : null;
-    const declaration = assigned || definitionKinds.has(node.type) || isFunctionValueDeclaration(node) || anonymousDefault;
+    const declaration = assigned || definitionKinds.has(node.type) || isFunctionValueDeclaration(node) || isClassFunctionField(node) || anonymousDefault;
     if (declaration) {
       const name = assigned ? assigned.split('.').at(-1) : nameOf(node) ?? (node.type === 'variable_declarator' ? textOf(getField(node, 'name')) : defaultExport ? 'default' : null);
       if (name) {

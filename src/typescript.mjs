@@ -175,6 +175,7 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     const assignedName = () => {
       const parent = decl.parent;
       if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
+      if (ts.isPropertyDeclaration(parent) && parent.initializer === decl && ts.isIdentifier(parent.name)) return parent.name.text;
       if (ts.isBinaryExpression(parent) && parent.right === decl && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
         const left = parent.left;
         if (ts.isPropertyAccessExpression(left)) return left.name.text;
@@ -195,7 +196,7 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     }
     if (!name) return null;
     const mappedDecl = (ts.isFunctionExpression(decl) || ts.isArrowFunction(decl)) &&
-      (ts.isVariableDeclaration(decl.parent) || (ts.isBinaryExpression(decl.parent) && decl.parent.right === decl))
+      (ts.isVariableDeclaration(decl.parent) || ts.isPropertyDeclaration(decl.parent) || (ts.isBinaryExpression(decl.parent) && decl.parent.right === decl))
       ? decl.parent : decl;
     const line = sf.getLineAndCharacterOfPosition(mappedDecl.getStart(sf)).line + 1;
     let candidates = graphDecls.get(`${fileName}\0${line}\0${name}`) ?? [];
@@ -205,8 +206,9 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     }
     if (!candidates.length) return null;
     if (ts.isClassLike(decl)) return candidates.find((n) => n.type === 'class') ?? candidates[0];
-    if (decl.parent && ts.isClassLike(decl.parent) && decl.parent.name) {
-      const method = candidates.find((n) => n.className === decl.parent.name.text);
+    const classParent = decl.parent && ts.isPropertyDeclaration(decl.parent) ? decl.parent.parent : decl.parent;
+    if (classParent && ts.isClassLike(classParent) && classParent.name) {
+      const method = candidates.find((n) => n.className === classParent.name.text);
       if (method) return method;
     }
     return candidates.find((n) => n.type === 'function') ?? candidates[0];
