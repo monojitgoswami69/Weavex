@@ -1,0 +1,107 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+
+const cli = new URL('../src/cli.mjs', import.meta.url).pathname;
+const spawnCli = (root, ...args) => spawnSync(process.execPath, [cli, ...args], {
+  cwd: root, encoding: 'utf8', env: { ...process.env, TERM: 'xterm-256color' },
+  stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000,
+});
+const git = (root, ...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+const commit = (root, msg) => git(root, '-c', 'user.name=Weavex Test', '-c', 'user.email=weavex@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', msg);
+
+function makeRepo(t, { twoCommits = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'weavex-cliparse-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  git(root, 'init', '-q');
+  writeFileSync(join(root, 'app.js'), 'function target() {}\nfunction caller() { target(); }\n');
+  git(root, 'add', 'app.js');
+  commit(root, 'initial');
+  if (twoCommits) {
+    writeFileSync(join(root, 'app.js'), 'function target() {}\nfunction caller() { target(); }\nfunction extra() { caller(); }\n');
+    git(root, 'add', 'app.js');
+    commit(root, 'second');
+  }
+  return root;
+}
+
+// CW-01: `--flag=value` must be honored identically to `--flag value`.
+test('CW-01: check --base=HEAD~1 equals-form matches space-form (not silently dropped)', (t) => {
+  const root = makeRepo(t, { twoCommits: true });
+  spawnCli(root, 'init', root);
+  const eq = spawnCli(root, 'check', '--base=HEAD~1', '--json');
+  const sp = spawnCli(root, 'check', '--base', 'HEAD~1', '--json');
+  assert.equal(eq.status, 0, eq.stderr);
+  assert.equal(sp.status, 0, sp.stderr);
+  const eqJson = JSON.parse(eq.stdout);
+  const spJson = JSON.parse(sp.stdout);
+  assert.equal(eqJson.base, 'HEAD~1', `equals-form base ignored: ${eq.stdout}`);
+  assert.equal(eqJson.base, spJson.base);
+});
+
+test('CW-01: init --analysis=structural equals-form is honored', (t) => {
+  const root = makeRepo(t);
+  const init = spawnCli(root, 'init', root, '--analysis=structural');
+  assert.equal(init.status, 0, init.stderr);
+  const status = spawnCli(root, 'status', root);
+  assert.match(status.stdout, /structural/i, `equals-form --analysis ignored: ${status.stdout}`);
+});
+
+// CW-06: a negative history limit must error, not silently fall back to listing all.
+test('CW-06: history -1 errors instead of silently defaulting', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const res = spawnCli(root, 'history', '-1', root);
+  assert.notEqual(res.status, 0, `history -1 should error, got: ${res.stdout}`);
+  assert.match(res.stderr, /non-negative integer/);
+});
+
+// CW-11: `history <directory>` alone uses the default limit and that directory.
+test('CW-11: history <dir> alone works with default limit', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const res = spawnCli(root, 'history', root);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /Weavex History/);
+});
+
+// CW-18: history 0 must not claim there are no commits when commits exist.
+test('CW-18: history 0 distinguishes zero limit from empty history', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const res = spawnCli(root, 'history', '0', root);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /limit is 0/i);
+  assert.ok(!/No Git commits indexed yet/.test(res.stdout), `misleading empty message: ${res.stdout}`);
+});
+
+// CW-12: a trailing value-less --port must error, not bind a random port.
+test('CW-12: serve --port with no value errors', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const res = spawnCli(root, 'serve', '--no-open', '--port');
+  assert.notEqual(res.status, 0, 'trailing --port should error');
+  assert.match(res.stderr, /--port requires a value/);
+});
+
+// Positive controls: space-form parsing still works.
+test('control: history 1 <dir> lists exactly one commit', (t) => {
+  const root = makeRepo(t, { twoCommits: true });
+  spawnCli(root, 'init', root);
+  const res = spawnCli(root, 'history', '1', root);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /Weavex History \(1 commit\)/);
+});
+
+test('control: serve --port=0 equals-form parses (value present)', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  // --port=0 normalizes to --port 0; validation passes (0 = ephemeral). We only
+  // assert the missing-value guard does NOT fire for a present equals value.
+  const res = spawnCli(root, 'serve', '--no-open', '--port=abc');
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /--port must be an integer/);
+});

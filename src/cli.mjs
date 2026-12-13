@@ -8,7 +8,19 @@ import { history, sync, watch } from './sync.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
 import { createFormatter, formatCount, formatShortDate, formatTimestamp } from './term.mjs';
 
-const [command, ...args] = process.argv.slice(2);
+const [command, ...rawArgs] = process.argv.slice(2);
+// Normalize `--flag=value` into `--flag value` so every parser (flagValue,
+// getPositionalArgs, args.includes) treats both forms identically. Previously the
+// equals form was silently dropped, causing wrong defaults (e.g. --base=HEAD~1).
+const args = [];
+for (const token of rawArgs) {
+  if (token.startsWith('--') && token.includes('=')) {
+    const eq = token.indexOf('=');
+    args.push(token.slice(0, eq), token.slice(eq + 1));
+  } else {
+    args.push(token);
+  }
+}
 
 function flagValue(name) {
   const idx = args.indexOf(name);
@@ -22,20 +34,27 @@ function getPositionalArgs() {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (takesValue.has(arg)) { i++; continue; }
-    if (arg.startsWith('-')) continue;
+    if (arg.startsWith('-')) {
+      // A negative integer is a positional limit for `history`, not an unknown flag.
+      if (command === 'history' && /^-\d+$/.test(arg)) result.push(arg);
+      continue;
+    }
     result.push(arg);
   }
   return result;
 }
 
 const positional = getPositionalArgs();
-const historyLimit = command === 'history' ? positional[0] : undefined;
+const historyFirst = command === 'history' ? positional[0] : undefined;
+// `history <directory>` (non-numeric first positional) means directory, default limit.
+const historyDirFirst = command === 'history' && historyFirst !== undefined && !/^-?\d+$/.test(historyFirst);
+const historyLimit = historyDirFirst ? undefined : historyFirst;
 const mcpActions = new Set(['install', 'list', 'remove', 'skills']);
 const mcpSkillSub = positional[0] === 'skills' ? positional[1] : undefined;
 const skillActions = new Set(['list', 'print', 'install', 'remove']);
 const root = resolve(
   (command === 'history' || command === 'guard'
-    ? positional[1]
+    ? (command === 'history' && historyDirFirst ? positional[0] : positional[1])
     : command === 'mcp'
       ? (positional[0] === 'skills'
           ? (skillActions.has(positional[1]) ? positional[2] : positional[1])
@@ -414,7 +433,7 @@ try {
     } else if (!revisions.length) {
       fmt.print([
         `${fmt.heading(`${fmt.sym.diamond} Weavex History`)}`,
-        `  ${fmt.dim('No Git commits indexed yet.')}`,
+        `  ${fmt.dim(limit === 0 ? 'History limit is 0 — no commits requested.' : 'No Git commits indexed yet.')}`,
       ]);
     } else {
       const lines = [
@@ -741,6 +760,9 @@ try {
       throw new Error(`Weavex is not initialized in ${root}. Run "weavex init" first.`);
     }
     const portRaw = flagValue('--port');
+    if (args.includes('--port') && portRaw === undefined) {
+      throw new Error('--port requires a value');
+    }
     const port = portRaw !== undefined ? Number(portRaw) : 0;
     if (portRaw !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
       throw new Error('--port must be an integer between 0 and 65535');
