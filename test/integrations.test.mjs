@@ -112,8 +112,8 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
 
   const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), PATH: `${pathBin}:${process.env.PATH}` };
 
-  // 1. Non-interactive setup without --yes MUST fail without modifying any file
-  const denied = spawnSync(process.execPath, [CLI_PATH, 'integrations', 'setup', repo, '--client', 'codex', '--scope', 'user'], {
+  // 1. Non-interactive install without --yes MUST fail without modifying any file
+  const denied = spawnSync(process.execPath, [CLI_PATH, 'mcp', 'install', repo, '--agent', 'codex', '--scope', 'global', '--skills', 'no'], {
     env,
     encoding: 'utf8',
   });
@@ -121,8 +121,16 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
   assert.match(denied.stderr, /--yes/);
   assert.equal(readFileSync(join(home, '.codex', 'config.toml'), 'utf8').includes('mcp_servers.weavex'), false);
 
+  // Missing --agent or --scope in non-interactive mode fails with clear validation errors
+  const missingAgent = spawnSync(process.execPath, [CLI_PATH, 'mcp', 'install', repo, '--scope', 'global', '--yes'], { env, encoding: 'utf8' });
+  assert.notEqual(missingAgent.status, 0);
+  assert.match(missingAgent.stderr, /--agent is required/i);
+  const missingScope = spawnSync(process.execPath, [CLI_PATH, 'mcp', 'install', repo, '--agent', 'codex', '--yes'], { env, encoding: 'utf8' });
+  assert.notEqual(missingScope.status, 0);
+  assert.match(missingScope.stderr, /--scope.*required/i);
+
   // 2. Dry-run previews changes cleanly without touching disk or creating backups
-  const dry = spawnSync(process.execPath, [CLI_PATH, 'integrations', 'setup', repo, '--client', 'codex,claude-code,opencode,cursor,antigravity', '--scope', 'user', '--dry-run'], {
+  const dry = spawnSync(process.execPath, [CLI_PATH, 'mcp', 'install', repo, '--agent', 'codex,claude-code,opencode,cursor,antigravity', '--scope', 'global', '--skills', 'no', '--dry-run'], {
     env,
     encoding: 'utf8',
   });
@@ -131,14 +139,15 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
   assert.equal(existsSync(join(home, '.cursor', 'mcp.json')), false);
   assert.equal(readdirSync(join(home, '.codex')).some((f) => f.includes('.bak.')), false);
 
-  // 3. Explicit --yes setup across user-level clients validates real `weavex mcp <repo>` launch & writes cleanly
+  // 3. Explicit --yes setup across global-level clients + optional skills validates real `weavex mcp <repo>` launch & writes cleanly
   const setupUser = spawnSync(
     process.execPath,
-    [CLI_PATH, 'integrations', 'setup', repo, '--client', 'codex,claude-code,opencode,cursor,antigravity,copilot', '--scope', 'user', '--yes'],
+    [CLI_PATH, 'mcp', 'install', repo, '--agent', 'codex,claude-code,opencode,cursor,antigravity,copilot', '--scope', 'global', '--skills', 'yes', '--yes'],
     { env, encoding: 'utf8' },
   );
   assert.equal(setupUser.status, 0, setupUser.stderr);
-  assert.match(setupUser.stdout, /Validated MCP startup/);
+  assert.match(setupUser.stdout, /Validated MCP server startup/);
+  assert.equal(existsSync(join(home, '.claude', 'skills', 'weavex', 'SKILL.md')), true);
 
   // Verify backups & preserved comments & unrelated servers & 0600 mode for new user files
   const codexAfter = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
@@ -163,14 +172,15 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
   assert.equal(statSync(join(home, '.cursor', 'mcp.json')).mode & 0o777, 0o600);
   assert.equal(JSON.parse(readFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers.weavex.command, 'weavex');
 
-  // 4. Project-level setup for copilot (.vscode/mcp.json uses `servers`) preserves comments; antigravity reports unsupported honestly
+  // 4. Project-level setup for copilot (.vscode/mcp.json uses `servers`) preserves comments; antigravity reports unsupported MCP honestly while installing project skill
   const setupProj = spawnSync(
     process.execPath,
-    [CLI_PATH, 'integrations', 'setup', repo, '--client', 'copilot,antigravity', '--scope', 'project', '--yes'],
+    [CLI_PATH, 'mcp', 'install', repo, '--agent', 'copilot,antigravity', '--scope', 'project', '--skills', 'yes', '--yes'],
     { env, encoding: 'utf8' },
   );
   assert.equal(setupProj.status, 0, setupProj.stderr);
-  assert.match(setupProj.stdout, /Antigravity:.*global/i);
+  assert.match(setupProj.stdout, /Antigravity.*global/i);
+  assert.equal(existsSync(join(repo, '.agents', 'skills', 'weavex', 'SKILL.md')), true);
   const vsText = readFileSync(join(repo, '.vscode', 'mcp.json'), 'utf8');
   assert.match(vsText, /\/\/ Workspace Copilot MCP/);
   const vsParsed = parseJsonConfig(vsText, { allowComments: true });
@@ -192,7 +202,7 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
   // 6. Safe removal removes ONLY Weavex, preserving comments and unrelated servers
   const removed = spawnSync(
     process.execPath,
-    [CLI_PATH, 'integrations', 'remove', repo, '--client', 'codex,claude-code,opencode,copilot', '--scope', 'all', '--yes'],
+    [CLI_PATH, 'mcp', 'remove', repo, '--agent', 'codex,claude-code,opencode,copilot', '--scope', 'all', '--yes'],
     { env, encoding: 'utf8' },
   );
   assert.equal(removed.status, 0, removed.stderr);
@@ -288,10 +298,10 @@ test('skills print, explicit install, backup, safe remove, and zero inference/ne
   const aiUrl = `http://127.0.0.1:${server.address().port}/v1/chat/completions`;
   t.after(() => server.close());
 
-  const env = { ...process.env, HOME: home, WEAVEX_AI_URL: aiUrl, WEAVEX_AI_MODEL: 'tripwire' };
+  const env = { ...process.env, HOME: home };
 
   // 1. Print without writing anything
-  const printed = spawnSync(process.execPath, [CLI_PATH, 'skills', 'print', repo], { env, encoding: 'utf8' });
+  const printed = spawnSync(process.execPath, [CLI_PATH, 'mcp', 'skills', 'print', repo], { env, encoding: 'utf8' });
   assert.equal(printed.status, 0);
   assert.match(printed.stdout, /get_weavex_status/);
   assert.match(printed.stdout, /get_blast_radius/);
@@ -301,7 +311,7 @@ test('skills print, explicit install, backup, safe remove, and zero inference/ne
   assert.match(generic, /AGENTS\.md/);
 
   // 2. Dry-run skill install writes nothing
-  const dry = spawnSync(process.execPath, [CLI_PATH, 'skills', 'install', repo, '--client', 'claude-code', '--scope', 'project', '--dry-run'], {
+  const dry = spawnSync(process.execPath, [CLI_PATH, 'mcp', 'skills', 'install', repo, '--agent', 'claude-code', '--scope', 'project', '--dry-run'], {
     env,
     encoding: 'utf8',
   });
@@ -309,7 +319,7 @@ test('skills print, explicit install, backup, safe remove, and zero inference/ne
   assert.equal(existsSync(join(repo, '.claude')), false);
 
   // 3. Install to explicitly selected client/scope only
-  const installed = spawnSync(process.execPath, [CLI_PATH, 'skills', 'install', repo, '--client', 'claude-code', '--scope', 'project', '--yes'], {
+  const installed = spawnSync(process.execPath, [CLI_PATH, 'mcp', 'skills', 'install', repo, '--agent', 'claude-code', '--scope', 'project', '--yes'], {
     env,
     encoding: 'utf8',
   });
@@ -334,32 +344,38 @@ test('skills print, explicit install, backup, safe remove, and zero inference/ne
   assert.equal(networkHits, 0, 'integrations and skills must trigger zero inference/network calls');
 });
 
-test('interactive confirmation decline leaves configuration and skill files untouched', async (t) => {
-  const { runIntegrationsCommand, runSkillsCommand } = await import('../src/integrations-cli.mjs');
+test('interactive confirmation decline and full wizard flow preserve unrelated files and honor skill selection', async (t) => {
+  const { runMcpCommand } = await import('../src/integrations-cli.mjs');
   const { home, repo } = makeSandbox(t);
   let promptAsked = 0;
 
-  const resInteg = await runIntegrationsCommand({
-    subcommand: 'setup',
-    args: ['--client', 'cursor', '--scope', 'project'],
-    root: repo,
-    homeDir: home,
-    isTTY: true,
-    confirmFn: async () => { promptAsked++; return false; },
-  });
-  assert.equal(resInteg?.aborted, true);
-  assert.equal(existsSync(join(repo, '.cursor', 'mcp.json')), false);
-
-  const resSkill = await runSkillsCommand({
+  const resAbort = await runMcpCommand({
     subcommand: 'install',
-    args: ['--client', 'cursor', '--scope', 'project'],
+    args: ['--agent', 'cursor', '--scope', 'project', '--skills', 'yes'],
     root: repo,
     homeDir: home,
     isTTY: true,
     confirmFn: async () => { promptAsked++; return false; },
   });
-  assert.equal(resSkill?.aborted, true);
+  assert.equal(resAbort?.aborted, true);
+  assert.equal(existsSync(join(repo, '.cursor', 'mcp.json')), false);
   assert.equal(existsSync(join(repo, '.cursor', 'skills', 'weavex', 'SKILL.md')), false);
+
+  const resWizard = await runMcpCommand({
+    subcommand: 'install',
+    args: [],
+    root: repo,
+    homeDir: home,
+    isTTY: true,
+    selectClientsFn: async () => ['cursor'],
+    selectScopeFn: async () => 'global',
+    selectSkillsFn: async () => true,
+    confirmFn: async () => { promptAsked++; return true; },
+  });
+  assert.equal(resWizard?.scope, 'user');
+  assert.equal(resWizard?.installSkills, true);
+  assert.equal(existsSync(join(home, '.cursor', 'mcp.json')), true);
+  assert.equal(existsSync(join(home, '.cursor', 'skills', 'weavex', 'SKILL.md')), true);
   assert.equal(promptAsked, 2);
 });
 

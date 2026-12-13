@@ -69,7 +69,7 @@ const WORKFLOW_STEPS = [
     title: 'Connect MCP agents by choice',
     body: (
       <>
-        <code>weavex mcp</code> serves stdio JSON-RPC. <code>weavex integrations</code> and <code>weavex skills</code> preview configs and write only after confirmation.
+        <code>weavex mcp</code> serves stdio JSON-RPC. <code>weavex mcp install</code> and <code>weavex mcp skills</code> preview configs and write only after confirmation.
       </>
     ),
   },

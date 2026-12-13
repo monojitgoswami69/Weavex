@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { analyze } from '../src/analyze.mjs';
 import { buildChangeReport, formatChangeReportText, analyzeChangeReport } from '../src/change-intelligence.mjs';
 import { selectAffectedTests } from '../src/test-selector.mjs';
-import { answerQuestion, startServer } from '../src/server.mjs';
+import { startServer } from '../src/server.mjs';
 import { initStore, openStore } from '../src/store.mjs';
 import { history, sync } from '../src/sync.mjs';
 import { createWorktreeAnalyzer } from '../src/worktree.mjs';
@@ -128,14 +128,11 @@ test('selectAffectedTests classifies runners cleanly and handles repositories wi
   assert.ok(sel.commands.some((c) => c.command.startsWith('pytest ')));
 });
 
-test('server exposes /api/changes, /api/tests/affected, commit metadata in /api/revisions, SSE change-report, and breaking AI answers without raw source', async () => {
+test('server exposes /api/changes, /api/tests/affected, commit metadata in /api/revisions, and SSE change-report without assistant routes', async () => {
   const repo = makeTempGitRepo();
   let store;
   let server;
-  let capturedAiPayload = null;
   const origFetch = globalThis.fetch;
-  const origUrl = process.env.WEAVEX_AI_URL;
-  const origModel = process.env.WEAVEX_AI_MODEL;
 
   try {
     repo.write('package.json', JSON.stringify({ name: 'srv-demo', private: true, workspaces: ['apps/*'] }));
@@ -200,52 +197,13 @@ app.listen(3021);
     assert.equal(revDiff.target, rev2);
     assert.equal(revDiff.summary.breakingChanges, 0);
 
-    // Offline assistant query
-    delete process.env.WEAVEX_AI_URL;
-    const offlineAns = await origFetch(`${server.url}/api/assistant`, {
+    const assistantResp = await origFetch(`${server.url}/api/assistant`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ question: 'What did I just break?', revision: 'WORKTREE' }),
-    }).then((r) => r.json());
-    assert.equal(offlineAns.mode, 'local-search');
-    assert.match(offlineAns.answer, /username/i);
-    assert.match(offlineAns.answer, /Profile\.tsx/i);
-
-    // Mocked LLM assistant query verifying no raw source body crosses boundary
-    process.env.WEAVEX_AI_URL = 'http://mock-ai.local/v1/chat/completions';
-    process.env.WEAVEX_AI_MODEL = 'mock-model';
-    globalThis.fetch = async (url, init) => {
-      if (String(url).startsWith('http://mock-ai.local/')) {
-        capturedAiPayload = JSON.parse(init.body);
-        return new Response(JSON.stringify({
-          choices: [{
-            message: {
-              content: 'Check apps/web/src/Profile.tsx because GET /api/profile removed username.',
-            },
-          }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-      return origFetch(url, init);
-    };
-
-    const aiAns = await answerQuestion(
-      { question: 'What did I just change and what could break?', revision: 'WORKTREE' },
-      {
-        loadRevision: (rev) => store.load(rev === 'HEAD' ? rev2 : rev),
-        listRevisions: () => store.list(),
-        getChangeReport: async () => changesResp,
-      },
-    );
-    assert.equal(aiAns.mode, 'ai');
-    assert.ok(capturedAiPayload, 'expected AI endpoint call');
-    const serialized = JSON.stringify(capturedAiPayload);
-    assert.ok(!serialized.includes('app.listen(3021)'), 'raw source code must not be sent in AI prompt');
+    });
+    assert.equal(assistantResp.status, 404);
   } finally {
-    globalThis.fetch = origFetch;
-    if (origUrl === undefined) delete process.env.WEAVEX_AI_URL;
-    else process.env.WEAVEX_AI_URL = origUrl;
-    if (origModel === undefined) delete process.env.WEAVEX_AI_MODEL;
-    else process.env.WEAVEX_AI_MODEL = origModel;
     await server?.close();
     store?.close();
     repo.cleanup();

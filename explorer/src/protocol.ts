@@ -17,6 +17,8 @@ export interface GraphRequest {
   kind: 'graph';
   nodes: WeavexNodeLite[];
   edges: WeavexEdgeLite[];
+  /** Preserve existing node positions, region layout, and service hues (e.g. revision switches). */
+  preserveLayout?: boolean;
 }
 
 export interface WeavexNodeLite {

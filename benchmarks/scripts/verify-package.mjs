@@ -75,10 +75,12 @@ class Job:
   const doctorOut = runCli('doctor');
   assert.match(doctorOut, /Weavex diagnostics/);
 
-  // Verify integration & skill commands + pre-init MCP before running init
-  const listOut = JSON.parse(runCli('integrations', 'list', '--json', projectDir));
+  // Verify MCP setup & skill commands + pre-init MCP before running init
+  const listOut = JSON.parse(runCli('mcp', 'list', '--json', projectDir));
   assert.ok(listOut.clients.some(c => c.id === 'codex') && listOut.clients.some(c => c.id === 'claude-code'));
-  const skillPrint = runCli('skills', 'print');
+  const dryInstall = runCli('mcp', 'install', projectDir, '--agent', 'cursor', '--scope', 'project', '--skills', 'yes', '--dry-run');
+  assert.match(dryInstall, /Dry-run complete\. No files were modified/);
+  const skillPrint = runCli('mcp', 'skills', 'print');
   assert.match(skillPrint, /get_weavex_status/);
   const preInitMcp = execFileSync(weavexBin, ['mcp', projectDir], {
     cwd: projectDir,
@@ -107,7 +109,10 @@ class Job:
   execFileSync('git', ['add', 'server.js', 'worker.py'], { cwd: projectDir });
   execFileSync('git', ['-c', 'user.name=Verify', '-c', 'user.email=verify@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init'], { cwd: projectDir });
   const histOut = runCli('history', '1');
-  assert.equal(histOut.trim().length, 40);
+  const headShort = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { cwd: projectDir, encoding: 'utf8' }).trim();
+  assert.match(histOut, /Weavex History/);
+  assert.ok(histOut.includes(headShort), 'history output must include short commit SHA');
+  assert.match(histOut, /\binit\b/);
 
   // 4. Verify weavex serve starts cleanly with bundled explorer/dist assets
   const { spawn } = await import('node:child_process');

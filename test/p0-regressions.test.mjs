@@ -31,17 +31,11 @@ test('P0-1: zero automatic inference with configured AI endpoint & legacy enrich
   t.after(() => store.close());
 
   const prevFetch = globalThis.fetch;
-  const prevUrl = process.env.WEAVEX_AI_URL;
-  const prevModel = process.env.WEAVEX_AI_MODEL;
   let aiCalls = 0;
   t.after(() => {
     globalThis.fetch = prevFetch;
-    if (prevUrl === undefined) delete process.env.WEAVEX_AI_URL; else process.env.WEAVEX_AI_URL = prevUrl;
-    if (prevModel === undefined) delete process.env.WEAVEX_AI_MODEL; else process.env.WEAVEX_AI_MODEL = prevModel;
   });
 
-  process.env.WEAVEX_AI_MODEL = 'stub';
-  process.env.WEAVEX_AI_URL = 'http://127.0.0.1:9999/v1/chat/completions';
   globalThis.fetch = async (url, init) => {
     if (String(url).includes('chat/completions')) {
       aiCalls++;

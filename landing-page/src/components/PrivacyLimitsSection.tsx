@@ -12,7 +12,7 @@ export function PrivacyLimitsSection() {
           <div className="bento-body">
             <h3>Local graph &amp; deterministic checks</h3>
             <p style={{ marginBottom: 0 }}>
-              Core Tree-sitter, TypeScript, Python AST, and Pyright passes, SQLite storage in <code>.weavex/project.weavex</code>, Git guards, the loopback Explorer server, and default <code>weavex ask</code> / <code>weavex chat</code> answers run locally without uploading your codebase.
+              Core Tree-sitter, TypeScript, Python AST, and Pyright passes, SQLite storage in <code>.weavex/project.weavex</code>, Git guards, and the loopback Explorer server run locally without uploading your codebase or making LLM calls.
             </p>
           </div>
         </article>
@@ -22,9 +22,9 @@ export function PrivacyLimitsSection() {
             <span>Leaves only if you opt in</span>
           </div>
           <div className="bento-body">
-            <h3>MCP clients &amp; optional chat URL</h3>
+            <h3>Connected MCP clients</h3>
             <p style={{ marginBottom: 0 }}>
-              When you connect an MCP client, tool responses go to that client under its own policy. When you explicitly configure <code>WEAVEX_AI_URL</code> and <code>WEAVEX_AI_MODEL</code>, questions you submit can POST sanitized graph context to that endpoint.
+              When you connect a coding agent via <code>weavex mcp</code>, your agent queries the graph through its own chat interface and receives sanitized JSON tool results under that client&rsquo;s own policy.
             </p>
           </div>
         </article>

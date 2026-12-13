@@ -59,7 +59,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         />
         <ul>
           <li><code>weavex init</code> creates <code>.weavex/project.weavex</code> and indexes the working tree, printing <code>Initialized Weavex in &lt;path&gt;</code>. There is no <code>weavex analyze</code> command.</li>
-          <li><code>weavex status</code> prints revision count, Git HEAD, node/edge counts, unresolved references, service names, freshness, guard status, chat provider state, and active engines.</li>
+          <li><code>weavex status</code> prints revision count, Git HEAD, node/edge counts, unresolved references, service names, freshness, guard status, and active engines.</li>
           <li><code>weavex serve</code> serves the prebuilt Explorer on <code>127.0.0.1</code> using ephemeral port <code>0</code> by default until <code>Ctrl+C</code>.</li>
         </ul>
 
@@ -154,7 +154,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <p className="crumbs"><Link href="/docs">Docs</Link> / Configuration</p>
         <h1>Configuration</h1>
         <p>
-          Weavex requires no mandatory config file. The SQLite graph, optional <code>.weavexignore</code>, analysis mode flags, and optional AI endpoint variables cover local usage. Coding-agent configs are separate and written only via <code>weavex integrations</code> or <code>weavex skills</code>.
+          Weavex requires no mandatory config file. The SQLite graph, optional <code>.weavexignore</code>, and analysis mode flags cover local usage. Coding-agent MCP configs and optional skills are managed separately through <code>weavex mcp</code>.
         </p>
 
         <h2>Directory positional rules</h2>
@@ -163,8 +163,8 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
           <li><code>weavex history [limit] [directory]</code>: first positional must be a non-negative integer limit.</li>
           <li><code>weavex guard &lt;install|status|uninstall&gt; [directory]</code>: directory follows the action.</li>
           <li><code>weavex diff &lt;revA&gt; &lt;revB&gt; [directory]</code>: directory follows both Git revisions.</li>
-          <li><code>weavex integrations</code> and <code>weavex skills</code>: directory follows the subcommand when provided.</li>
-          <li><code>weavex impact</code> and <code>weavex ask</code> always operate on the current working directory.</li>
+          <li><code>weavex mcp [install|list|remove|skills]</code>: directory follows the subcommand when provided; bare <code>weavex mcp [directory]</code> starts the stdio MCP server.</li>
+          <li><code>weavex impact</code> always operates on the current working directory.</li>
         </ul>
 
         <h2>Local files</h2>
@@ -205,11 +205,6 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
               <tr><td><code>WEAVEX_ANALYSIS_MODE</code></td><td>Default analysis mode (<code>auto</code>, <code>structural</code>, or <code>full</code>); overridden by <code>--analysis</code>.</td></tr>
               <tr><td><code>WEAVEX_PYTHON_BIN</code></td><td>Explicit Python 3.8+ executable path; otherwise probes <code>python3</code> then <code>python</code>.</td></tr>
               <tr><td><code>WEAVEX_DISABLE_PYRIGHT</code></td><td>Set to <code>1</code> to skip bundled Pyright probing.</td></tr>
-              <tr><td><code>WEAVEX_AI_URL</code></td><td>Optional OpenAI-compatible chat completions URL (validated via <code>URL.canParse</code>). Used only on explicit chat requests.</td></tr>
-              <tr><td><code>WEAVEX_AI_MODEL</code></td><td>Model identifier sent with optional chat requests. Both URL and model must be set to leave local-search mode.</td></tr>
-              <tr><td><code>WEAVEX_AI_KEY</code></td><td>Optional bearer token attached only to explicit chat requests.</td></tr>
-              <tr><td><code>WEAVEX_AI_TIMEOUT_MS</code></td><td>Chat timeout in ms (clamped <code>100</code> to <code>60000</code>, default <code>12000</code>).</td></tr>
-              <tr><td><code>WEAVEX_AI_REASONING_EFFORT</code></td><td>Optional string forwarded to compatible endpoints.</td></tr>
               <tr><td><code>WEAVEX_GUARD_RUNNING</code></td><td>Internal guard recursion marker set by generated Git hooks.</td></tr>
             </tbody>
           </table>
@@ -255,7 +250,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
             name: 'weavex status',
             syn: 'weavex status [directory]',
             body: (
-              <p>Read-only summary. Exits <code>1</code> if uninitialized; otherwise prints saved revisions, 7-char Git HEAD, node/edge counts, unresolved count, service names, last sync timestamp, freshness, Git guard state, chat provider mode, active engines, and node type histogram.</p>
+              <p>Read-only summary. Exits <code>1</code> if uninitialized; otherwise prints saved revisions, 7-char Git HEAD, node/edge counts, unresolved count, service names, last sync timestamp, freshness, Git guard state, and active engines (with node types and detailed diagnostics under <code>--verbose</code>).</p>
             ),
           },
           {
@@ -263,7 +258,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
             name: 'weavex doctor',
             syn: 'weavex doctor [directory]',
             body: (
-              <p>Read-only runtime probe reporting Tree-sitter WASM, bundled TypeScript Compiler API, Python 3.8+, Pyright availability, and AI chat config status.</p>
+              <p>Read-only runtime probe reporting Tree-sitter WASM, bundled TypeScript Compiler API, Python 3.8+, Pyright availability, and <code>weavex mcp</code> readiness.</p>
             ),
           },
           {
@@ -335,22 +330,6 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
             ),
           },
           {
-            id: 'ask',
-            name: 'weavex ask',
-            syn: 'weavex ask "What did I just change and what could break?"',
-            body: (
-              <p>Answers one architecture or change question against the current working directory using deterministic local search (or configured <code>WEAVEX_AI_URL</code>).</p>
-            ),
-          },
-          {
-            id: 'chat',
-            name: 'weavex chat',
-            syn: 'weavex chat [directory]',
-            body: (
-              <p>Starts interactive terminal chat for an initialized repository with the same local-search default.</p>
-            ),
-          },
-          {
             id: 'serve',
             name: 'weavex serve',
             syn: 'weavex serve [directory] [--port N] [--no-open] [--analysis auto|structural|full]',
@@ -367,17 +346,17 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
             ),
           },
           {
-            id: 'integrations',
-            name: 'weavex integrations',
-            syn: 'weavex integrations [list|setup|remove] [directory] [--client <name>] [--scope user|project|all] [--dry-run] [--yes] [--json]',
+            id: 'mcp-install',
+            name: 'weavex mcp install / list / remove',
+            syn: 'weavex mcp <install|list|remove> [directory] [--agent <name>] [--scope global|project|all] [--skills yes|no] [--dry-run] [--yes] [--json]',
             body: (
-              <p>Detects, previews, configures, or removes MCP entries for <code>codex</code>, <code>claude-code</code>, <code>opencode</code>, <code>cursor</code>, <code>antigravity</code>, and <code>copilot</code> with <code>.bak</code> backups and explicit confirmation (or <code>--yes</code>).</p>
+              <p>Interactive setup wizard (<code>install</code>), detection overview (<code>list</code>), or safe entry removal (<code>remove</code>) for <code>codex</code>, <code>claude-code</code>, <code>opencode</code>, <code>cursor</code>, <code>antigravity</code>, and <code>copilot</code> with <code>.bak</code> backups, startup checks, and explicit confirmation.</p>
             ),
           },
           {
-            id: 'skills',
-            name: 'weavex skills',
-            syn: 'weavex skills [list|print|install|remove] [directory] [--client <name>] [--scope project|user|all] [--dry-run] [--yes] [--generic] [--json]',
+            id: 'mcp-skills',
+            name: 'weavex mcp skills',
+            syn: 'weavex mcp skills [list|print|install|remove] [directory] [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--generic] [--json]',
             body: (
               <p>Lists, prints (including portable <code>--generic</code> Markdown), installs, or removes Weavex-marked <code>SKILL.md</code> workflow files.</p>
             ),
@@ -442,7 +421,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
 
         <h2 id="explorer">Explorer UI</h2>
         <p>
-          <code>weavex serve</code> serves the prebuilt Vite + WebGL2 Explorer on <code>127.0.0.1</code> with symbol search, service filters, Live Change Radar over SSE, Time Machine revision scrubbing, and Ask Weavex AI (local search by default).
+          <code>weavex serve</code> serves the prebuilt Vite + WebGL2 Explorer on <code>127.0.0.1</code> with symbol search, service filters, Live Impact &amp; Live Changes over SSE, and Time Machine revision scrubbing.
         </p>
       </>
     ),
@@ -461,8 +440,8 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <h1>MCP and coding-agent integrations</h1>
         <ul>
           <li><code>weavex mcp</code> runs the stdio JSON-RPC 2.0 server (never edits config files).</li>
-          <li><code>weavex integrations</code> detects installed clients and writes MCP configs only after preview and confirmation (or <code>--yes</code>).</li>
-          <li><code>weavex skills</code> manages <code>SKILL.md</code> guidance separately (see <Link href="/docs/skills">Skills</Link>).</li>
+          <li><code>weavex mcp install</code> runs the interactive setup wizard (or non-interactive setup with <code>--agent</code>, <code>--scope</code>, <code>--skills</code>, and <code>--yes</code>) and writes configs only after preview and confirmation.</li>
+          <li><code>weavex mcp skills</code> manages optional <code>SKILL.md</code> guidance separately (see <Link href="/docs/skills">Skills</Link>).</li>
         </ul>
 
         <h2>Pre-init behavior</h2>
@@ -513,8 +492,8 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         </div>
 
         <CodeBlock
-          label="integrations examples"
-          code={`weavex integrations list\nweavex integrations setup --client cursor --scope project --dry-run\nweavex integrations setup --client cursor --scope project\nweavex integrations remove --client cursor --scope all`}
+          label="mcp setup examples"
+          code={`weavex mcp list\nweavex mcp install\nweavex mcp install --agent claude-code --scope project --skills no --dry-run\nweavex mcp install --agent codex --scope global --skills yes --yes\nweavex mcp remove --agent cursor --scope all`}
         />
       </>
     ),
@@ -536,8 +515,8 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         </p>
 
         <CodeBlock
-          label="skills commands"
-          code={`weavex skills list\nweavex skills print\nweavex skills print --generic\nweavex skills install --client codex --scope project\nweavex skills remove --client codex --scope all`}
+          label="mcp skills commands"
+          code={`weavex mcp skills list\nweavex mcp skills print\nweavex mcp skills print --generic\nweavex mcp skills install --agent codex --scope project\nweavex mcp skills remove --agent codex --scope all`}
         />
 
         <h2>Skill paths per client</h2>
@@ -557,7 +536,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
           </table>
         </div>
         <p>
-          Use <code>weavex skills print --generic</code> when you want a portable snippet to paste directly into <code>AGENTS.md</code> or <code>CLAUDE.md</code>.
+          Use <code>weavex mcp skills print --generic</code> when you want a portable snippet to paste directly into <code>AGENTS.md</code> or <code>CLAUDE.md</code>.
         </p>
       </>
     ),
@@ -567,7 +546,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
     slug: 'privacy',
     title: 'Privacy & limits',
     metaTitle: 'Privacy & limits | Weavex Docs',
-    description: 'Local-first storage, secret intake exclusion, sanitization, opt-in chat, and static analysis boundaries.',
+    description: 'Local-first storage, secret intake exclusion, sanitization, MCP boundaries, and static analysis limits.',
     prev: { href: '/docs/skills', label: 'Skills' },
     next: { href: '/docs/troubleshooting', label: 'Troubleshooting' },
     render: () => (
@@ -575,14 +554,14 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <p className="crumbs"><Link href="/docs">Docs</Link> / Privacy &amp; limits</p>
         <h1>Privacy and limitations</h1>
         <p>
-          Core graph indexing, contract checking, Explorer serving, and deterministic search run locally on your machine. Optional remote AI chat and connected MCP clients follow the endpoints and client policies you choose.
+          Graph indexing, contract checking, and Explorer serving run locally on your machine with no LLM calls. Connected coding agents use their own chat interface with Weavex&rsquo;s MCP server under the client&rsquo;s policy.
         </p>
 
         <h2>What stays local</h2>
         <ul>
           <li>Tree-sitter, TypeScript Compiler API, Python AST/symtable, and Pyright passes.</li>
           <li>The unencrypted SQLite database at <code>.weavex/project.weavex</code> (ignored via <code>.weavex/.gitignore</code>).</li>
-          <li>Git guard execution and deterministic <code>weavex ask</code> / <code>weavex chat</code> local search.</li>
+          <li>Git guard execution and CLI impact/diff commands.</li>
           <li>The Explorer server on <code>127.0.0.1</code> only.</li>
         </ul>
 
@@ -591,10 +570,10 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
           Intake excludes <code>.env</code> and <code>.env*</code> files (scanning only <code>.env.example</code> / <code>.env.sample</code> / <code>.env.template</code> for uppercase variable names), private keys, certificates, keystores, and credential files like <code>.npmrc</code>. Sanitization strips URL userinfo, fragments, query parameter values, Bearer/Basic headers, and connection-string passwords across snapshots, HTTP APIs, and MCP outputs.
         </p>
 
-        <h2>Optional remote chat &amp; MCP</h2>
+        <h2>MCP server boundaries</h2>
         <ul>
-          <li><strong>Remote chat:</strong> Activated only when you explicitly invoke <code>ask</code>, <code>chat</code>, or Explorer Ask AI with both <code>WEAVEX_AI_URL</code> and <code>WEAVEX_AI_MODEL</code> set. Failures fall back cleanly to local search.</li>
-          <li><strong>MCP:</strong> Exposes structured JSON tool results for one repository to your connected client; does not execute arbitrary shell commands.</li>
+          <li><strong>MCP tools:</strong> Exposes structured JSON graph results for one repository to your connected coding agent so it can answer questions inside its own chat UI.</li>
+          <li><strong>Read-only &amp; scoped:</strong> Never executes arbitrary shell commands or modifies repository source files.</li>
         </ul>
 
         <h2>Static analysis boundaries</h2>
@@ -643,7 +622,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
 
         <h2>MCP client still uses an older config</h2>
         <p>
-          Restart or reload your coding agent after running <code>weavex integrations setup</code>. If setup refused an edit due to malformed JSON/TOML, fix the syntax error in that client file and preview again with <code>--dry-run</code>.
+          Restart or reload your coding agent after running <code>weavex mcp install</code>. If setup refused an edit due to malformed JSON/TOML, fix the syntax error in that client file and preview again with <code>--dry-run</code>.
         </p>
 
         <h2>Guard refuses install or blocks a commit</h2>

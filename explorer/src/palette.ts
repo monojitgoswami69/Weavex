@@ -1,17 +1,17 @@
 import type { LodLevel, WeavexNode, ThemeMode } from './types';
 
-/** Cohesive, refined architectural palette (dark & light themes). */
+/** Restrained Nord-compatible architectural palette (dark & light themes). */
 export const GROUP_COLORS: Record<string, { dark: string; light: string; glow: string; label: string }> = {
-  structure: { dark: '#60a5fa', light: '#2563eb', glow: 'rgba(96, 165, 250, 0.09)', label: 'Structure' },
-  language:  { dark: '#a78bfa', light: '#7c3aed', glow: 'rgba(167, 139, 250, 0.09)', label: 'Symbols' },
-  frontend:  { dark: '#38bdf8', light: '#0284c7', glow: 'rgba(56, 189, 248, 0.10)', label: 'Frontend' },
-  backend:   { dark: '#f472b6', light: '#db2777', glow: 'rgba(244, 114, 182, 0.10)', label: 'Backend & API' },
-  data:      { dark: '#34d399', light: '#059669', glow: 'rgba(52, 211, 153, 0.10)', label: 'Data & Storage' },
-  async:     { dark: '#fb923c', light: '#ea580c', glow: 'rgba(251, 146, 60, 0.09)', label: 'Async & Events' },
-  infra:     { dark: '#fbbf24', light: '#d97706', glow: 'rgba(251, 191, 36, 0.08)', label: 'Infra & Config' },
-  testing:   { dark: '#84cc16', light: '#4d7c0f', glow: 'rgba(132, 204, 22, 0.08)', label: 'Tests' },
-  docs:      { dark: '#94a3b8', light: '#475569', glow: 'rgba(148, 163, 184, 0.07)', label: 'Docs & ADRs' },
-  history:   { dark: '#c4b5fd', light: '#6d28d9', glow: 'rgba(196, 181, 253, 0.08)', label: 'History' },
+  structure: { dark: '#81A1C1', light: '#4C6E91', glow: 'rgba(129, 161, 193, 0.08)', label: 'Structure' },
+  language:  { dark: '#88C0D0', light: '#2C7A90', glow: 'rgba(136, 192, 208, 0.08)', label: 'Symbols' },
+  frontend:  { dark: '#D08770', light: '#B85D43', glow: 'rgba(208, 135, 112, 0.08)', label: 'Frontend' },
+  backend:   { dark: '#EBCB8B', light: '#B07B26', glow: 'rgba(235, 203, 139, 0.08)', label: 'Backend & API' },
+  data:      { dark: '#A3BE8C', light: '#4F7A48', glow: 'rgba(163, 190, 140, 0.08)', label: 'Data & Storage' },
+  async:     { dark: '#D087A0', light: '#9D4C6E', glow: 'rgba(208, 135, 160, 0.08)', label: 'Async & Events' },
+  infra:     { dark: '#8FBCBB', light: '#3D7D7C', glow: 'rgba(143, 188, 187, 0.08)', label: 'Infra & Config' },
+  testing:   { dark: '#B48EAD', light: '#7A5473', glow: 'rgba(180, 142, 173, 0.08)', label: 'Tests' },
+  docs:      { dark: '#9AA8BF', light: '#5E6C84', glow: 'rgba(154, 168, 191, 0.07)', label: 'Docs & ADRs' },
+  history:   { dark: '#A096A2', light: '#6B6270', glow: 'rgba(160, 150, 162, 0.07)', label: 'History' },
 };
 
 /**
@@ -137,41 +137,40 @@ export function sizeForNode(node: WeavexNode, degree: number, visibleNodeCount =
 }
 
 /**
- * Opaque low-contrast hex colors prevent additive WebGL white-out when thousands
- * of edges cross on dark or light backgrounds!
+ * Restrained Nord-inspired edge palette with quiet structural colors so dense graphs stay calm.
  */
 export function edgeColor(label: string, theme: ThemeMode, edgeCountTotal = 0): string {
   const l = label.toLowerCase();
-  const dense = edgeCountTotal > 1200;
+  const dense = edgeCountTotal > 1800;
 
   if (l === 'fetches' || l === 'submits_to' || l === 'requests' || l === 'invokes_action' || l === 'calls_service' || l === 'imports_from') {
-    return theme === 'dark' ? (dense ? '#6d284b' : '#9d3b6d') : (dense ? '#f3b7d3' : '#db2777');
+    return theme === 'dark' ? (dense ? '#9c6f85' : '#c0849f') : (dense ? '#a85a7c' : '#8f3d62');
   }
   if (l === 'reads_from' || l === 'writes_to' || l === 'deletes_from' || l === 'queries' || l === 'maps_to') {
-    return theme === 'dark' ? (dense ? '#14533d' : '#1d7a5a') : (dense ? '#a7e3cb' : '#059669');
+    return theme === 'dark' ? (dense ? '#6c8d67' : '#8cb382') : (dense ? '#5f8b58' : '#3e6b37');
   }
   if (l === 'renders' || l === 'uses_hook' || l === 'uses_store' || l === 'navigates_to') {
-    return theme === 'dark' ? (dense ? '#1a4966' : '#256c96') : (dense ? '#bae0f5' : '#0284c7');
+    return theme === 'dark' ? (dense ? '#628ea3' : '#82b6cc') : (dense ? '#4b86a3' : '#266582');
   }
   if (l === 'publishes' || l === 'subscribes_to' || l === 'enqueues' || l === 'consumes') {
-    return theme === 'dark' ? (dense ? '#613314' : '#9a4d1b') : (dense ? '#f6cba9' : '#ea580c');
+    return theme === 'dark' ? (dense ? '#a17360' : '#c98c72') : (dense ? '#b36b54' : '#944a32');
   }
   if (l === 'intercepts' || l === 'protects' || l === 'handles' || l === 'routes' || l === 'mounts') {
-    return theme === 'dark' ? (dense ? '#4c223c' : '#7a335e') : (dense ? '#f3c3da' : '#db2777');
+    return theme === 'dark' ? (dense ? '#a38d5c' : '#d0b06d') : (dense ? '#a37f39' : '#805e1a');
   }
   if (l === 'uses_env' || l === 'configured_by') {
-    return theme === 'dark' ? (dense ? '#3e3315' : '#6b5720') : (dense ? '#ede0a8' : '#ca8a04');
+    return theme === 'dark' ? (dense ? '#5f8684' : '#81aba9') : (dense ? '#4f8583' : '#316563');
   }
   if (l === 'tests' || l === 'mocks' || l === 'patches' || l === 'substitutes' || l === 'uses_fixture') {
-    return theme === 'dark' ? (dense ? '#263616' : '#405d22') : (dense ? '#d4e8b4' : '#65a30d');
+    return theme === 'dark' ? (dense ? '#7c678a' : '#a68ab8') : (dense ? '#7d638f' : '#5e436f');
   }
   if (l === 'invokes_llm' || l === 'generates_embedding') {
-    return theme === 'dark' ? (dense ? '#3b2a63' : '#6d4fc4') : (dense ? '#ddd0fb' : '#7c3aed');
+    return theme === 'dark' ? (dense ? '#697aa6' : '#8da2db') : (dense ? '#5f73ad' : '#425896');
   }
   if (l === 'contains' || l === 'belongs_to') {
-    return theme === 'dark' ? '#131a26' : '#e2e8f0';
+    return theme === 'dark' ? '#586680' : '#94a3b8';
   }
-  return theme === 'dark' ? (dense ? '#1c2638' : '#2c3b55') : (dense ? '#cbd5e1' : '#94a3b8');
+  return theme === 'dark' ? (dense ? '#667591' : '#8394b3') : (dense ? '#70829c' : '#576b87');
 }
 
 // ---------------------------------------------------------------------------

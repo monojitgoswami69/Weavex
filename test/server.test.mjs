@@ -41,13 +41,13 @@ test('weavex serve exposes API endpoints, static Explorer HTML, and shuts down c
   const imp = await (await fetch(`${srv.url}/api/impact?symbol=greet`)).json();
   assert.ok(imp.results.some(r => r.name === 'main'));
 
-  const assistant = await (await fetch(`${srv.url}/api/assistant`, {
+  const assistant = await fetch(`${srv.url}/api/assistant`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ question: 'greet', revision: 'WORKTREE' }),
-  })).json();
-  assert.equal(assistant.mode, 'local-search');
-  assert.ok(assistant.nodes.some(n => n.name === 'greet'));
+  });
+  assert.equal(assistant.status, 404);
+  assert.equal('aiConfigured' in health, false);
 
   const html = await (await fetch(`${srv.url}/`)).text();
   assert.match(html, /Weavex/i);

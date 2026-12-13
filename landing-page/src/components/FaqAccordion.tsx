@@ -13,7 +13,7 @@ const FAQS: FaqEntry[] = [
     q: 'Does Weavex need an API key?',
     a: (
       <>
-        No. Indexing, contract checks, Explorer, Git guards, and MCP run locally with no keys. An API key (<code>WEAVEX_AI_KEY</code>) is only used if you configure optional remote chat via <code>WEAVEX_AI_URL</code> and <code>WEAVEX_AI_MODEL</code>.
+        No. Indexing, contract checks, Explorer visualization, Git guards, and <code>weavex mcp</code> run completely locally with zero API keys or LLM calls. Coding agents connect via MCP and use their own model and chat interface.
       </>
     ),
   },

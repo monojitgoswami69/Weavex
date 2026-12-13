@@ -1445,12 +1445,14 @@ self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
   const msg = ev.data;
   try {
     if (msg.kind === 'graph') {
-      placedNodes.clear();
-      regionCenters.clear();
-      sectionOffsets.clear();
-      serviceOrder.clear();
-      serviceHues = new Map();
-      nextServiceIndex = 0;
+      if (!msg.preserveLayout) {
+        placedNodes.clear();
+        regionCenters.clear();
+        sectionOffsets.clear();
+        serviceOrder.clear();
+        serviceHues = new Map();
+        nextServiceIndex = 0;
+      }
       index.reset(msg.nodes as WeavexNode[], msg.edges as WeavexEdge[]);
       syncSlotsAndApps();
       return;

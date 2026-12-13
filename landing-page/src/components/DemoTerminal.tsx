@@ -28,7 +28,6 @@ const STEPS: DemoStep[] = [
       'Last sync: 2026-12-13T07:41:02.184Z',
       'Graph freshness: up to date',
       'Git guard: not installed',
-      'Chat provider: not configured (deterministic local search active)',
       'Analysis mode: auto (structural=tree-sitter, typescript=active, python=not-needed, pyright=not-needed)',
     ],
   },

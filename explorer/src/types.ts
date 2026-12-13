@@ -166,6 +166,15 @@ export interface AffectedTestItem {
   command?: string;
 }
 
+export interface GraphPathItem {
+  revision?: string;
+  originId?: string;
+  targetId?: string;
+  crossService?: boolean;
+  path: string[];
+  nodes?: Array<{ id: string; name?: string; type?: string; file?: string | null; line?: number | null }>;
+}
+
 export interface ChangeReport {
   version: number;
   base: string;
@@ -199,7 +208,7 @@ export interface ChangeReport {
     commands: Array<string | { runner: string; command: string; files?: string[] }>;
     summary?: string;
   };
-  paths?: string[][];
+  paths?: Array<string[] | GraphPathItem>;
   graphDiff?: {
     addedNodeIds?: string[];
     removedNodeIds?: string[];
@@ -252,18 +261,6 @@ export interface DiffResponse {
   renamedNodes?: Array<{ fromId: string; toId: string; fromName: string; toName: string; file?: string; confidence?: string }>;
   addedEdges: WeavexEdge[];
   removedEdges: WeavexEdge[];
-}
-
-export interface AssistantResponse {
-  configured: boolean;
-  mode: string;
-  answer: string;
-  providerError?: string;
-  nodes?: Array<{ id: string; name: string; type: string; file?: string | null; line?: number | null }>;
-  highlightIds?: string[];
-  highlightPath?: string[];
-  focusNodeId?: string | null;
-  toolCalls?: Array<{ name: string; args: Record<string, unknown>; resultCount?: number | null; error?: string }>;
 }
 
 export type ThemeMode = 'dark' | 'light';

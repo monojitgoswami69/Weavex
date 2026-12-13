@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { analyzeChangeReport, formatChangeReportText } from '../src/change-intelligence.mjs';
 import { installGuard } from '../src/git-guard.mjs';
-import { answerQuestion, startServer } from '../src/server.mjs';
+import { startServer } from '../src/server.mjs';
 import { initStore, openStore } from '../src/store.mjs';
 import { history, sync } from '../src/sync.mjs';
 import { createWorktreeAnalyzer } from '../src/worktree.mjs';
@@ -168,19 +168,9 @@ app.listen(3002);
 `);
 
   const worktreeReport = await analyzeChangeReport({ root, store, base: 'HEAD', target: 'WORKTREE' });
-  const aiResult = await answerQuestion(
-    { question: 'What did I just break?', revision: 'WORKTREE' },
-    {
-      loadRevision: (rev) => store.load(rev),
-      listRevisions: () => store.list(),
-      getChangeReport: async () => worktreeReport,
-    },
-  );
   if (!jsonOut) {
     console.log('\n[Stage 2] Live Change Radar detected breaking contract change:');
     console.log(formatChangeReportText(worktreeReport, { explain: true }));
-    console.log('\n[Stage 2b] Weavex AI grounded response:');
-    console.log(aiResult.answer);
   }
   await wait('stage backend files and run Weavex Guard check --staged');
 
@@ -274,7 +264,6 @@ test('formats profile response for frontend headline', () => {
       stagedBreaking: stagedReport.summary.breakingChanges,
       repairedWorktreeBreaking: repairedWorktree.summary.breakingChanges,
       repairedStagedBreaking: repairedStaged.summary.breakingChanges,
-      aiMode: aiResult.mode,
       affectedTests: repairedWorktree.affectedTests?.totalFiles ?? 0,
       testCommands: repairedWorktree.affectedTests?.commands ?? [],
     }, null, 2));

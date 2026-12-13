@@ -28,9 +28,6 @@ const cwd = process.cwd();
 const CLI = path.join(cwd, 'src', 'cli.mjs');
 const env = {
   ...process.env,
-  WEAVEX_AI_URL: '',
-  WEAVEX_AI_KEY: '',
-  WEAVEX_AI_MODEL: '',
 };
 
 const runWeavex = (repoRoot, ...cliArgs) =>
@@ -132,30 +129,10 @@ try {
   if (outDir) await page.screenshot({ path: path.join(outDir, '03-impact.png') });
   stageReport.C_impact = { ok: true };
 
-  // Stage D — Browser Assistant & Terminal Ask Parity
-  const assistantRespPromise = page.waitForResponse((r) => r.url().includes('/api/assistant'));
-  await criticalCard.getByText(/Explain (?:with AI|finding)/i).first().click();
-  const assistantHttp = await assistantRespPromise;
-  const browserAiJson = await assistantHttp.json();
-  assert.match(browserAiJson.answer, /username/i);
-  assert.match(browserAiJson.answer, /ProfilePage\.tsx/i);
-  assert.match(browserAiJson.answer, /UserCard\.tsx/i);
-  assert.match(browserAiJson.answer, /AccountSettings\.tsx/i);
-  await page.locator('.assistant-drawer .chat-turn.assistant').first().waitFor({ timeout: 10_000 });
-  const citCount = await page.locator('.assistant-drawer .citation').count();
-  if (citCount > 0) {
-    await page.locator('.assistant-drawer .citation').first().click();
-    await wait(250);
-  }
-  if (outDir) await page.screenshot({ path: path.join(outDir, '04-explain-ai.png') });
-
-  const cliAskRes = runWeavex(demoRoot, 'ask', 'What did I just break?');
-  assert.equal(cliAskRes.status, 0);
-  assert.match(cliAskRes.stdout, /username/i);
-  assert.match(cliAskRes.stdout, /ProfilePage\.tsx/i);
-  assert.match(cliAskRes.stdout, /UserCard\.tsx/i);
-  assert.match(cliAskRes.stdout, /AccountSettings\.tsx/i);
-  stageReport.D_assistant = { ok: true, browserMode: browserAiJson.mode, parityVerified: true };
+  // Stage D — MCP Parity Verification
+  const mcpCheck = JSON.parse(runWeavex(demoRoot, 'check', '--json', demoRoot).stdout);
+  assert.ok(mcpCheck.summary.breakingChanges >= 1);
+  stageReport.D_parity = { ok: true, breakingChanges: mcpCheck.summary.breakingChanges };
 
   // Stage E & F — Stage breaking changes, strict check fails, commit rejected, staging isolation verified
   proc.stdin.write('\n');

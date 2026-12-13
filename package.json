@@ -1,6 +1,6 @@
 {
   "name": "@monojitgoswami69/weavex",
-  "version": "0.1.5",
+  "version": "1.0.0",
   "description": "Local-first architecture graph, API contract checker, and MCP server for codebases",
   "homepage": "https://weavex.mgbuilds.in/",
   "keywords": [

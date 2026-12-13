@@ -9,7 +9,7 @@ import { analyze } from '../src/analyze.mjs';
 import { analyzeChangeReport } from '../src/change-intelligence.mjs';
 import { guardStatus } from '../src/git-guard.mjs';
 import { executeMcpTool } from '../src/mcp.mjs';
-import { answerQuestion, startServer } from '../src/server.mjs';
+import { startServer } from '../src/server.mjs';
 import { databasePath, initStore, openStore } from '../src/store.mjs';
 import { createHeadReader, history, sync, watch } from '../src/sync.mjs';
 import { createWorktreeAnalyzer } from '../src/worktree.mjs';
@@ -28,15 +28,12 @@ function makeRepo(t) {
   return { root, git };
 }
 
-test('zero LLM inference across indexing, watch, server, node lookup, history, guards, and MCP even when AI env is set', async (t) => {
+test('zero LLM inference across indexing, watch, server, node lookup, history, guards, and MCP', async (t) => {
   const { root, git } = makeRepo(t);
   const headRev = git('rev-parse', 'HEAD').trim();
-  const prevEnv = { ...process.env };
   const origFetch = globalThis.fetch;
   let aiRequests = 0;
 
-  process.env.WEAVEX_AI_URL = 'http://127.0.0.1:9999/v1/chat/completions';
-  process.env.WEAVEX_AI_MODEL = 'mock-chat-model';
   globalThis.fetch = async (url, init) => {
     if (String(url).includes('chat/completions')) {
       aiRequests++;
@@ -45,7 +42,6 @@ test('zero LLM inference across indexing, watch, server, node lookup, history, g
     return origFetch(url, init);
   };
   t.after(() => {
-    process.env = prevEnv;
     globalThis.fetch = origFetch;
   });
 
@@ -73,11 +69,12 @@ test('zero LLM inference across indexing, watch, server, node lookup, history, g
   t.after(() => srv.close());
   const health = await (await fetch(`${srv.url}/api/health`)).json();
   assert.equal(health.ok, true);
-  assert.equal(health.aiConfigured, true);
+  assert.equal('aiConfigured' in health, false);
   assert.equal((await fetch(`${srv.url}/api/node?id=${encodeURIComponent('function:orders.js:loadOrders')}`)).status, 200);
   assert.equal((await fetch(`${srv.url}/api/changes`)).status, 200);
   assert.equal((await fetch(`${srv.url}/api/diff?from=${headRev}&to=WORKTREE`)).status, 200);
   assert.equal((await fetch(`${srv.url}/api/enrichment`)).status, 404);
+  assert.equal((await fetch(`${srv.url}/api/assistant`, { method: 'POST' })).status, 404);
 
   await executeMcpTool(root, 'search_symbols', { query: 'loadOrders' });
   await executeMcpTool(root, 'get_node', { id: 'function:orders.js:loadOrders' });
@@ -159,105 +156,4 @@ test('legacy snapshot with enrichment metadata loads cleanly, preserves history,
   dbRead.close();
   assert.equal(rawSaved.includes('aiPurpose'), false);
   assert.equal(rawSaved.includes('summaryDigest'), false);
-});
-
-test('on-demand chat works deterministically offline and handles mocked AI, errors, timeouts, history, and live edits', async (t) => {
-  const { root } = makeRepo(t);
-  initStore(root);
-  const store = openStore(root);
-  t.after(() => store.close());
-
-  const analyzer = createWorktreeAnalyzer({ store });
-  const readHead = createHeadReader(root, store);
-  let worktree = await sync(root, store, analyzer);
-  const head = await readHead();
-  assert.ok(head);
-
-  const prevEnv = { ...process.env };
-  const origFetch = globalThis.fetch;
-  delete process.env.WEAVEX_AI_URL;
-  delete process.env.WEAVEX_AI_MODEL;
-  t.after(() => {
-    process.env = prevEnv;
-    globalThis.fetch = origFetch;
-  });
-
-  // 1. No API key -> deterministic local search works cleanly without enrichment metadata
-  const localRes = await answerQuestion(
-    { question: 'What calls this?', selectedId: 'function:orders.js:loadOrders', revision: 'WORKTREE' },
-    { loadRevision: (r) => (r === 'HEAD' ? head : worktree), listRevisions: () => ['WORKTREE'] },
-  );
-  assert.equal(localRes.mode, 'local-search');
-  assert.equal(localRes.configured, false);
-  assert.ok(localRes.nodes.some((n) => n.name === 'listOrders'));
-
-  // 2. Explicit mocked AI provider receives retrieved node/tool evidence and supports conversation history
-  process.env.WEAVEX_AI_URL = 'https://mock-ai.example/v1/chat/completions';
-  process.env.WEAVEX_AI_MODEL = 'mock-model';
-  const requests = [];
-  let turn = 0;
-  globalThis.fetch = async (_url, init) => {
-    requests.push(JSON.parse(init.body));
-    turn++;
-    if (turn === 1) {
-      return Response.json({
-        choices: [{
-          message: {
-            content: null,
-            tool_calls: [{ id: 'tc_dep', type: 'function', function: { name: 'get_dependents', arguments: '{"id":"function:orders.js:loadOrders"}' } }],
-          },
-        }],
-      });
-    }
-    return Response.json({ choices: [{ message: { content: 'listOrders in routes.js:2 calls loadOrders.' } }] });
-  };
-
-  const aiRes = await answerQuestion(
-    {
-      question: 'Who calls this function?',
-      selectedId: 'function:orders.js:loadOrders',
-      history: [{ role: 'user', content: 'Inspect loadOrders' }, { role: 'assistant', content: 'loadOrders is in orders.js.' }],
-      revision: 'WORKTREE',
-    },
-    { loadRevision: () => worktree, listRevisions: () => ['WORKTREE'] },
-  );
-  assert.equal(aiRes.mode, 'ai');
-  assert.match(aiRes.answer, /listOrders/);
-  assert.ok(requests[0].messages.some((m) => m.role === 'user' && m.content.includes('Inspect loadOrders')));
-  assert.ok(JSON.stringify(requests[1].messages).includes('function:orders.js:loadOrders'));
-
-  // 3. Provider HTTP error falls back to local deterministic search with honest error notice
-  globalThis.fetch = async () => new Response('upstream error', { status: 503 });
-  const errRes = await answerQuestion(
-    { question: 'Where is listOrders?', revision: 'WORKTREE' },
-    { loadRevision: () => worktree, listRevisions: () => ['WORKTREE'] },
-  );
-  assert.equal(errRes.mode, 'local-search');
-  assert.match(errRes.providerError, /503/);
-  assert.match(errRes.answer, /listOrders/);
-
-  // 4. Provider timeout falls back gracefully with honest timeout message
-  process.env.WEAVEX_AI_TIMEOUT_MS = '100';
-  globalThis.fetch = async () => {
-    const e = new Error('The operation timed out.');
-    e.name = 'TimeoutError';
-    throw e;
-  };
-  const timeoutRes = await answerQuestion(
-    { question: 'Where is loadOrders?', revision: 'WORKTREE' },
-    { loadRevision: () => worktree, listRevisions: () => ['WORKTREE'] },
-  );
-  assert.equal(timeoutRes.mode, 'local-search');
-  assert.match(timeoutRes.providerError, /timed out/i);
-  assert.match(timeoutRes.answer, /loadOrders/);
-
-  // 5. Subsequent source edits reflect cleanly in follow-up answers
-  delete process.env.WEAVEX_AI_URL;
-  writeFileSync(join(root, 'orders.js'), "export function loadOrders() { return 'paid'; }\nexport function archiveOrders() { return []; }\n");
-  worktree = await sync(root, store, analyzer);
-  const editedRes = await answerQuestion(
-    { question: 'archiveOrders', revision: 'WORKTREE' },
-    { loadRevision: () => worktree, listRevisions: () => ['WORKTREE'] },
-  );
-  assert.ok(editedRes.nodes.some((n) => n.name === 'archiveOrders'));
 });

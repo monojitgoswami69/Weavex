@@ -172,7 +172,7 @@ test('MCP works before weavex init: connects without indexing/inference and supp
     repo.write('src/math.js', 'export function add(a, b) { return a + b; }\nexport function double(x) { return add(x, x); }\n');
 
     const child = spawn(process.execPath, [CLI_PATH, 'mcp', repo.dir], {
-      env: { ...process.env, WEAVEX_AI_URL: aiUrl, WEAVEX_AI_MODEL: 'tripwire' },
+      env: process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stderr = '';

@@ -18,6 +18,7 @@ import {
   oklchHex,
   serviceColors,
 } from './palette';
+import { RISK_PALETTE, type LiveImpactModel } from './impactRisk';
 import {
   EDGE_FLAG_AGGREGATE,
   EDGE_FLAG_STRUCTURAL,
@@ -54,7 +55,7 @@ export interface ExplorerWorkerApi {
   fit: () => void;
   zoomIn: () => void;
   zoomOut: () => void;
-  focusNode: (id: string) => void;
+  focusNode: (id: string, fixedScale?: number) => void;
   fitPath: (ids: string[]) => void;
   focusRegion: (regionId: string) => void;
   resetPositions: () => void;
@@ -89,6 +90,8 @@ interface GraphViewProps {
   impactResults: ImpactResult[] | null;
   diff: DiffResponse | null;
   changeReport?: ChangeReport | null;
+  liveImpactMode?: boolean;
+  liveImpact?: LiveImpactModel | null;
   highlightIds: string[];
   highlightPath: string[];
   expandedClusters: string[];
@@ -170,7 +173,7 @@ void main() {
   float len = length(delta);
   vec2 dir = len > 0.001 ? delta / len : vec2(1.0, 0.0);
   vec2 norm = vec2(-dir.y, dir.x);
-  float halfW = max(0.75, a_widthPx) * 0.5 + 0.75; // +0.75px AA feather
+  float halfW = max(0.85, a_widthPx) * 0.5 + 0.6; // +0.6px crisp AA feather
   vec2 screenPos = s0 + dir * (a_quad.x * len) + norm * (a_quad.y * halfW);
   vec2 ndc = (screenPos / u_resolution) * 2.0 - 1.0;
   gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
@@ -184,7 +187,7 @@ in vec4 v_color;
 in float v_edgeDist;
 out vec4 outColor;
 void main() {
-  float alpha = 1.0 - smoothstep(0.55, 1.0, abs(v_edgeDist));
+  float alpha = 1.0 - smoothstep(0.68, 1.0, abs(v_edgeDist));
   outColor = vec4(v_color.rgb, v_color.a * alpha);
 }`;
 
@@ -457,6 +460,8 @@ export default function GraphView(props: GraphViewProps) {
     impactMap,
     diffSets,
     radarSets,
+    liveImpactMode: Boolean(props.liveImpactMode),
+    liveImpact: props.liveImpact ?? null,
     highlightSet,
     pathEdgeSet,
     hasImpact: Boolean(impactResults),
@@ -473,6 +478,8 @@ export default function GraphView(props: GraphViewProps) {
     impactMap,
     diffSets,
     radarSets,
+    liveImpactMode: Boolean(props.liveImpactMode),
+    liveImpact: props.liveImpact ?? null,
     highlightSet,
     pathEdgeSet,
     hasImpact: Boolean(impactResults),
@@ -504,8 +511,13 @@ export default function GraphView(props: GraphViewProps) {
   // CPU arrays mirroring current rendered buffer
   const renderDataRef = useRef<{
     nodeCount: number;
+    drawNodeCount: number;
     edgeCount: number;
+    drawEdgeCount: number;
     nodeSizes: Float32Array;
+    nodeColors: Float32Array;
+    nodeShapes: Float32Array;
+    nodeRings: Float32Array;
     minPxRadius: number;
     maxPxRadius: number;
     maxPickRadius: number;
@@ -521,8 +533,27 @@ export default function GraphView(props: GraphViewProps) {
     edgeVisible: Uint8Array;
   } | null>(null);
 
+  const pendingMorphSnapshotRef = useRef<{
+    nodes: Map<string, { x: number; y: number; sx: number; sy: number; r: number; g: number; b: number; a: number; shape: number; ring: number }>;
+    edges: Map<string, { x0: number; y0: number; x1: number; y1: number; r: number; g: number; b: number; a: number; width: number }>;
+  } | null>(null);
+  const transitionRafRef = useRef<number | null>(null);
+
   const rafPendingRef = useRef<number | null>(null);
   const paintNeededRef = useRef(true);
+  const camAnimRef = useRef<{ rafId: number | null; targetX: number; targetY: number; targetScale: number }>({
+    rafId: null,
+    targetX: 0,
+    targetY: 0,
+    targetScale: 1,
+  });
+
+  const cancelCameraAnimation = () => {
+    if (camAnimRef.current.rafId !== null) {
+      cancelAnimationFrame(camAnimRef.current.rafId);
+      camAnimRef.current.rafId = null;
+    }
+  };
 
   const publishBenchmarkTelemetry = (frameMs = 0) => {
     const view = viewRef.current;
@@ -577,15 +608,44 @@ export default function GraphView(props: GraphViewProps) {
 
     const activeId = st.selectedId ?? (hoveredIdxRef.current >= 0 && hoveredIdxRef.current < V ? view.nodes.ids[hoveredIdxRef.current] : null);
     const activeIdx = activeId ? (nodeIndexById.get(activeId) ?? -1) : -1;
+
+    // Determine visible edge mask FIRST so filtered relationships do not leak into neighbor highlighting
+    const edgeAllowedByLabel = new Uint8Array(E);
+    for (let i = 0; i < E; i++) {
+      let ok = true;
+      if (st.enabledEdgeLabels) {
+        const ptr0 = view.edges.labelPtr[i];
+        const ptr1 = view.edges.labelPtr[i + 1];
+        ok = false;
+        for (let k = ptr0; k < ptr1; k++) {
+          if (st.enabledEdgeLabels.has(view.labels[view.edges.labelIndex[k]])) {
+            ok = true;
+            break;
+          }
+        }
+      }
+      edgeAllowedByLabel[i] = ok ? 1 : 0;
+    }
+
+    const hoveredEdge = hoveredEdgeIdxRef.current;
+    const selEdge = st.selectedEdge;
+    const activeEdgeSrc = hoveredEdge >= 0 && hoveredEdge < E ? view.edges.source[hoveredEdge] : -1;
+    const activeEdgeTgt = hoveredEdge >= 0 && hoveredEdge < E ? view.edges.target[hoveredEdge] : -1;
+    const edgeFocusActive = hoveredEdge >= 0 && activeEdgeSrc >= 0 && activeEdgeTgt >= 0;
+
     const neighborMask = new Uint8Array(V);
     if (activeIdx >= 0) {
       neighborMask[activeIdx] = 2;
       for (let i = 0; i < E; i++) {
+        if (!edgeAllowedByLabel[i]) continue;
         const s = view.edges.source[i];
         const t = view.edges.target[i];
         if (s === activeIdx) neighborMask[t] = 1;
         else if (t === activeIdx) neighborMask[s] = 1;
       }
+    } else if (edgeFocusActive) {
+      neighborMask[activeEdgeSrc] = 2;
+      neighborMask[activeEdgeTgt] = 2;
     }
 
     const nodeVisible = new Uint8Array(V);
@@ -597,6 +657,9 @@ export default function GraphView(props: GraphViewProps) {
 
     const minPxRadius = st.lod === 'all' ? 3.0 : V > 2000 ? 3.4 : 4.2;
     const maxPxRadius = st.lod === 'overview' ? 24 : 18;
+    const riskColors = RISK_PALETTE[st.theme];
+    const li = st.liveImpact;
+    const showLiveImpactOverlay = st.liveImpactMode && Boolean(li && li.hasVisibleImpact);
 
     for (let i = 0; i < V; i++) {
       const id = view.nodes.ids[i];
@@ -631,7 +694,7 @@ export default function GraphView(props: GraphViewProps) {
       nodeShapes[i] = isHub ? SHAPE_INDEX.hexagon : (SHAPE_INDEX[typeName === 'application' || typeName === 'service' ? 'hexagon' : (GROUP_COLORS[grp] ? (grp === 'frontend' ? 'diamond' : grp === 'backend' ? 'hexagon' : grp === 'data' ? 'octagon' : grp === 'async' ? 'triangle' : grp === 'infra' ? 'pentagon' : grp === 'testing' ? 'ring' : grp === 'structure' ? 'square' : 'circle') : 'circle')] ?? 0);
 
       // Node fill color from active ColorMode + active overlays
-      let hex = GROUP_COLORS[grp]?.[st.theme] ?? '#60a5fa';
+      let hex = GROUP_COLORS[grp]?.[st.theme] ?? '#81A1C1';
       if (st.colorMode === 'service') {
         if (isShared || reg?.id === SHARED_REGION) {
           hex = SHARED_NODE_COLOR[st.theme];
@@ -644,64 +707,90 @@ export default function GraphView(props: GraphViewProps) {
         hex = IMPACT_SURFACE_COLORS[st.theme][view.nodes.impactClass[i]] ?? hex;
       }
 
-      let alpha = 0.96;
+      let alpha = 0.94;
       let ring = isShared || isHub || isAnchor ? 1 : 0;
+      const liRisk = li?.nodeRisk.get(id);
 
       if (st.diffSets) {
         if (st.diffSets.added.has(id)) {
-          hex = '#10b981'; ring = 2; nodeSizes[i * 2 + 1] *= 1.28;
+          hex = riskColors['safe-changed']; ring = 2; nodeSizes[i * 2 + 1] *= 1.28;
         } else if (st.diffSets.changed.has(id)) {
-          hex = '#f59e0b'; ring = 2; nodeSizes[i * 2 + 1] *= 1.18;
+          hex = riskColors.uncertain; ring = 2; nodeSizes[i * 2 + 1] *= 1.18;
         } else {
-          hex = st.theme === 'dark' ? '#1e293b' : '#cbd5e1'; alpha = 0.35; ring = 0;
+          hex = riskColors.dim; alpha = 0.28; ring = 0;
+        }
+      } else if (showLiveImpactOverlay && !st.hasImpact) {
+        if (liRisk) {
+          hex = riskColors[liRisk];
+          ring = li?.changedNodeIds.has(id) || liRisk === 'breaking' || id === st.selectedId ? 3 : 2;
+          nodeSizes[i * 2 + 1] *= li?.changedNodeIds.has(id) ? 1.34 : liRisk === 'breaking' ? 1.28 : 1.18;
+        } else if (id === st.selectedId) {
+          ring = 3; nodeSizes[i * 2 + 1] *= 1.3; alpha = 0.95;
+        } else {
+          hex = riskColors.dim;
+          alpha = 0.16;
+          ring = 0;
         }
       } else if (st.highlightSet.size > 0) {
         if (st.highlightSet.has(id)) {
-          hex = st.radarSets?.breaking.has(id) ? '#ef4444' : '#38bdf8';
+          hex = liRisk ? riskColors[liRisk] : (st.radarSets?.breaking.has(id) ? riskColors.breaking : '#88C0D0');
           ring = 3;
           nodeSizes[i * 2 + 1] *= 1.32;
-        } else if (st.radarSets?.breaking.has(id)) {
-          hex = '#ef4444'; ring = 2; alpha = 0.6;
+        } else if (liRisk === 'breaking' || st.radarSets?.breaking.has(id)) {
+          hex = riskColors.breaking; ring = 2; alpha = 0.65;
         } else {
-          alpha = 0.25;
+          alpha = 0.20;
+          ring = 0;
         }
       } else if (st.hasImpact && st.selectedId) {
         const hops = view.nodes.impactHops[i];
         if (id === st.selectedId) {
-          hex = impactStyle('selected', st.theme).color; ring = 3; nodeSizes[i * 2 + 1] *= 1.45;
+          hex = liRisk ? riskColors[liRisk] : impactStyle('selected', st.theme).color;
+          ring = 3;
+          nodeSizes[i * 2 + 1] *= 1.42;
         } else if (hops < 255) {
-          const cat = view.nodes.impactCategory[i];
-          const tier = cat === 1 ? 'test' : cat === 2 ? 'support' : hops <= 1 ? 'direct' : hops <= 2 ? 'near' : 'far';
-          hex = impactStyle(tier, st.theme).color;
+          if (liRisk) {
+            hex = riskColors[liRisk];
+          } else {
+            const cat = view.nodes.impactCategory[i];
+            const tier = cat === 1 ? 'test' : cat === 2 ? 'support' : hops <= 1 ? 'direct' : hops <= 2 ? 'near' : 'far';
+            hex = tier === 'direct' ? '#88C0D0' : tier === 'near' || tier === 'far' ? '#EBCB8B' : impactStyle(tier, st.theme).color;
+          }
           ring = 2;
           nodeSizes[i * 2 + 1] *= 1.22;
         } else {
-          hex = st.theme === 'dark' ? '#1e293b' : '#cbd5e1';
-          alpha = 0.22;
+          hex = riskColors.dim;
+          alpha = 0.18;
           ring = 0;
         }
       } else if (activeIdx >= 0) {
         if (i === activeIdx) {
+          if (liRisk) hex = riskColors[liRisk];
           ring = 3; nodeSizes[i * 2 + 1] *= 1.35;
         } else if (neighborMask[i] > 0) {
+          if (liRisk) hex = riskColors[liRisk];
           ring = 2; nodeSizes[i * 2 + 1] *= 1.12;
         } else {
-          alpha = 0.22;
+          alpha = 0.18;
           ring = 0;
         }
-      } else if (st.radarSets) {
-        if (st.radarSets.breaking.has(id)) {
-          hex = '#ef4444'; ring = 3; nodeSizes[i * 2 + 1] *= 1.32;
-        } else if (st.radarSets.added.has(id)) {
-          hex = '#10b981'; ring = 2; nodeSizes[i * 2 + 1] *= 1.24;
-        } else if (st.radarSets.modified.has(id)) {
-          hex = '#f59e0b'; ring = 2; nodeSizes[i * 2 + 1] *= 1.22;
-        } else if (st.radarSets.affected.has(id)) {
-          hex = '#fb923c'; ring = 2; nodeSizes[i * 2 + 1] *= 1.16;
+      } else if (edgeFocusActive) {
+        if (i === activeEdgeSrc || i === activeEdgeTgt) {
+          ring = 3;
+          nodeSizes[i * 2 + 1] *= 1.34;
+          alpha = 1.0;
+        } else {
+          alpha = 0.24;
+          ring = 0;
         }
+      } else if (li?.hasVisibleImpact && liRisk) {
+        // Subtle grounded risk markers in normal explore mode when a meaningful change exists
+        hex = riskColors[liRisk];
+        ring = liRisk === 'breaking' ? 3 : 2;
+        nodeSizes[i * 2 + 1] *= li?.changedNodeIds.has(id) ? 1.24 : 1.14;
       }
 
-      if ((flags & NODE_FLAG_NON_PRODUCTION) !== 0 && !st.hasImpact && activeIdx < 0) {
+      if ((flags & NODE_FLAG_NON_PRODUCTION) !== 0 && !st.hasImpact && !showLiveImpactOverlay && activeIdx < 0) {
         alpha *= 0.72;
       }
 
@@ -722,8 +811,9 @@ export default function GraphView(props: GraphViewProps) {
     const edgeWidths = new Float32Array(E);
     const edgeVisible = new Uint8Array(E);
 
-    const hoveredEdge = hoveredEdgeIdxRef.current;
-    const selEdge = st.selectedEdge;
+    let visibleNodesCount = 0;
+    for (let i = 0; i < V; i++) if (nodeVisible[i]) visibleNodesCount++;
+    let visibleEdgesCount = 0;
 
     for (let i = 0; i < E; i++) {
       const s = view.edges.source[i];
@@ -733,58 +823,74 @@ export default function GraphView(props: GraphViewProps) {
       edgeP1[i * 2] = pos[t * 2];
       edgeP1[i * 2 + 1] = pos[t * 2 + 1];
 
-      let visible = nodeVisible[s] === 1 && nodeVisible[t] === 1;
-      if (visible && st.enabledEdgeLabels) {
-        const ptr0 = view.edges.labelPtr[i];
-        const ptr1 = view.edges.labelPtr[i + 1];
-        let anyMatch = false;
-        for (let k = ptr0; k < ptr1; k++) {
-          if (st.enabledEdgeLabels.has(view.labels[view.edges.labelIndex[k]])) {
-            anyMatch = true;
-            break;
-          }
-        }
-        if (!anyMatch) visible = false;
-      }
-
+      const visible = nodeVisible[s] === 1 && nodeVisible[t] === 1 && edgeAllowedByLabel[i] === 1;
       edgeVisible[i] = visible ? 1 : 0;
+
       const primaryLbl = view.labels[view.edges.primary[i]] ?? 'calls';
       const cnt = view.edges.total[i];
       const eFlags = view.edges.flags[i];
       const isAgg = (eFlags & EDGE_FLAG_AGGREGATE) !== 0;
       const isStruct = (eFlags & EDGE_FLAG_STRUCTURAL) !== 0;
 
+      // Balanced Nord-style edge presence so semantic structure reads cleanly without noise
       let hex = edgeColor(primaryLbl, st.theme, E);
-      let width = isAgg ? Math.min(3.2, 1.1 + Math.log2(cnt + 1) * 0.42) : (isStruct ? 0.85 : 1.15);
-      let alpha = E > 4000 ? (isStruct ? 0.28 : 0.48) : (isAgg ? 0.68 : isStruct ? 0.31 : 0.54);
+      let width = isAgg ? Math.min(2.8, 1.15 + Math.log2(cnt + 1) * 0.40) : (isStruct ? 0.78 : 1.12);
+      const isLight = st.theme === 'light';
+      let alpha = E > 3500
+        ? (isStruct ? (isLight ? 0.11 : 0.085) : isAgg ? (isLight ? 0.36 : 0.30) : (isLight ? 0.24 : 0.20))
+        : (isStruct ? (isLight ? 0.15 : 0.12) : isAgg ? (isLight ? 0.46 : 0.38) : (isLight ? 0.34 : 0.28));
 
       const sId = view.nodes.ids[s];
       const tId = view.nodes.ids[t];
       const isSelEdge = (selEdge && selEdge.source === sId && selEdge.target === tId) || i === hoveredEdge;
+      const edgeRiskTier = li?.hasVisibleImpact
+        ? (li.impactEdgeKeys.get(`${sId}\0${tId}`) ?? (li.impactedNodeIds.has(sId) && li.impactedNodeIds.has(tId) ? (li.nodeRisk.get(sId) === 'breaking' || li.nodeRisk.get(tId) === 'breaking' ? 'breaking' : li.nodeRisk.get(sId) === 'uncertain' || li.nodeRisk.get(tId) === 'uncertain' ? 'uncertain' : 'safe') : undefined))
+        : undefined;
 
       if (isSelEdge) {
-        hex = '#38bdf8'; width = Math.max(2.6, width * 1.6); alpha = 0.96;
+        hex = st.theme === 'dark' ? '#7dd3fc' : '#0369a1';
+        width = Math.max(3.6, width * 2.25);
+        alpha = 1.0;
+      } else if (edgeFocusActive) {
+        alpha = Math.min(alpha, 0.07);
       } else if (st.pathEdgeSet.size > 0 && st.pathEdgeSet.has(`${sId}\0${tId}`)) {
-        hex = '#38bdf8'; width = 2.6; alpha = 0.96;
-      } else if (st.hasImpact && st.selectedId) {
-        if (view.edges.impact[i] > 0 || view.nodes.impactHops[s] < 255 && view.nodes.impactHops[t] < 255) {
-          hex = '#f97316'; width = Math.max(1.8, width); alpha = 0.88;
+        hex = edgeRiskTier === 'breaking' ? riskColors.breaking : (st.theme === 'dark' ? '#88C0D0' : '#0369a1');
+        width = 2.8;
+        alpha = 0.98;
+      } else if (showLiveImpactOverlay && !st.hasImpact) {
+        if (edgeRiskTier) {
+          hex = edgeRiskTier === 'breaking' ? riskColors.breaking : edgeRiskTier === 'uncertain' ? riskColors.uncertain : riskColors['safe-connected'];
+          width = Math.max(2.0, width);
+          alpha = 0.94;
         } else {
-          alpha = E > 2500 ? 0.0 : 0.08;
+          alpha = E > 2500 ? 0.0 : 0.04;
+        }
+      } else if (st.hasImpact && st.selectedId) {
+        if (view.edges.impact[i] > 0 || (view.nodes.impactHops[s] < 255 && view.nodes.impactHops[t] < 255)) {
+          hex = edgeRiskTier === 'breaking' ? riskColors.breaking : edgeRiskTier === 'uncertain' ? riskColors.uncertain : '#EBCB8B';
+          width = Math.max(1.9, width); alpha = 0.92;
+        } else {
+          alpha = E > 2500 ? 0.0 : 0.045;
         }
       } else if (activeIdx >= 0) {
         if (s === activeIdx || t === activeIdx) {
-          hex = st.theme === 'dark' ? '#38bdf8' : '#0284c7';
-          width = Math.max(1.8, width * 1.25);
-          alpha = 0.92;
+          hex = st.theme === 'dark' ? '#88C0D0' : '#0284c7';
+          width = Math.max(2.2, width * 1.45);
+          alpha = 0.96;
         } else {
-          alpha = st.focusMode ? 0.0 : 0.12;
+          alpha = st.focusMode ? 0.0 : 0.06;
         }
+      } else if (edgeRiskTier) {
+        hex = edgeRiskTier === 'breaking' ? riskColors.breaking : edgeRiskTier === 'uncertain' ? riskColors.uncertain : riskColors['safe-connected'];
+        width = Math.max(1.7, width);
+        alpha = 0.88;
       }
 
       if (!visible || alpha <= 0.005) {
         edgeVisible[i] = 0;
         alpha = 0;
+      } else {
+        visibleEdgesCount++;
       }
 
       const [r, g, b] = rgbArrayFromHex(hex);
@@ -809,11 +915,216 @@ export default function GraphView(props: GraphViewProps) {
       list.push(i);
     }
 
-    // Upload buffers directly to WebGL2 (contiguous TypedArrays)
+    if (transitionRafRef.current !== null) {
+      cancelAnimationFrame(transitionRafRef.current);
+      transitionRafRef.current = null;
+    }
+
     const upload = (buf: WebGLBuffer, data: Float32Array) => {
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
     };
+
+    const morphSnap = pendingMorphSnapshotRef.current;
+    const reducedMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+
+    if (morphSnap && !reducedMotion) {
+      pendingMorphSnapshotRef.current = null;
+
+      // Build transient removed nodes/edges tail so they fade out smoothly
+      const removedNodesList: Array<{ x: number; y: number; sx: number; sy: number; r: number; g: number; b: number; a: number; shape: number; ring: number }> = [];
+      for (const [id, prevN] of morphSnap.nodes) {
+        if (!nodeIndexById.has(id) && removedNodesList.length < 300) {
+          removedNodesList.push(prevN);
+        }
+      }
+      const presentEdgeKeys = new Set<string>();
+      for (let i = 0; i < E; i++) {
+        presentEdgeKeys.add(`${view.nodes.ids[view.edges.source[i]]}\0${view.nodes.ids[view.edges.target[i]]}`);
+      }
+      const removedEdgesList: Array<{ x0: number; y0: number; x1: number; y1: number; r: number; g: number; b: number; a: number; width: number }> = [];
+      for (const [key, prevE] of morphSnap.edges) {
+        if (!presentEdgeKeys.has(key) && removedEdgesList.length < 600) {
+          removedEdgesList.push(prevE);
+        }
+      }
+
+      const RN = removedNodesList.length;
+      const RE = removedEdgesList.length;
+      const totalV = V + RN;
+      const totalE = E + RE;
+
+      const animPos = new Float32Array(totalV * 2);
+      const animSizes = new Float32Array(totalV * 2);
+      const animColors = new Float32Array(totalV * 4);
+      const animShapes = new Float32Array(totalV);
+      const animRings = new Float32Array(totalV);
+      animShapes.set(nodeShapes);
+      animRings.set(nodeRings);
+      for (let rIdx = 0; rIdx < RN; rIdx++) {
+        const rn = removedNodesList[rIdx];
+        const j = V + rIdx;
+        animPos[j * 2] = rn.x;
+        animPos[j * 2 + 1] = rn.y;
+        animSizes[j * 2] = rn.sx;
+        animSizes[j * 2 + 1] = rn.sy;
+        animColors[j * 4] = rn.r;
+        animColors[j * 4 + 1] = rn.g;
+        animColors[j * 4 + 2] = rn.b;
+        animShapes[j] = rn.shape;
+        animRings[j] = 0;
+      }
+
+      const animEp0 = new Float32Array(totalE * 2);
+      const animEp1 = new Float32Array(totalE * 2);
+      const animECols = new Float32Array(totalE * 4);
+      const animEWidths = new Float32Array(totalE);
+      animEWidths.set(edgeWidths);
+      for (let rIdx = 0; rIdx < RE; rIdx++) {
+        const re = removedEdgesList[rIdx];
+        const j = E + rIdx;
+        animEp0[j * 2] = re.x0;
+        animEp0[j * 2 + 1] = re.y0;
+        animEp1[j * 2] = re.x1;
+        animEp1[j * 2 + 1] = re.y1;
+        animECols[j * 4] = re.r;
+        animECols[j * 4 + 1] = re.g;
+        animECols[j * 4 + 2] = re.b;
+        animEWidths[j] = re.width;
+      }
+
+      const startTime = performance.now();
+      const durationMs = 340;
+
+      const stepTransition = (now: number) => {
+        const rawT = Math.min(1, Math.max(0, (now - startTime) / durationMs));
+        const ease = 1 - Math.pow(1 - rawT, 3);
+
+        for (let i = 0; i < V; i++) {
+          const id = view.nodes.ids[i];
+          const prevN = morphSnap.nodes.get(id);
+          if (prevN) {
+            animPos[i * 2] = prevN.x + (pos[i * 2] - prevN.x) * ease;
+            animPos[i * 2 + 1] = prevN.y + (pos[i * 2 + 1] - prevN.y) * ease;
+            animSizes[i * 2] = prevN.sx + (nodeSizes[i * 2] - prevN.sx) * ease;
+            animSizes[i * 2 + 1] = prevN.sy + (nodeSizes[i * 2 + 1] - prevN.sy) * ease;
+            animColors[i * 4] = prevN.r + (nodeColors[i * 4] - prevN.r) * ease;
+            animColors[i * 4 + 1] = prevN.g + (nodeColors[i * 4 + 1] - prevN.g) * ease;
+            animColors[i * 4 + 2] = prevN.b + (nodeColors[i * 4 + 2] - prevN.b) * ease;
+            animColors[i * 4 + 3] = prevN.a + (nodeColors[i * 4 + 3] - prevN.a) * ease;
+          } else {
+            animPos[i * 2] = pos[i * 2];
+            animPos[i * 2 + 1] = pos[i * 2 + 1];
+            animSizes[i * 2] = nodeSizes[i * 2];
+            animSizes[i * 2 + 1] = nodeSizes[i * 2 + 1] * (0.65 + 0.35 * ease);
+            animColors[i * 4] = nodeColors[i * 4];
+            animColors[i * 4 + 1] = nodeColors[i * 4 + 1];
+            animColors[i * 4 + 2] = nodeColors[i * 4 + 2];
+            animColors[i * 4 + 3] = nodeColors[i * 4 + 3] * ease;
+          }
+        }
+        for (let rIdx = 0; rIdx < RN; rIdx++) {
+          const rn = removedNodesList[rIdx];
+          const j = V + rIdx;
+          animSizes[j * 2 + 1] = rn.sy * (1 - 0.35 * ease);
+          animColors[j * 4 + 3] = rn.a * (1 - ease);
+        }
+
+        for (let i = 0; i < E; i++) {
+          const s = view.edges.source[i];
+          const t = view.edges.target[i];
+          animEp0[i * 2] = animPos[s * 2];
+          animEp0[i * 2 + 1] = animPos[s * 2 + 1];
+          animEp1[i * 2] = animPos[t * 2];
+          animEp1[i * 2 + 1] = animPos[t * 2 + 1];
+          const ek = `${view.nodes.ids[s]}\0${view.nodes.ids[t]}`;
+          const prevE = morphSnap.edges.get(ek);
+          if (prevE) {
+            animECols[i * 4] = prevE.r + (edgeColors[i * 4] - prevE.r) * ease;
+            animECols[i * 4 + 1] = prevE.g + (edgeColors[i * 4 + 1] - prevE.g) * ease;
+            animECols[i * 4 + 2] = prevE.b + (edgeColors[i * 4 + 2] - prevE.b) * ease;
+            animECols[i * 4 + 3] = prevE.a + (edgeColors[i * 4 + 3] - prevE.a) * ease;
+          } else {
+            animECols[i * 4] = edgeColors[i * 4];
+            animECols[i * 4 + 1] = edgeColors[i * 4 + 1];
+            animECols[i * 4 + 2] = edgeColors[i * 4 + 2];
+            animECols[i * 4 + 3] = edgeColors[i * 4 + 3] * ease;
+          }
+        }
+        for (let rIdx = 0; rIdx < RE; rIdx++) {
+          const re = removedEdgesList[rIdx];
+          const j = E + rIdx;
+          animECols[j * 4 + 3] = re.a * (1 - ease);
+        }
+
+        upload(glState.nodePosBuf, animPos);
+        upload(glState.nodeRadiusBuf, animSizes);
+        upload(glState.nodeColorBuf, animColors);
+        upload(glState.nodeShapeBuf, animShapes);
+        upload(glState.nodeRingBuf, animRings);
+        upload(glState.edgeP0Buf, animEp0);
+        upload(glState.edgeP1Buf, animEp1);
+        upload(glState.edgeColorBuf, animECols);
+        upload(glState.edgeWidthBuf, animEWidths);
+
+        if (rawT < 1) {
+          paintFrame();
+          transitionRafRef.current = requestAnimationFrame(stepTransition);
+        } else {
+          transitionRafRef.current = null;
+          upload(glState.nodePosBuf, pos);
+          upload(glState.nodeRadiusBuf, nodeSizes);
+          upload(glState.nodeColorBuf, nodeColors);
+          upload(glState.nodeShapeBuf, nodeShapes);
+          upload(glState.nodeRingBuf, nodeRings);
+          upload(glState.edgeP0Buf, edgeP0);
+          upload(glState.edgeP1Buf, edgeP1);
+          upload(glState.edgeColorBuf, edgeColors);
+          upload(glState.edgeWidthBuf, edgeWidths);
+          if (renderDataRef.current) {
+            renderDataRef.current.drawNodeCount = V;
+            renderDataRef.current.drawEdgeCount = E;
+          }
+          schedulePaint();
+        }
+      };
+
+      renderDataRef.current = {
+        nodeCount: V,
+        drawNodeCount: totalV,
+        edgeCount: E,
+        drawEdgeCount: totalE,
+        nodeSizes, nodeColors, nodeShapes, nodeRings, minPxRadius, maxPxRadius, maxPickRadius,
+        nodeVisible,
+        neighborMask,
+        pickGrid,
+        pickCell,
+        nodeIndexById,
+        nodePositions: pos,
+        strokeColors, edgeColors,
+        edgeWidths,
+        edgeVisible,
+      };
+
+      uploadedSeqRef.current = completedSeqRef.current;
+      callbacksRef.current.onViewStats?.({
+        visibleNodes: visibleNodesCount,
+        visibleEdges: visibleEdgesCount,
+        representedNodes: view.stats.rawNodes,
+        representedEdges: view.stats.drawnEdges,
+        rawNodes: view.stats.rawNodes,
+        rawEdges: view.stats.rawEdges,
+        layoutMs: view.stats.layoutMs,
+        viewMs: view.stats.viewMs,
+        seq: completedSeqRef.current,
+      });
+      transitionRafRef.current = requestAnimationFrame(stepTransition);
+      return;
+    }
+
+    pendingMorphSnapshotRef.current = null;
+
+    // Upload buffers directly to WebGL2 (contiguous TypedArrays)
     upload(glState.nodePosBuf, pos);
     upload(glState.nodeRadiusBuf, nodeSizes);
     upload(glState.nodeColorBuf, nodeColors);
@@ -827,8 +1138,10 @@ export default function GraphView(props: GraphViewProps) {
 
     renderDataRef.current = {
       nodeCount: V,
+      drawNodeCount: V,
       edgeCount: E,
-      nodeSizes, minPxRadius, maxPxRadius, maxPickRadius,
+      drawEdgeCount: E,
+      nodeSizes, nodeColors, nodeShapes, nodeRings, minPxRadius, maxPxRadius, maxPickRadius,
       nodeVisible,
       neighborMask,
       pickGrid,
@@ -841,6 +1154,17 @@ export default function GraphView(props: GraphViewProps) {
     };
 
     uploadedSeqRef.current = completedSeqRef.current;
+    callbacksRef.current.onViewStats?.({
+      visibleNodes: visibleNodesCount,
+      visibleEdges: visibleEdgesCount,
+      representedNodes: view.stats.rawNodes,
+      representedEdges: view.stats.drawnEdges,
+      rawNodes: view.stats.rawNodes,
+      rawEdges: view.stats.rawEdges,
+      layoutMs: view.stats.layoutMs,
+      viewMs: view.stats.viewMs,
+      seq: completedSeqRef.current,
+    });
     paintNeededRef.current = true;
     schedulePaint();
   };
@@ -884,46 +1208,32 @@ export default function GraphView(props: GraphViewProps) {
           const isDark = st.theme === 'dark';
           for (const reg of view.regions) {
             if (reg.hidden || reg.visibleNodes === 0 || reg.kind === 'packages' || reg.kind === 'structure') continue;
-            // Viewport cull at region level
-            const sx0 = (reg.minX - cam.x) * cam.scale + w * 0.5;
-            const sx1 = (reg.maxX - cam.x) * cam.scale + w * 0.5;
-            const sy0 = (reg.minY - cam.y) * cam.scale + h * 0.5;
-            const sy1 = (reg.maxY - cam.y) * cam.scale + h * 0.5;
+            // Expand bounding wash generously so outer clusters of a service sit inside its soft Nordic zone tint
+            const cx = (reg.minX + reg.maxX) * 0.5;
+            const cy = (reg.minY + reg.maxY) * 0.5;
+            const rxWorld = Math.max(reg.radius * 0.92, (reg.maxX - reg.minX) * 0.72);
+            const ryWorld = Math.max(reg.radius * 0.92, (reg.maxY - reg.minY) * 0.72);
+            const sx0 = (cx - rxWorld - cam.x) * cam.scale + w * 0.5;
+            const sx1 = (cx + rxWorld - cam.x) * cam.scale + w * 0.5;
+            const sy0 = (cy - ryWorld - cam.y) * cam.scale + h * 0.5;
+            const sy1 = (cy + ryWorld - cam.y) * cam.scale + h * 0.5;
             if (sx1 < 0 || sx0 > w || sy1 < 0 || sy0 > h) continue;
 
-            const hueHex = reg.hue >= 0 ? serviceColors(reg.hue, st.theme).accent : (isDark ? '#64748b' : '#94a3b8');
+            const hueHex = reg.hue >= 0 ? serviceColors(reg.hue, st.theme).accent : (isDark ? '#81A1C1' : '#5E81AC');
             const [r, g, b] = hexToRgb01(hueHex).map((x) => Math.round(x * 255));
-            const baseOpacity = reg.selected || reg.isolated ? (isDark ? 0.12 : 0.14) : (isDark ? 0.055 : 0.065);
+            const baseOpacity = reg.selected || reg.isolated ? (isDark ? 0.14 : 0.17) : (isDark ? 0.085 : 0.105);
 
-            // DevAtlas-style soft washes make sparse overview hubs read as a service.
-            // At finer levels retain the worker's actual subsystem contours.
-            if (reg.kind === 'service' || st.lod === 'overview' || st.lod === 'architecture') {
-              const tint = [r, g, b].join(',');
-              zctx.save();
-              zctx.translate((reg.minX + reg.maxX) / 2, (reg.minY + reg.maxY) / 2);
-              zctx.scale(Math.max(1, (reg.maxX - reg.minX) / 2), Math.max(1, (reg.maxY - reg.minY) / 2));
-              const glow = zctx.createRadialGradient(0, 0, 0.12, 0, 0, 1);
-              glow.addColorStop(0, `rgba(${tint},${baseOpacity * 3})`);
-              glow.addColorStop(0.52, `rgba(${tint},${baseOpacity * 1.6})`);
-              glow.addColorStop(1, `rgba(${tint},0)`);
-              zctx.fillStyle = glow;
-              zctx.fillRect(-1, -1, 2, 2);
-              zctx.restore();
-              continue;
-            }
-            for (const lvl of reg.levels) {
-              zctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${(baseOpacity * lvl.alpha).toFixed(4)})`;
-              for (const loop of lvl.loops) {
-                if (loop.length < 6) continue;
-                zctx.beginPath();
-                zctx.moveTo(reg.x + loop[0], reg.y + loop[1]);
-                for (let k = 2; k < loop.length; k += 2) {
-                  zctx.lineTo(reg.x + loop[k], reg.y + loop[k + 1]);
-                }
-                zctx.closePath();
-                zctx.fill();
-              }
-            }
+            const tint = `${r},${g},${b}`;
+            zctx.save();
+            zctx.translate(cx, cy);
+            zctx.scale(rxWorld, ryWorld);
+            const glow = zctx.createRadialGradient(0, 0, 0.15, 0, 0, 1);
+            glow.addColorStop(0, `rgba(${tint},${(baseOpacity * 2.1).toFixed(3)})`);
+            glow.addColorStop(0.55, `rgba(${tint},${(baseOpacity * 1.15).toFixed(3)})`);
+            glow.addColorStop(1, `rgba(${tint},0)`);
+            zctx.fillStyle = glow;
+            zctx.fillRect(-1, -1, 2, 2);
+            zctx.restore();
           }
           zctx.restore();
         }
@@ -973,23 +1283,23 @@ export default function GraphView(props: GraphViewProps) {
     gl.enable(gl.BLEND);
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    if (!edgesPainted && rd.edgeCount > 0) {
+    if (!edgesPainted && rd.drawEdgeCount > 0) {
       gl.useProgram(edgeProg);
       gl.uniform2f(gl.getUniformLocation(edgeProg, 'u_resolution'), w, h);
       gl.uniform2f(gl.getUniformLocation(edgeProg, 'u_cam'), cam.x, cam.y);
       gl.uniform1f(gl.getUniformLocation(edgeProg, 'u_scale'), cam.scale);
       gl.bindVertexArray(edgeVao);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, rd.edgeCount);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, rd.drawEdgeCount);
     }
 
-    if (rd.nodeCount > 0) {
+    if (rd.drawNodeCount > 0) {
       gl.useProgram(nodeProg);
       gl.uniform2f(gl.getUniformLocation(nodeProg, 'u_resolution'), w, h);
       gl.uniform2f(gl.getUniformLocation(nodeProg, 'u_cam'), cam.x, cam.y);
       gl.uniform1f(gl.getUniformLocation(nodeProg, 'u_scale'), cam.scale);
       gl.uniform3f(gl.getUniformLocation(nodeProg, 'u_radius'), radiusScale(cam.scale), rd.minPxRadius, rd.maxPxRadius);
       gl.bindVertexArray(nodeVao);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, rd.nodeCount);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, rd.drawNodeCount);
     }
 
     // 3. Collision-free Screen-Space Labels Canvas (Service headers + Key Node Labels)
@@ -1071,12 +1381,27 @@ export default function GraphView(props: GraphViewProps) {
           }
         };
 
-        // Priority 1: Active hovered / selected node label
+        // Priority 1: Active hovered / selected node or hovered edge endpoints & relation pill
         const hovered = hoveredIdxRef.current;
+        const hoveredEdge = hoveredEdgeIdxRef.current;
+        const edgeHoverSrc = hoveredEdge >= 0 && hoveredEdge < rd.edgeCount ? view.edges.source[hoveredEdge] : -1;
+        const edgeHoverTgt = hoveredEdge >= 0 && hoveredEdge < rd.edgeCount ? view.edges.target[hoveredEdge] : -1;
         if (hovered >= 0 && hovered < rd.nodeCount && rd.nodeVisible[hovered]) {
           const sx = (rd.nodePositions[hovered * 2] - cam.x) * cam.scale + w * 0.5;
           const sy = (rd.nodePositions[hovered * 2 + 1] - cam.y) * cam.scale + h * 0.5 - 16;
           drawPill(sx, sy, view.nodes.names[hovered], '#38bdf8', view.types[view.nodes.type[hovered]], true);
+        }
+        if (hoveredEdge >= 0 && edgeHoverSrc >= 0 && edgeHoverTgt >= 0 && rd.edgeVisible[hoveredEdge]) {
+          const sx0 = (rd.nodePositions[edgeHoverSrc * 2] - cam.x) * cam.scale + w * 0.5;
+          const sy0 = (rd.nodePositions[edgeHoverSrc * 2 + 1] - cam.y) * cam.scale + h * 0.5;
+          const sx1 = (rd.nodePositions[edgeHoverTgt * 2] - cam.x) * cam.scale + w * 0.5;
+          const sy1 = (rd.nodePositions[edgeHoverTgt * 2 + 1] - cam.y) * cam.scale + h * 0.5;
+          const primaryLbl = view.labels[view.edges.primary[hoveredEdge]] ?? 'relates_to';
+          const cnt = view.edges.total[hoveredEdge];
+          const edgeCaption = cnt > 1 ? `${primaryLbl} (${cnt})` : primaryLbl;
+          drawPill((sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5 - 12, edgeCaption, st.theme === 'dark' ? '#7dd3fc' : '#0369a1', `${view.nodes.names[edgeHoverSrc]} → ${view.nodes.names[edgeHoverTgt]}`, true);
+          if (rd.nodeVisible[edgeHoverSrc]) drawPill(sx0, sy0 - 16, view.nodes.names[edgeHoverSrc], '#0284c7', view.types[view.nodes.type[edgeHoverSrc]], true);
+          if (rd.nodeVisible[edgeHoverTgt] && edgeHoverTgt !== edgeHoverSrc) drawPill(sx1, sy1 - 16, view.nodes.names[edgeHoverTgt], '#0284c7', view.types[view.nodes.type[edgeHoverTgt]], true);
         }
         if (st.selectedId) {
           const sIdx = rd.nodeIndexById.get(st.selectedId);
@@ -1128,9 +1453,13 @@ export default function GraphView(props: GraphViewProps) {
           }
         }
 
-        // Priority 3: Important hubs, impacted nodes, and visible labels inside current viewport
+        // Priority 3: Zoom-gated node labels (DevAtlas-style: overview stays clean with only service headers;
+        // landmarks appear at medium zoom and regular node names reveal cleanly as the user zooms into node level).
         const labelCands: Array<{ idx: number; score: number }> = [];
-        const maxLabels = st.lod === 'overview' ? 80 : st.lod === 'architecture' ? 110 : 75;
+        const hasFocusHighlight = Boolean(st.selectedId) || (hovered >= 0 && hovered < rd.nodeCount) || (hoveredEdge >= 0 && hoveredEdge < rd.edgeCount);
+        const allowLandmarkLabels = cam.scale >= 0.78;
+        const allowDetailLabels = cam.scale >= 1.05;
+        const maxLabels = cam.scale >= 1.3 ? 95 : allowDetailLabels ? 75 : allowLandmarkLabels ? 42 : 24;
         for (let i = 0; i < rd.nodeCount; i++) {
           if (!rd.nodeVisible[i]) continue;
           const x = rd.nodePositions[i * 2];
@@ -1139,15 +1468,19 @@ export default function GraphView(props: GraphViewProps) {
           const sy = (y - cam.y) * cam.scale + h * 0.5;
           if (sx < 16 || sx > w - 16 || sy < 56 || sy > h - 48) continue;
           const flags = view.nodes.flags[i];
+          const typeName = view.types[view.nodes.type[i]] ?? '';
           const isImpacted = st.hasImpact && view.nodes.impactHops[i] < 255;
           const isHi = st.highlightSet.has(view.nodes.ids[i]);
           if (st.hasImpact && !isImpacted && !isHi && view.nodes.ids[i] !== st.selectedId) continue;
-          const hasFocusHighlight = Boolean(st.selectedId) || (hovered >= 0 && hovered < rd.nodeCount);
           if (!st.hasImpact && hasFocusHighlight && rd.neighborMask[i] === 0 && !isHi) continue;
           const isHub = (flags & NODE_FLAG_HUB) !== 0;
           const isAnchor = (flags & NODE_FLAG_ANCHOR) !== 0;
-          if (st.lod === 'all' && !isImpacted && !isHi && !isAnchor && view.nodes.degree[i] < 3 && cam.scale < 1.2) {
-            continue;
+          const isLandmark = isAnchor || ['application', 'service', 'database', 'cache', 'external_api', 'route', 'endpoint', 'table', 'collection', 'queue', 'worker'].includes(typeName);
+          const isPinned = isHi || isImpacted || (hasFocusHighlight && rd.neighborMask[i] > 0);
+          if (!isPinned) {
+            if (!allowLandmarkLabels) continue;
+            if (!allowDetailLabels && !(isLandmark && (isAnchor || isHub || view.nodes.degree[i] >= 2))) continue;
+            if (st.lod === 'all' && !isLandmark && view.nodes.degree[i] < 2 && cam.scale < 1.25) continue;
           }
           const score = (isHi ? 1e5 : 0) + (isImpacted ? 5e4 - view.nodes.impactHops[i] * 100 : 0) +
             (isHub ? 2000 : 0) + (isAnchor ? 1000 : 0) + view.nodes.degree[i];
@@ -1167,11 +1500,13 @@ export default function GraphView(props: GraphViewProps) {
           const sx = (rd.nodePositions[idx * 2] - cam.x) * cam.scale + w * 0.5;
           const sy = (rd.nodePositions[idx * 2 + 1] - cam.y) * cam.scale + h * 0.5 + 11;
           const caption = text.length > 28 ? text.slice(0, 26) + '…' : text;
-          const tw = lctx.measureText(caption).width + 8;
-          if (!canPlace(sx - tw * 0.5, sy, tw, 16)) continue;
-          lctx.fillStyle = isDark ? 'rgba(11, 15, 23, 0.72)' : 'rgba(244, 246, 250, 0.78)';
-          lctx.fillRect(sx - tw * 0.5, sy - 1, tw, 15);
-          lctx.fillStyle = isDark ? '#cbd5e1' : '#1e293b';
+          const tw = lctx.measureText(caption).width + 10;
+          if (!canPlace(sx - tw * 0.5, sy - 1, tw, 18)) continue;
+          lctx.strokeStyle = isDark ? 'rgba(27, 34, 48, 0.92)' : 'rgba(237, 242, 247, 0.94)';
+          lctx.lineWidth = 3.2;
+          lctx.lineJoin = 'round';
+          lctx.strokeText(caption, sx, sy);
+          lctx.fillStyle = isDark ? '#eceff4' : '#1e293b';
           lctx.fillText(caption, sx, sy);
           drawnLabels++;
         }
@@ -1195,13 +1530,11 @@ export default function GraphView(props: GraphViewProps) {
     const rect = stage.getBoundingClientRect();
     // Measure only when fitting. Closed drawers should not reserve graph space.
     const shell = stage.parentElement;
-    const leftBound = Math.max(0, ...Array.from(shell?.querySelectorAll('.drawer-left, .radar-panel') ?? [],
-      el => el.getBoundingClientRect().right - rect.left));
-    const rightWidth = shell?.querySelector('.drawer-right')?.getBoundingClientRect().width ?? 0;
-    const useInsets = rect.width - leftBound - rightWidth > 360;
-    const leftPad = useInsets && leftBound ? leftBound + 18 : 36;
-    const rightPad = useInsets && rightWidth ? rightWidth + 36 : 36;
-    const topPad = rect.width < 720 ? 158 : 100;
+    const bannerRect = shell?.querySelector('.live-impact-banner')?.getBoundingClientRect();
+    const bannerOffset = bannerRect ? Math.max(0, bannerRect.bottom - rect.top) : 0;
+    const leftPad = 36;
+    const rightPad = 36;
+    const topPad = Math.max(rect.width < 720 ? 72 : 44, bannerOffset + 18);
     const bottomPad = 68;
     const bw = Math.max(40, b.maxX - b.minX);
     const bh = Math.max(40, b.maxY - b.minY);
@@ -1213,17 +1546,82 @@ export default function GraphView(props: GraphViewProps) {
     const shiftWorldX = (rect.width * 0.5 - clearCenterX) / scale;
     const clearCenterY = topPad + usableH * 0.5;
     const shiftWorldY = (rect.height * 0.5 - clearCenterY) / scale;
-    camRef.current = {
-      x: (b.minX + b.maxX) * 0.5 + shiftWorldX,
-      y: (b.minY + b.maxY) * 0.5 + shiftWorldY,
-      scale,
-      initialized: true,
+    const tx = (b.minX + b.maxX) * 0.5 + shiftWorldX;
+    const ty = (b.minY + b.maxY) * 0.5 + shiftWorldY;
+    const wasInit = camRef.current.initialized;
+    animateCameraTo(tx, ty, scale, wasInit ? 260 : 0, !wasInit);
+  };
+
+  const animateCameraTo = (targetX: number, targetY: number, targetScale: number, durationMs = 260, immediate = false) => {
+    cancelCameraAnimation();
+    const clampedScale = Math.max(0.03, Math.min(12, targetScale));
+    camAnimRef.current.targetX = targetX;
+    camAnimRef.current.targetY = targetY;
+    camAnimRef.current.targetScale = clampedScale;
+    const reducedMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+
+    const sx = camRef.current.x;
+    const sy = camRef.current.y;
+    const ss = Math.max(0.03, camRef.current.scale);
+    if (
+      immediate ||
+      reducedMotion ||
+      !camRef.current.initialized ||
+      durationMs <= 0 ||
+      (Math.abs(targetX - sx) < 0.5 && Math.abs(targetY - sy) < 0.5 && Math.abs(clampedScale - ss) < 0.002)
+    ) {
+      camRef.current = { x: targetX, y: targetY, scale: clampedScale, initialized: true };
+      rebuildGpuAttributes();
+      return;
+    }
+
+    const startTime = performance.now();
+    const logS0 = Math.log(ss);
+    const logS1 = Math.log(clampedScale);
+
+    const stepCam = (now: number) => {
+      const rawT = Math.min(1, Math.max(0, (now - startTime) / durationMs));
+      const ease = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+      camRef.current = {
+        x: sx + (targetX - sx) * ease,
+        y: sy + (targetY - sy) * ease,
+        scale: Math.exp(logS0 + (logS1 - logS0) * ease),
+        initialized: true,
+      };
+      paintFrame();
+      if (rawT < 1) {
+        camAnimRef.current.rafId = requestAnimationFrame(stepCam);
+      } else {
+        camAnimRef.current.rafId = null;
+      }
     };
-    rebuildGpuAttributes();
+    camAnimRef.current.rafId = requestAnimationFrame(stepCam);
   };
 
   const pendingPath = useRef<string[] | null>(null);
+  const pendingFocusNode = useRef<{ id: string; scale: number } | null>(null);
+
+  const focusNodeNow = (id: string, fixedScale = 1.15) => {
+    pendingPath.current = null;
+    const rd = renderDataRef.current;
+    if (!rd) {
+      pendingFocusNode.current = { id, scale: fixedScale };
+      return;
+    }
+    const idx = rd.nodeIndexById.get(id);
+    if (idx === undefined) {
+      pendingFocusNode.current = { id, scale: fixedScale };
+      return;
+    }
+    pendingFocusNode.current = null;
+    const tx = rd.nodePositions[idx * 2];
+    const ty = rd.nodePositions[idx * 2 + 1];
+    rebuildGpuAttributes();
+    animateCameraTo(tx, ty, fixedScale, 280);
+  };
+
   const fitPath = (ids: string[]) => {
+    pendingFocusNode.current = null;
     const rd = renderDataRef.current;
     if (!rd || ids.length < 2) return;
     const indices = ids.map(id => rd.nodeIndexById.get(id)).filter((i): i is number => i !== undefined);
@@ -1347,9 +1745,13 @@ export default function GraphView(props: GraphViewProps) {
     const worker = new Worker(new URL('./graph.worker.ts', import.meta.url), { type: 'module' });
     workerRef.current = worker;
 
+    worker.onerror = (ev) => {
+      console.error('[weavex-worker] uncaught error:', ev.message, ev.filename, ev.lineno);
+    };
     worker.onmessage = (ev: MessageEvent<WorkerResponse>) => {
       const msg = ev.data;
       if (msg.kind === 'error') {
+        console.error('[weavex-worker] error response:', msg.seq, msg.message);
         const p = pendingQueriesRef.current.get(msg.seq);
         if (p) { pendingQueriesRef.current.delete(msg.seq); p.reject(new Error(msg.message)); }
         return;
@@ -1371,18 +1773,8 @@ export default function GraphView(props: GraphViewProps) {
       }
 
       if (pendingPath.current) fitPath(pendingPath.current);
+      if (pendingFocusNode.current) focusNodeNow(pendingFocusNode.current.id, pendingFocusNode.current.scale);
       callbacksRef.current.onServicesUpdate?.(msg.services, msg.regions);
-      callbacksRef.current.onViewStats?.({
-        visibleNodes: msg.nodes.count,
-        visibleEdges: msg.edges.count,
-        representedNodes: msg.stats.rawNodes,
-        representedEdges: msg.stats.drawnEdges,
-        rawNodes: msg.stats.rawNodes,
-        rawEdges: msg.stats.rawEdges,
-        layoutMs: msg.stats.layoutMs,
-        viewMs: msg.stats.viewMs,
-        seq: msg.seq,
-      });
     };
 
     // Expose Worker RPC + Camera API
@@ -1395,37 +1787,39 @@ export default function GraphView(props: GraphViewProps) {
 
     onReady?.({
       fitPath,
-      fit: () => { if (viewRef.current) fitBounds(viewRef.current.bounds); },
+      fit: () => {
+        pendingFocusNode.current = null;
+        pendingPath.current = null;
+        if (viewRef.current) fitBounds(viewRef.current.bounds);
+      },
       zoomIn: () => {
-        camRef.current.scale = Math.min(12, camRef.current.scale * 1.32);
-        schedulePaint();
+        pendingFocusNode.current = null;
+        const baseX = camAnimRef.current.rafId !== null ? camAnimRef.current.targetX : camRef.current.x;
+        const baseY = camAnimRef.current.rafId !== null ? camAnimRef.current.targetY : camRef.current.y;
+        const baseScale = camAnimRef.current.rafId !== null ? camAnimRef.current.targetScale : camRef.current.scale;
+        animateCameraTo(baseX, baseY, Math.min(12, baseScale * 1.32), 170);
       },
       zoomOut: () => {
-        camRef.current.scale = Math.max(0.03, camRef.current.scale / 1.32);
-        schedulePaint();
+        pendingFocusNode.current = null;
+        const baseX = camAnimRef.current.rafId !== null ? camAnimRef.current.targetX : camRef.current.x;
+        const baseY = camAnimRef.current.rafId !== null ? camAnimRef.current.targetY : camRef.current.y;
+        const baseScale = camAnimRef.current.rafId !== null ? camAnimRef.current.targetScale : camRef.current.scale;
+        animateCameraTo(baseX, baseY, Math.max(0.03, baseScale / 1.32), 170);
       },
-      focusNode: (id: string) => {
-        pendingPath.current = null;
-        const rd = renderDataRef.current;
-        if (!rd) return;
-        const idx = rd.nodeIndexById.get(id);
-        if (idx === undefined) return;
-        camRef.current.x = rd.nodePositions[idx * 2];
-        camRef.current.y = rd.nodePositions[idx * 2 + 1];
-        camRef.current.scale = Math.max(0.95, camRef.current.scale);
-        rebuildGpuAttributes();
-      },
+      focusNode: (id: string, fixedScale = 1.15) => focusNodeNow(id, fixedScale),
       focusRegion: (regionId: string) => {
+        pendingFocusNode.current = null;
         const view = viewRef.current;
+        const rd = renderDataRef.current;
         if (!view || !stageRef.current) return;
         const reg = view.regions.find((r) => r.id === regionId);
         if (!reg) return;
-        const rect = stageRef.current.getBoundingClientRect();
-        const bw = Math.max(80, reg.maxX - reg.minX);
-        const bh = Math.max(80, reg.maxY - reg.minY);
-        const scale = Math.max(0.15, Math.min(2.6, Math.min((rect.width - 140) / bw, (rect.height - 140) / bh) * 0.85));
-        camRef.current = { x: reg.x, y: reg.y, scale, initialized: true };
+        if (rd && reg.anchor >= 0 && reg.anchor < view.nodes.count) {
+          focusNodeNow(view.nodes.ids[reg.anchor], 1.1);
+          return;
+        }
         rebuildGpuAttributes();
+        animateCameraTo(reg.x, reg.y, 1.05, 280);
       },
       resetPositions: () => dispatchViewRequest(true),
       requestMembers: (source, target, limit = 150) =>
@@ -1487,7 +1881,7 @@ export default function GraphView(props: GraphViewProps) {
       const view = viewRef.current;
       const rd = renderDataRef.current;
       if (!view || !rd || rd.edgeCount > 8000) return -1;
-      const tolWorld = 7 / Math.max(0.05, camRef.current.scale);
+      const tolWorld = 10 / Math.max(0.05, camRef.current.scale);
       const tolSq = tolWorld * tolWorld;
       let best = -1;
       let bestD2 = tolSq;
@@ -1526,6 +1920,7 @@ export default function GraphView(props: GraphViewProps) {
 
     const onMouseDown = (e: MouseEvent) => {
       if (e.button !== 0) return;
+      cancelCameraAnimation();
       const { x: wx, y: wy } = screenToWorld(e.clientX, e.clientY);
       const hitNode = pickNodeAt(wx, wy);
       startClientX = lastClientX = e.clientX;
@@ -1659,6 +2054,7 @@ export default function GraphView(props: GraphViewProps) {
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      cancelCameraAnimation();
       const { x: wx, y: wy, sx, sy, rect } = screenToWorld(e.clientX, e.clientY);
       const factor = Math.exp(-e.deltaY * 0.0018);
       const nextScale = Math.max(0.03, Math.min(12, camRef.current.scale * factor));
@@ -1674,10 +2070,17 @@ export default function GraphView(props: GraphViewProps) {
     stage.addEventListener('wheel', onWheel, { passive: false });
     const onResize = () => schedulePaint();
     window.addEventListener('resize', onResize);
+    const resizeObserver = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => schedulePaint())
+      : null;
+    resizeObserver?.observe(stage);
 
     return () => {
       if (rafPendingRef.current !== null) cancelAnimationFrame(rafPendingRef.current);
+      if (transitionRafRef.current !== null) cancelAnimationFrame(transitionRafRef.current);
+      cancelCameraAnimation();
       if (hoverTimer !== null) clearTimeout(hoverTimer);
+      resizeObserver?.disconnect();
       stage.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
@@ -1686,26 +2089,20 @@ export default function GraphView(props: GraphViewProps) {
       worker.terminate();
       workerRef.current = null;
       glStateRef.current = null;
+      prevGraphSigRef.current = '';
+      lastHandledDeltaRef.current = 0;
     };
   }, []);
 
-  // Push full graph only when topology changes cleanly
-  useEffect(() => {
-    const worker = workerRef.current;
-    if (!worker || nodes.length === 0) return;
-    camRef.current.initialized = false;
-    dragOverridesRef.current.clear();
-    worker.postMessage({ kind: 'graph', nodes, edges });
-    dispatchViewRequest(false);
-  }, [nodes.length === 0 ? 0 : 1, props.lastDelta === null ? deltaSignal : -1]);
-
-  // Fast incremental graph push when graph reference swaps WITHOUT delta (e.g. revision switch)
+  // Unified graph topology / incremental delta / revision-morph synchronization
   const prevGraphSigRef = useRef('');
+  const lastHandledDeltaRef = useRef(0);
   useEffect(() => {
     const worker = workerRef.current;
     if (!worker || nodes.length === 0) return;
-    const sig = `${nodes.length}:${edges.length}:${nodes[0]?.id ?? ''}:${nodes.at(-1)?.id ?? ''}`;
-    if (lastDelta && deltaSignal > 0) {
+
+    if (lastDelta && deltaSignal > 0 && deltaSignal !== lastHandledDeltaRef.current) {
+      lastHandledDeltaRef.current = deltaSignal;
       worker.postMessage({
         kind: 'delta',
         addedNodes: lastDelta.addedNodes,
@@ -1715,15 +2112,62 @@ export default function GraphView(props: GraphViewProps) {
         removedEdges: lastDelta.removedEdges,
       });
       dispatchViewRequest(false);
-      prevGraphSigRef.current = sig;
+      prevGraphSigRef.current = `${nodes.length}:${edges.length}:${nodes[0]?.id ?? ''}:${nodes.at(-1)?.id ?? ''}`;
       return;
     }
+
+    const sig = `${nodes.length}:${edges.length}:${nodes[0]?.id ?? ''}:${nodes.at(-1)?.id ?? ''}`;
     if (sig !== prevGraphSigRef.current) {
+      const isSubsequentReload = prevGraphSigRef.current !== '' && camRef.current.initialized;
       prevGraphSigRef.current = sig;
-      camRef.current.initialized = false;
-      dragOverridesRef.current.clear();
-      worker.postMessage({ kind: 'graph', nodes, edges });
-      dispatchViewRequest(false);
+
+      if (isSubsequentReload && viewRef.current && renderDataRef.current) {
+        // Capture current screen-ready coordinates & colors to smoothly morph shared nodes and fade added/removed
+        const prevV = viewRef.current;
+        const prevRd = renderDataRef.current;
+        const nodeSnap = new Map<string, { x: number; y: number; sx: number; sy: number; r: number; g: number; b: number; a: number; shape: number; ring: number }>();
+        for (let i = 0; i < prevV.nodes.count; i++) {
+          nodeSnap.set(prevV.nodes.ids[i], {
+            x: prevRd.nodePositions[i * 2],
+            y: prevRd.nodePositions[i * 2 + 1],
+            sx: prevRd.nodeSizes[i * 2],
+            sy: prevRd.nodeSizes[i * 2 + 1],
+            r: prevRd.nodeColors[i * 4],
+            g: prevRd.nodeColors[i * 4 + 1],
+            b: prevRd.nodeColors[i * 4 + 2],
+            a: prevRd.nodeColors[i * 4 + 3],
+            shape: prevRd.nodeShapes[i],
+            ring: prevRd.nodeRings[i],
+          });
+        }
+        const edgeSnap = new Map<string, { x0: number; y0: number; x1: number; y1: number; r: number; g: number; b: number; a: number; width: number }>();
+        for (let i = 0; i < prevV.edges.count; i++) {
+          const s = prevV.edges.source[i];
+          const t = prevV.edges.target[i];
+          const sId = prevV.nodes.ids[s];
+          const tId = prevV.nodes.ids[t];
+          edgeSnap.set(`${sId}\0${tId}`, {
+            x0: prevRd.nodePositions[s * 2],
+            y0: prevRd.nodePositions[s * 2 + 1],
+            x1: prevRd.nodePositions[t * 2],
+            y1: prevRd.nodePositions[t * 2 + 1],
+            r: prevRd.edgeColors[i * 4],
+            g: prevRd.edgeColors[i * 4 + 1],
+            b: prevRd.edgeColors[i * 4 + 2],
+            a: prevRd.edgeColors[i * 4 + 3],
+            width: prevRd.edgeWidths[i],
+          });
+        }
+        pendingMorphSnapshotRef.current = { nodes: nodeSnap, edges: edgeSnap };
+        worker.postMessage({ kind: 'graph', nodes, edges, preserveLayout: true });
+        dispatchViewRequest(false);
+      } else {
+        camRef.current.initialized = false;
+        dragOverridesRef.current.clear();
+        pendingMorphSnapshotRef.current = null;
+        worker.postMessage({ kind: 'graph', nodes, edges, preserveLayout: false });
+        dispatchViewRequest(false);
+      }
     }
   }, [nodes, edges, deltaSignal, lastDelta]);
 
@@ -1735,7 +2179,7 @@ export default function GraphView(props: GraphViewProps) {
   // Fast visual attribute re-bake ONLY (zero worker round-trip!) when theme/color/filters/selection change
   useEffect(() => {
     rebuildGpuAttributes();
-  }, [theme, colorMode, enabledGroups, enabledEdgeLabels, selectedId, selectedEdge, focusMode, diff, highlightIds, highlightPath, props.changeReport]);
+  }, [theme, colorMode, enabledGroups, enabledEdgeLabels, selectedId, selectedEdge, focusMode, diff, highlightIds, highlightPath, props.changeReport, props.liveImpactMode, props.liveImpact]);
 
   return (
     <div ref={stageRef} className="graph-stage" style={{ cursor: 'grab' }}>

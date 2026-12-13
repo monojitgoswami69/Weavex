@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -10,7 +10,6 @@ import { startServer } from '../src/server.mjs';
 import { initStore, openStore } from '../src/store.mjs';
 import { history, sync } from '../src/sync.mjs';
 import { selectAffectedTests } from '../src/test-selector.mjs';
-import { runChat } from '../src/terminal-chat.mjs';
 import { createWorktreeAnalyzer } from '../src/worktree.mjs';
 
 const CLI_PATH = resolve('src/cli.mjs');
@@ -228,7 +227,7 @@ app.listen(3061);
   }
 });
 
-test('Issue 2 parity: check --json, ask, interactive chat, browser /api/assistant, and MCP agree before and after repair', async () => {
+test('Issue 2 parity: check --json, server /api/changes, and MCP agree before and after repair', async () => {
   const repo = makeRepo('weavex-parity-all-');
   let store;
   let server;
@@ -251,69 +250,40 @@ app.listen(3061);
     const checkJson = JSON.parse(runCli('check', '--json', repo.dir));
     assert.equal(checkJson.summary.breakingChanges, 1);
 
-    const askOut = runCli('ask', 'What did I just break?');
-    assert.match(askOut, /username/);
-    assert.match(askOut, /\/api\/users\/:id/);
-    assert.match(askOut, /ProfilePage\.tsx/);
-    assert.match(askOut, /UserCard\.tsx/);
-    assert.match(askOut, /AccountSettings\.tsx/);
-
-    // Interactive chat multi-turn across an actual repair between turns!
     const mcpBrk = await executeMcpTool(repo.dir, 'get_breaking_changes', {});
     assert.equal(mcpBrk.breakingCount, 1);
 
     server = await startServer({ root: repo.dir, store, port: 0, openBrowser: false, enableWatch: false });
-    const browserAns = await fetch(`${server.url}/api/assistant`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ question: 'What did I just break?', revision: 'WORKTREE' }),
-    }).then((r) => r.json());
-    assert.match(browserAns.answer, /username/);
-    assert.match(browserAns.answer, /ProfilePage\.tsx/);
-    assert.match(browserAns.answer, /UserCard\.tsx/);
-    assert.match(browserAns.answer, /AccountSettings\.tsx/);
+    const changesBefore = await fetch(`${server.url}/api/changes?base=HEAD&target=WORKTREE`).then((r) => r.json());
+    assert.equal(changesBefore.summary.breakingChanges, 1);
+    const consumerFiles = changesBefore.findings[0].affectedConsumers.map((c) => c.file);
+    assert.ok(consumerFiles.some((f) => f.includes('ProfilePage.tsx')));
+    assert.ok(consumerFiles.some((f) => f.includes('UserCard.tsx')));
+    assert.ok(consumerFiles.some((f) => f.includes('AccountSettings.tsx')));
     await server.close();
     server = null;
 
-    // Interactive weavex chat across two turns: breaking -> repair -> resolved
-    const chatChild = spawn(process.execPath, [CLI_PATH, 'chat', repo.dir], {
-      cwd: repo.dir,
-      env: { ...process.env, WEAVEX_AI_URL: '', WEAVEX_AI_MODEL: '', WEAVEX_AI_KEY: '' },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    let chatOut = '';
-    chatChild.stdout.setEncoding('utf8');
-    chatChild.stdout.on('data', (c) => { chatOut += c; });
-    const waitChat = async (substr) => {
-      const start = Date.now();
-      while (Date.now() - start < 8000) {
-        if (chatOut.includes(substr)) return;
-        await new Promise((r) => setTimeout(r, 40));
-      }
-      throw new Error(`Timeout waiting for chat output "${substr}":\n${chatOut}`);
-    };
-    try {
-      await waitChat('Ask about');
-      chatChild.stdin.write('What did I just break?\n');
-      await waitChat('ProfilePage.tsx');
-
-      // Repair all 3 consumers WHILE interactive chat session stays open!
-      repo.write('apps/frontend/src/ProfilePage.tsx', `import React from 'react';
+    // Repair all 3 consumers and verify check --json, MCP, and /api/changes agree
+    repo.write('apps/frontend/src/ProfilePage.tsx', `import React from 'react';
 export async function ProfilePage() { const r = await fetch('http://localhost:3061/api/users/1'); const d = await r.json(); return <h1>{d.name}</h1>; }
 `);
-      repo.write('apps/frontend/src/UserCard.tsx', `import React from 'react';
+    repo.write('apps/frontend/src/UserCard.tsx', `import React from 'react';
 export async function UserCard() { const r = await fetch('http://localhost:3061/api/users/1'); const d = await r.json(); return <span>{d.name}</span>; }
 `);
-      repo.write('apps/frontend/src/AccountSettings.tsx', `import React from 'react';
+    repo.write('apps/frontend/src/AccountSettings.tsx', `import React from 'react';
 export async function AccountSettings() { const r = await fetch('http://localhost:3061/api/users/1'); const { name } = await r.json(); return <label>{name}</label>; }
 `);
+    await sync(repo.dir, store, createWorktreeAnalyzer({ store }));
 
-      chatChild.stdin.write('Is the username incompatibility resolved?\n');
-      await waitChat('Detected 0 breaking change(s)');
-      chatChild.stdin.write('/exit\n');
-    } finally {
-      try { chatChild.kill(); } catch {}
-    }
+    const checkAfter = JSON.parse(runCli('check', '--json', repo.dir));
+    assert.equal(checkAfter.summary.breakingChanges, 0);
+    const mcpAfter = await executeMcpTool(repo.dir, 'get_breaking_changes', {});
+    assert.equal(mcpAfter.findings.filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH').length, 0);
+    const mcpChangesAfter = await executeMcpTool(repo.dir, 'get_worktree_changes', {});
+    assert.equal(mcpChangesAfter.summary.breakingChanges, 0);
+    server = await startServer({ root: repo.dir, store, port: 0, openBrowser: false, enableWatch: false });
+    const changesAfter = await fetch(`${server.url}/api/changes?base=HEAD&target=WORKTREE`).then((r) => r.json());
+    assert.equal(changesAfter.summary.breakingChanges, 0);
   } finally {
     await server?.close();
     store?.close();
@@ -416,9 +386,10 @@ app.listen(3071);
     const apiInc = await fetch(`${serverA.url}/api/changes?incoming=1`).then((r) => r.json());
     assert.equal(apiInc.summary.breakingChanges, 1);
 
-    const askInc = execFileSync(process.execPath, [CLI_PATH, 'ask', 'What changed after my last Git pull?'], { cwd: cloneA, encoding: 'utf8' });
-    assert.match(askInc, /HEAD transition/);
-    assert.match(askInc, /username/);
+    const mcpInc = await executeMcpTool(cloneA, 'get_worktree_changes', { incoming: true });
+    assert.equal(mcpInc.summary.breakingChanges, 1);
+    assert.equal(mcpInc.base, incJson.transition.previousHead);
+    assert.equal(mcpInc.target, incJson.transition.currentHead);
   } finally {
     await serverA?.close();
     storeA?.close();

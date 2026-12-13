@@ -6,6 +6,7 @@ import { analyze } from './analyze.mjs';
 import { detectRuntimeCapabilities, resolveAnalysisMode } from './analysis-mode.mjs';
 import { history, sync, watch } from './sync.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
+import { createFormatter, formatCount, formatShortDate, formatTimestamp } from './term.mjs';
 
 const [command, ...args] = process.argv.slice(2);
 
@@ -17,7 +18,7 @@ function flagValue(name) {
 
 function getPositionalArgs() {
   const result = [];
-  const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--analysis', '--base', '--target', '--client', '--scope']);
+  const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--analysis', '--base', '--target', '--client', '--agent', '--agent-name', '--skills', '--scope']);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (takesValue.has(arg)) { i++; continue; }
@@ -29,45 +30,141 @@ function getPositionalArgs() {
 
 const positional = getPositionalArgs();
 const historyLimit = command === 'history' ? positional[0] : undefined;
-const integrationActions = new Set(['list', 'setup', 'remove']);
+const mcpActions = new Set(['install', 'list', 'remove', 'skills']);
+const mcpSkillSub = positional[0] === 'skills' ? positional[1] : undefined;
 const skillActions = new Set(['list', 'print', 'install', 'remove']);
 const root = resolve(
   (command === 'history' || command === 'guard'
     ? positional[1]
-    : command === 'integrations'
-      ? (integrationActions.has(positional[0]) ? positional[1] : positional[0])
-      : command === 'skills'
-        ? (skillActions.has(positional[0]) ? positional[1] : positional[0])
-        : command === 'diff'
-          ? positional[2]
-          : ['impact', 'ask'].includes(command)
-            ? undefined
-            : positional[0]) ?? process.cwd(),
+    : command === 'mcp'
+      ? (positional[0] === 'skills'
+          ? (skillActions.has(positional[1]) ? positional[2] : positional[1])
+          : (mcpActions.has(positional[0]) ? positional[1] : positional[0]))
+      : command === 'diff'
+        ? positional[2]
+        : command === 'impact'
+          ? undefined
+          : positional[0]) ?? process.cwd(),
 );
 const hasAnalysisFlag = args.includes('--analysis');
 const rawAnalysisFlag = flagValue('--analysis');
 
-function usage() {
-  console.log(`Weavex — local-first architecture intelligence & graph explorer
+function formatElapsed(ms) {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+  return `${Math.max(1, Math.round(ms))}ms`;
+}
 
-Usage:
-  weavex init [directory] [--analysis auto|structural|full]
-  weavex status [directory]
-  weavex doctor [directory]
-  weavex sync [directory] [--analysis auto|structural|full]
-  weavex watch [directory] [--analysis auto|structural|full]
-  weavex history [limit] [directory]
-  weavex impact <symbol> [--revision SHA] [--depth N] [--edges a,b] [--tests] [--scope all|production] [--json]
-  weavex check [directory] [--staged] [--incoming] [--pre-push] [--explain] [--json] [--strict] [--base REV] [--target REV] [--analysis auto|structural|full]
-  weavex guard <install|status|uninstall> [directory] [--strict] [--pre-push] [--json]
-  weavex test [directory] [--affected] [--staged] [--json] [--base REV] [--target REV]
-  weavex diff <revA> <revB> [directory] [--explain] [--json]
-  weavex ask "What did I just change and what could break?"
-  weavex chat [directory]
-  weavex serve [directory] [--port N] [--no-open] [--analysis auto|structural|full]
-  weavex mcp [directory]
-  weavex integrations [list|setup|remove] [directory] [--client <name>] [--scope user|project|all] [--dry-run] [--yes] [--json]
-  weavex skills [list|print|install|remove] [directory] [--client <name>] [--scope project|user|all] [--dry-run] [--yes] [--generic] [--json]`);
+function formatDiagnosticLine(diag, fmt) {
+  if (typeof diag === 'string') return diag;
+  if (!diag || typeof diag !== 'object') return String(diag);
+  const loc = diag.file ? `${diag.file}${diag.line ? `:${diag.line}` : ''}` : '';
+  const msg = diag.message ?? diag.kind ?? 'Diagnostic';
+  if (diag.kind === 'recovered') {
+    const recoveredParts = [];
+    if (Number.isFinite(diag.grammarErrors)) recoveredParts.push(`${formatCount(diag.grammarErrors)} grammar error${diag.grammarErrors === 1 ? '' : 's'}`);
+    if (Number.isFinite(diag.recoveredDefinitions)) recoveredParts.push(`${formatCount(diag.recoveredDefinitions)} def${diag.recoveredDefinitions === 1 ? '' : 's'}`);
+    if (Number.isFinite(diag.recoveredImports)) recoveredParts.push(`${formatCount(diag.recoveredImports)} import${diag.recoveredImports === 1 ? '' : 's'}`);
+    const engine = diag.engine === 'typescript-fallback' ? 'TypeScript fallback' : (diag.engine ?? 'fallback');
+    const detail = recoveredParts.length ? ` (${recoveredParts.join(', ')})` : '';
+    return `${loc ? `${loc}  ` : ''}${engine}${fmt.dim(detail)}`;
+  }
+  return `${loc ? `${loc}  ` : ''}${msg}`;
+}
+
+function partitionDiagnostics(diagnostics = []) {
+  const recoveredGroups = new Map();
+  const recoveredItems = [];
+  const infoNotes = [];
+  const warnings = [];
+
+  for (const diag of diagnostics) {
+    if (diag && typeof diag === 'object' && diag.kind === 'recovered' && (diag.severity === 'info' || !diag.severity)) {
+      const label = diag.engine === 'typescript-fallback'
+        ? 'TypeScript parser recovery'
+        : `${diag.engine ?? 'fallback'} parser recovery`;
+      let set = recoveredGroups.get(label);
+      if (!set) {
+        set = new Set();
+        recoveredGroups.set(label, set);
+      }
+      set.add(diag.file ?? `entry-${recoveredItems.length}`);
+      recoveredItems.push(diag);
+    } else if (
+      diag &&
+      typeof diag === 'object' &&
+      (diag.kind === 'engine-fallback' || diag.severity === 'info') &&
+      diag.level !== 'warning' &&
+      diag.severity !== 'warning' &&
+      diag.severity !== 'error'
+    ) {
+      infoNotes.push(diag);
+    } else {
+      warnings.push(diag);
+    }
+  }
+
+  return { recoveredGroups, recoveredItems, infoNotes, warnings };
+}
+
+function formatNodeTypeColumns(nodesByType, fmt) {
+  const entries = Object.entries(nodesByType ?? {}).sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return [];
+  const nameWidth = entries.reduce((m, [name]) => Math.max(m, name.length), 10);
+  const countWidth = entries.reduce((m, [, count]) => Math.max(m, formatCount(count).length), 3);
+  const cellWidth = nameWidth + countWidth + 3;
+  const cols = entries.length > 6 ? 2 : 1;
+  const lines = [];
+  if (cols === 1) {
+    for (const [name, count] of entries) {
+      lines.push(`  ${name.padEnd(nameWidth + 2)}${fmt.bold(formatCount(count).padStart(countWidth))}`);
+    }
+    return lines;
+  }
+  const half = Math.ceil(entries.length / 2);
+  for (let i = 0; i < half; i++) {
+    const left = entries[i];
+    const right = entries[i + half];
+    const leftText = `${left[0].padEnd(nameWidth + 2)}${formatCount(left[1]).padStart(countWidth)}`;
+    if (right) {
+      const rightText = `${right[0].padEnd(nameWidth + 2)}${formatCount(right[1]).padStart(countWidth)}`;
+      lines.push(`  ${leftText.padEnd(cellWidth + 4)}${rightText}`);
+    } else {
+      lines.push(`  ${leftText}`);
+    }
+  }
+  return lines;
+}
+
+const fmt = createFormatter();
+const fmtErr = createFormatter({ stream: process.stderr });
+
+function usage() {
+  const c = (cmdStr) => fmt.cmd(cmdStr);
+  const h = (title) => fmt.heading(title);
+  fmt.print(`${h(`${fmt.sym.diamond} Weavex`)} ${fmt.dim('— local-first architecture intelligence & graph explorer')}
+
+${fmt.bold('Usage:')}
+  ${c('weavex init [directory] [--analysis auto|structural|full]')}
+  ${c('weavex status [directory] [--verbose]')}
+  ${c('weavex doctor [directory]')}
+  ${c('weavex sync [directory] [--analysis auto|structural|full]')}
+  ${c('weavex watch [directory] [--analysis auto|structural|full]')}
+  ${c('weavex history [limit] [directory] [--json]')}
+
+${fmt.bold('Inspect & Verify')}
+  ${c('weavex impact <symbol>')} [--revision SHA] [--depth N] [--edges a,b] [--tests] [--scope all|production] [--json]
+  ${c('weavex check [directory]')} [--staged] [--incoming] [--pre-push] [--explain] [--json] [--strict] [--base REV] [--target REV] [--analysis auto|structural|full]
+  ${c('weavex guard <install|status|uninstall> [directory]')} [--strict] [--pre-push] [--json]
+  ${c('weavex test [directory]')} [--affected] [--staged] [--json] [--base REV] [--target REV]
+  ${c('weavex diff <revA> <revB> [directory]')} [--explain] [--json]
+
+${fmt.bold('Explorer & MCP')}
+  ${c('weavex serve [directory]')} [--port N] [--no-open] [--analysis auto|structural|full]
+  ${c('weavex mcp [directory]')}
+  ${c('weavex mcp list [directory]')} [--json]
+  ${c('weavex mcp install [directory]')} [--agent <name>] [--scope global|project] [--skills yes|no] [--dry-run] [--yes] [--json]
+  ${c('weavex mcp remove [directory]')} [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--json]
+  ${c('weavex mcp skills [list|install|remove|print] [directory]')} [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--generic] [--json]`);
 }
 
 function analyzeWorkingTree() {
@@ -86,8 +183,11 @@ try {
     }
     analysisMode = resolveAnalysisMode(rawAnalysisFlag);
   }
+  if (command === 'integrations' || command === 'skills') {
+    throw new Error(`Unknown command "${command}". Manage MCP connections and skills under "weavex mcp" (e.g. "weavex mcp install", "weavex mcp list", "weavex mcp skills list").`);
+  }
   if (command === 'enrich') {
-    throw new Error('Unknown command "enrich". Background AI enrichment was removed; use "weavex ask" or "weavex chat" for optional on-demand AI Q&A.');
+    throw new Error('Unknown command "enrich". Background AI enrichment was removed; connect your coding agent to "weavex mcp" to query the graph.');
   }
   const removedFlag = args.find(arg => ['--enrich', '--no-enrich', '--enrich-all', '--enrich-changed', '--symbol'].includes(arg));
   if (removedFlag) {
@@ -96,105 +196,246 @@ try {
   if (!command || command === '--help' || command === '-h' || command === 'help') {
     usage();
   } else if (command === 'init') {
+    const startedAt = performance.now();
     initStore(root);
     store = openStore(root);
-    await sync(root, store, analyzeWorkingTree());
-    console.log(`Initialized Weavex in ${root}`);
+    const graph = await sync(root, store, analyzeWorkingTree());
+    const elapsed = formatElapsed(performance.now() - startedAt);
+    const fileCount = Object.keys(graph?.files ?? {}).length;
+    const apps = (graph?.nodes ?? []).filter(n => n.type === 'application');
+    const lines = [`${fmt.okBold(`${fmt.sym.ok} Initialized Weavex`)} in ${root}`];
+    if (graph) {
+      lines.push(`  Indexed ${formatCount(fileCount)} file${fileCount === 1 ? '' : 's'} ${fmt.sym.dot} ${formatCount(graph.nodes.length)} node${graph.nodes.length === 1 ? '' : 's'} ${fmt.sym.dot} ${formatCount(graph.edges.length)} edge${graph.edges.length === 1 ? '' : 's'} in ${elapsed}`);
+      if (apps.length) {
+        const names = apps.slice(0, 6).map(a => a.name).join(', ');
+        lines.push(`  Services: ${formatCount(apps.length)} (${names}${apps.length > 6 ? ', ...' : ''})`);
+      }
+      const { recoveredGroups } = partitionDiagnostics(graph.diagnostics ?? []);
+      if (recoveredGroups.size) {
+        const summaries = [...recoveredGroups.entries()].map(([label, set]) => `${formatCount(set.size)} file${set.size === 1 ? '' : 's'} used ${label}`);
+        lines.push(`  ${fmt.dim(`${fmt.sym.info} ${summaries.join('; ')} (run ${fmt.cmd('weavex status --verbose')} for details)`)}`);
+      }
+    }
+    fmt.print(lines);
   } else if (command === 'status') {
+    const verbose = args.includes('--verbose') || args.includes('-v');
     if (!existsSync(databasePath(root))) {
-      console.log(`Weavex is not initialized in ${root}`);
+      fmt.print([
+        `${fmt.warn(`${fmt.sym.warn} Weavex is not initialized in ${root}`)}`,
+        `  ${fmt.dim('Run')} ${fmt.cmd('weavex init')} ${fmt.dim('to build the local graph.')}`,
+      ]);
       process.exitCode = 1;
     } else {
       store = openStore(root);
       try {
         const revisions = store.listMeta ? store.listMeta() : store.list().map(r => ({ revision: r }));
-        console.log(`Weavex is initialized in ${root}`);
-        console.log(`${revisions.length} saved revision${revisions.length === 1 ? '' : 's'}`);
         const { headRevision } = await import('./sync.mjs');
         const head = headRevision(root);
-        if (head && head !== 'UNBORN') console.log(`Git HEAD: ${head.slice(0, 7)}`);
         const graph = store.load();
+        const lines = [`${fmt.heading(`${fmt.sym.diamond} Weavex is initialized`)}`];
         if (graph) {
-          console.log(`${graph.nodes.length} nodes, ${graph.edges.length} edges in WORKTREE`);
-          console.log(`${graph.unresolved?.length ?? 0} unresolved references`);
+          lines.push('');
           const apps = graph.nodes.filter(n => n.type === 'application');
-          if (apps.length) {
-            console.log(`Services (${apps.length}): ${apps.slice(0, 6).map(a => a.name).join(', ')}${apps.length > 6 ? '…' : ''}`);
-          }
+          const fileCount = Object.keys(graph.files ?? {}).length;
+          const unresolvedCount = graph.unresolved?.length ?? 0;
           const wtMeta = revisions.find(r => r.revision === 'WORKTREE');
-          if (wtMeta?.updatedAt) console.log(`Last sync: ${wtMeta.updatedAt}`);
+          const gitLabel = head && head !== 'UNBORN'
+            ? `${head.slice(0, 7)} ${fmt.sym.dot} ${formatCount(revisions.length)} saved revision${revisions.length === 1 ? '' : 's'}`
+            : `unborn HEAD ${fmt.sym.dot} ${formatCount(revisions.length)} saved revision${revisions.length === 1 ? '' : 's'}`;
+
+          let freshnessValue = fmt.dim('unknown');
+          let guardValue = fmt.dim('unknown');
           try {
             const { readEligibleWorktreeFiles, fingerprintTree } = await import('./intake.mjs');
             const { guardStatus } = await import('./git-guard.mjs');
             const currentKey = fingerprintTree(head, readEligibleWorktreeFiles(root));
-            console.log(`Graph freshness: ${graph.worktreeKey === currentKey ? 'up to date' : 'pending changes detected'}`);
+            const syncLabel = wtMeta?.updatedAt ? fmt.dim(` (synced ${formatTimestamp(wtMeta.updatedAt)})`) : '';
+            freshnessValue = graph.worktreeKey === currentKey
+              ? `${fmt.ok(`${fmt.sym.ok} up to date`)}${syncLabel}`
+              : `${fmt.warn(`${fmt.sym.warn} pending changes detected`)}${syncLabel}`;
             const guard = guardStatus(root);
             const installedHooks = (guard.hooks ?? []).filter(h => h.installed);
-            console.log(`Git guard: ${installedHooks.length ? installedHooks.map(h => `${h.hook} (${h.strict ? 'strict' : 'advisory'})`).join(', ') : 'not installed'}`);
+            guardValue = installedHooks.length
+              ? `${fmt.ok(fmt.sym.ok)} ${installedHooks.map(h => `${h.hook} (${h.strict ? 'strict' : 'advisory'})`).join(', ')}`
+              : fmt.dim(`${fmt.sym.inactive} not installed`);
           } catch {}
-          const aiUrl = process.env.WEAVEX_AI_URL;
-          const aiModel = process.env.WEAVEX_AI_MODEL;
-          const chatProvider = aiUrl && aiModel && URL.canParse(aiUrl)
-            ? `configured (${aiModel})`
-            : 'not configured (deterministic local search active)';
-          console.log(`Chat provider: ${chatProvider}`);
-          if (graph.analysis) {
-            const eng = Object.entries(graph.analysis.engines ?? {})
-              .map(([k, v]) => `${k}=${v}`)
-              .join(', ');
-            console.log(`Analysis mode: ${graph.analysis.mode}${eng ? ` (${eng})` : ''}`);
-            for (const reason of graph.analysis.fallbackReasons ?? []) {
-              console.log(`  note: ${reason}`);
+
+          const servicesValue = apps.length
+            ? `${formatCount(apps.length)} (${apps.slice(0, 6).map(a => a.name).join(', ')}${apps.length > 6 ? ', ...' : ''})`
+            : fmt.dim('none detected');
+
+          const analysisValue = graph.analysis
+            ? `${graph.analysis.mode}${Object.keys(graph.analysis.engines ?? {}).length ? ` (${Object.entries(graph.analysis.engines).map(([k, v]) => `${k}=${v}`).join(', ')})` : ''}`
+            : fmt.dim('not recorded');
+
+          const rows = [
+            ['Project', root],
+            ['Git HEAD', gitLabel],
+            ['Graph', `${formatCount(graph.nodes.length)} node${graph.nodes.length === 1 ? '' : 's'}, ${formatCount(graph.edges.length)} edge${graph.edges.length === 1 ? '' : 's'} in WORKTREE`],
+            ['Files', `${formatCount(fileCount)} indexed`],
+            ['Services', servicesValue],
+            ['Unresolved', `${formatCount(unresolvedCount)} reference${unresolvedCount === 1 ? '' : 's'}`],
+            ['Freshness', freshnessValue],
+            ['Git guard', guardValue],
+            ['Analysis mode', analysisValue],
+          ];
+          lines.push(...fmt.kv(rows, { indent: 2, minWidth: 14 }));
+
+          const { recoveredGroups, recoveredItems, infoNotes, warnings } = partitionDiagnostics(graph.diagnostics ?? []);
+          const fallbackReasons = graph.analysis?.fallbackReasons ?? [];
+          const hasInfoNotes = recoveredGroups.size > 0 || infoNotes.length > 0 || fallbackReasons.length > 0;
+
+          if (!verbose) {
+            if (hasInfoNotes || warnings.length > 0) lines.push('');
+            for (const [label, filesSet] of recoveredGroups.entries()) {
+              lines.push(`  ${fmt.cmd(fmt.sym.info)} ${formatCount(filesSet.size)} file${filesSet.size === 1 ? '' : 's'} used ${label}.`);
+            }
+            for (const reason of fallbackReasons) {
+              lines.push(`  ${fmt.cmd(fmt.sym.info)} ${reason}`);
+            }
+            for (const note of infoNotes) {
+              lines.push(`  ${fmt.cmd(fmt.sym.info)} ${formatDiagnosticLine(note, fmt)}`);
+            }
+            if (warnings.length) {
+              lines.push('');
+              lines.push(`  ${fmt.warnBold(`${fmt.sym.warn} Warnings (${formatCount(warnings.length)})`)}`);
+              for (const w of warnings) {
+                lines.push(`    ${fmt.warn(fmt.sym.warn)} ${formatDiagnosticLine(w, fmt)}`);
+              }
+            }
+            if (recoveredItems.length || Object.keys(graph.stats?.nodesByType ?? {}).length) {
+              lines.push('');
+              lines.push(`  ${fmt.dim('Tip: Run')} ${fmt.cmd('weavex status --verbose')} ${fmt.dim('for node types and parser diagnostics.')}`);
+            }
+          } else {
+            const typeLines = formatNodeTypeColumns(graph.stats?.nodesByType, fmt);
+            if (typeLines.length) {
+              lines.push('');
+              lines.push(`  ${fmt.bold('Node types')}`);
+              for (const line of typeLines) lines.push(`  ${line}`);
+            }
+            if (fallbackReasons.length || infoNotes.length) {
+              lines.push('');
+              lines.push(`  ${fmt.bold('Analysis notes')}`);
+              for (const reason of fallbackReasons) lines.push(`    ${fmt.cmd(fmt.sym.info)} ${reason}`);
+              for (const note of infoNotes) lines.push(`    ${fmt.cmd(fmt.sym.info)} ${formatDiagnosticLine(note, fmt)}`);
+            }
+            if (recoveredItems.length) {
+              lines.push('');
+              lines.push(`  ${fmt.bold(`Parser recovery (${formatCount(recoveredItems.length)} file${recoveredItems.length === 1 ? '' : 's'})`)}`);
+              for (const item of recoveredItems) {
+                lines.push(`    ${fmt.cmd(fmt.sym.info)} ${formatDiagnosticLine(item, fmt)}`);
+              }
+            }
+            if (warnings.length) {
+              lines.push('');
+              lines.push(`  ${fmt.warnBold(`${fmt.sym.warn} Warnings (${formatCount(warnings.length)})`)}`);
+              for (const w of warnings) {
+                lines.push(`    ${fmt.warn(fmt.sym.warn)} ${formatDiagnosticLine(w, fmt)}`);
+              }
             }
           }
-          if (graph.stats?.nodesByType) {
-            const types = Object.entries(graph.stats.nodesByType)
-              .sort((a, b) => b[1] - a[1])
-              .slice(0, 12)
-              .map(([t, c]) => `${t}:${c}`)
-              .join(', ');
-            if (types) console.log(`Types: ${types}`);
-          }
-          for (const diagnostic of graph.diagnostics ?? []) {
-            console.log(typeof diagnostic === 'string' ? diagnostic : JSON.stringify(diagnostic));
-          }
         }
+        fmt.print(lines);
       } finally { store.close(); store = undefined; }
     }
   } else if (command === 'doctor') {
     const caps = detectRuntimeCapabilities({ bypassCache: true });
-    console.log(`Weavex diagnostics for ${root}`);
-    console.log(`Default analysis mode: ${analysisMode}`);
-    console.log(`Engines:`);
-    console.log(`  tree-sitter (WASM): available (primary structural analyzer)`);
-    console.log(`  typescript (Compiler API): available (bundled)`);
-    console.log(`  python (AST/symtable): ${caps.pythonAvailable ? `available (${caps.pythonVersion}, ${caps.pythonBin})` : `unavailable (${caps.pythonUnavailableReason}) — structural Python mode active`}`);
-    console.log(`  pyright (semantic LSP): ${caps.pyrightDisabled ? 'disabled (WEAVEX_DISABLE_PYRIGHT=1)' : caps.pyrightAvailable ? 'available (bundled)' : 'unavailable (skipped cleanly)'}`);
-    const chatConfigured = Boolean(process.env.WEAVEX_AI_URL && process.env.WEAVEX_AI_MODEL && URL.canParse(process.env.WEAVEX_AI_URL));
-    console.log(`  on-demand AI chat: ${chatConfigured ? `configured (${process.env.WEAVEX_AI_MODEL})` : 'not configured (optional — local deterministic search & MCP active)'}`);
+    let lastMode = null;
     if (existsSync(databasePath(root))) {
       store = openStore(root);
       try {
         const graph = store.load();
-        if (graph?.analysis) {
-          console.log(`Last WORKTREE analysis: mode=${graph.analysis.mode}`);
-        }
+        if (graph?.analysis) lastMode = graph.analysis.mode;
       } finally { store.close(); store = undefined; }
     }
-  } else if (command === 'ask' || command === 'chat') {
-    const { runChat } = await import('./terminal-chat.mjs');
-    store = openStore(root);
-    await runChat(root, store, command === 'ask' ? positional.join(' ') : undefined);
+
+    const headerRows = [
+      ['Workspace', root],
+      ['Default mode', analysisMode],
+    ];
+    const lines = [
+      `${fmt.heading(`${fmt.sym.diamond} Weavex diagnostics`)}`,
+      '',
+      ...fmt.kv(headerRows, { indent: 2, minWidth: 14 }),
+      ...(lastMode ? [`  ${fmt.dim('Last WORKTREE analysis:')} mode=${lastMode}`] : []),
+      '',
+      `  ${fmt.bold('Analyzers & Engines')}`,
+      `    ${fmt.ok(fmt.sym.ok)} tree-sitter (WASM): available ${fmt.dim('(primary structural analyzer)')}`,
+      `    ${fmt.ok(fmt.sym.ok)} typescript (Compiler API): available ${fmt.dim('(bundled)')}`,
+      caps.pythonAvailable
+        ? `    ${fmt.ok(fmt.sym.ok)} python (AST/symtable): available ${fmt.dim(`(${caps.pythonVersion}, ${caps.pythonBin})`)}`
+        : `    ${fmt.warn(fmt.sym.warn)} python (AST/symtable): unavailable (${caps.pythonUnavailableReason}) ${fmt.dim('— structural Python mode active')}`,
+      caps.pyrightDisabled
+        ? `    ${fmt.dim(fmt.sym.inactive)} pyright (semantic LSP): disabled ${fmt.dim('(WEAVEX_DISABLE_PYRIGHT=1)')}`
+        : caps.pyrightAvailable
+          ? `    ${fmt.ok(fmt.sym.ok)} pyright (semantic LSP): available ${fmt.dim('(bundled)')}`
+          : `    ${fmt.warn(fmt.sym.warn)} pyright (semantic LSP): unavailable ${fmt.dim('(skipped cleanly)')}`,
+      '',
+      `  ${fmt.bold('MCP & Agent Integrations')}`,
+      `    ${fmt.ok(fmt.sym.ok)} weavex mcp: ready ${fmt.dim('(connect coding agents via weavex mcp install)')}`,
+    ];
+    fmt.print(lines);
   } else if (command === 'sync') {
+    const startedAt = performance.now();
     store = openStore(root);
     const graph = await sync(root, store, analyzeWorkingTree());
-    console.log(`Indexed ${graph.nodes.length} nodes and ${graph.edges.length} edges in ${root}`);
+    const elapsed = formatElapsed(performance.now() - startedAt);
+    const fileCount = Object.keys(graph.files ?? {}).length;
+    fmt.print(`${fmt.ok(fmt.sym.ok)} Indexed ${formatCount(graph.nodes.length)} nodes and ${formatCount(graph.edges.length)} edges in ${root} ${fmt.dim(`(${formatCount(fileCount)} file${fileCount === 1 ? '' : 's'} ${fmt.sym.dot} ${elapsed})`)}`);
   } else if (command === 'history') {
     const limit = historyLimit === undefined ? 20 : Number(historyLimit);
     if (!Number.isInteger(limit) || limit < 0) throw new Error('history limit must be a non-negative integer');
     store = openStore(root);
     const revisions = await history(root, store, analyze, limit);
-    for (const revision of revisions) console.log(revision);
+    const { headRevision } = await import('./sync.mjs');
+    const { readCommitMetadata } = await import('./git-guard.mjs');
+    const head = headRevision(root);
+    const metaBySha = readCommitMetadata(root, revisions);
+    const storeMeta = new Map((store.listMeta?.() ?? []).map(m => [m.revision, m]));
+    if (args.includes('--json')) {
+      console.log(JSON.stringify({
+        count: revisions.length,
+        head,
+        revisions: revisions.map((rev) => {
+          const commit = metaBySha[rev];
+          const snap = storeMeta.get(rev);
+          return {
+            revision: rev,
+            shortSha: commit?.shortSha ?? rev.slice(0, 7),
+            date: commit?.timestamp ?? null,
+            author: commit?.author ?? null,
+            subject: commit?.message ?? null,
+            nodeCount: snap?.nodeCount ?? null,
+            edgeCount: snap?.edgeCount ?? null,
+          };
+        }),
+      }, null, 2));
+    } else if (!revisions.length) {
+      fmt.print([
+        `${fmt.heading(`${fmt.sym.diamond} Weavex History`)}`,
+        `  ${fmt.dim('No Git commits indexed yet.')}`,
+      ]);
+    } else {
+      const lines = [
+        `${fmt.heading(`${fmt.sym.diamond} Weavex History`)} ${fmt.dim(`(${formatCount(revisions.length)} commit${revisions.length === 1 ? '' : 's'})`)}`,
+        '',
+      ];
+      revisions.forEach((rev, idx) => {
+        const commit = metaBySha[rev];
+        const snap = storeMeta.get(rev);
+        const shortSha = commit?.shortSha ?? rev.slice(0, 7);
+        const dateStr = commit?.timestamp ? formatShortDate(commit.timestamp) : '          ';
+        const subject = commit?.message || '(no commit message)';
+        const tags = [];
+        if (rev === head) tags.push('HEAD');
+        if (Number.isFinite(snap?.nodeCount)) tags.push(`${formatCount(snap.nodeCount)} nodes`);
+        const suffix = tags.length ? `  ${fmt.dim(`[${tags.join(` ${fmt.sym.dot} `)}]`)}` : '';
+        const idxStr = String(idx + 1).padStart(String(revisions.length).length);
+        lines.push(`  ${fmt.dim(`${idxStr}.`)} ${fmt.cmd(shortSha)}  ${fmt.dim(dateStr)}  ${subject}${suffix}`);
+      });
+      fmt.print(lines);
+    }
   } else if (command === 'watch') {
     store = openStore(root);
     let finish;
@@ -204,7 +445,7 @@ try {
     try {
       const stop = await watch(root, store, analyzeWorkingTree(), graph => {
         const stage = graph.phase === 'structural' ? 'Parsed' : 'Indexed';
-        console.log(`${stage} ${graph.nodes.length} nodes and ${graph.edges.length} edges`);
+        fmt.print(`${stage} ${formatCount(graph.nodes.length)} nodes and ${formatCount(graph.edges.length)} edges`);
       });
       await finished;
       await stop();
@@ -259,15 +500,21 @@ try {
         })),
       }, null, 2));
     } else {
+      const lines = [];
       if (scope === 'production') {
-        console.log('Scope: production (test, fixture, mock and script files are excluded)');
+        lines.push('Scope: production (test, fixture, mock and script files are excluded)');
       }
-      for (const result of results) {
-        const node = result.node;
-        const location = `${node.file ?? '<unknown>'}:${node.line ?? 1}`;
-        const marker = result.crossService ? '  [cross-service]' : '';
-        console.log(`${node.name} (${location})  ${result.path.join(' -> ')}${marker}`);
+      if (!results.length) {
+        lines.push(`${fmt.dim(fmt.sym.info)} No impacted symbols found for "${symbol}".`);
+      } else {
+        for (const result of results) {
+          const node = result.node;
+          const location = `${node.file ?? '<unknown>'}:${node.line ?? 1}`;
+          const marker = result.crossService ? '  [cross-service]' : '';
+          lines.push(`${node.name} (${location})  ${result.path.join(' -> ')}${marker}`);
+        }
       }
+      fmt.print(lines);
     }
   } else if (command === 'check') {
     const staged = args.includes('--staged');
@@ -320,9 +567,12 @@ try {
       if (jsonOut) {
         console.log(JSON.stringify(payload, null, 2));
       } else {
-        for (const diag of pushDiags) console.error(`weavex pre-push note: ${diag.message}`);
-        if (!reports.length) console.log('No committed branch updates to inspect for pre-push.');
-        for (const r of reports) console.log(formatChangeReportText(r, { explain }));
+        for (const diag of pushDiags) fmtErr.print(`weavex pre-push note: ${diag.message}`);
+        if (!reports.length) fmt.print('No committed branch updates to inspect for pre-push.');
+        for (const r of reports) {
+          fmt.blank();
+          fmt.print(formatChangeReportText(r, { explain, strict, color: fmt.useColor, unicode: fmt.useUnicode }));
+        }
       }
       if (strict && totalBreaking > 0) process.exitCode = 1;
     } else if (incoming) {
@@ -331,7 +581,7 @@ try {
         if (jsonOut) {
           console.log(JSON.stringify({ version: 1, hasTransition: false, transition: null }, null, 2));
         } else {
-          console.log('No previous indexed HEAD transition recorded yet.');
+          fmt.print('No previous indexed HEAD transition recorded yet.');
         }
       } else {
         const report = await analyzeChangeReport({
@@ -345,8 +595,9 @@ try {
         if (jsonOut) {
           console.log(JSON.stringify(report, null, 2));
         } else {
-          console.log(`HEAD transition ${transition.previousHead.slice(0, 7)} → ${transition.currentHead.slice(0, 7)} (recorded ${transition.timestamp})`);
-          console.log(formatChangeReportText(report, { explain }));
+          fmt.print(`${fmt.dim('HEAD transition')} ${fmt.cmd(transition.previousHead.slice(0, 7))} ${fmt.sym.arrow} ${fmt.cmd(transition.currentHead.slice(0, 7))} ${fmt.dim(`(recorded ${formatTimestamp(transition.timestamp)})`)}`);
+          fmt.blank();
+          fmt.print(formatChangeReportText(report, { explain, strict, color: fmt.useColor, unicode: fmt.useUnicode }));
         }
         if (strict && (report.summary?.breakingChanges ?? 0) > 0) process.exitCode = 1;
       }
@@ -361,7 +612,7 @@ try {
       if (jsonOut) {
         console.log(JSON.stringify(report, null, 2));
       } else {
-        console.log(formatChangeReportText(report, { explain }));
+        fmt.print(formatChangeReportText(report, { explain, strict, color: fmt.useColor, unicode: fmt.useUnicode }));
       }
       if (strict && (report.summary?.breakingChanges ?? 0) > 0) {
         process.exitCode = 1;
@@ -378,24 +629,43 @@ try {
       const result = installGuard(root, { strict: args.includes('--strict'), prePush: args.includes('--pre-push') });
       if (jsonOut) console.log(JSON.stringify(result, null, 2));
       else {
-        console.log(`Weavex Guard installed (${result.strict ? 'strict' : 'advisory'} mode)`);
-        console.log(`Hooks directory: ${result.hooksDir} (${result.source})`);
-        console.log(`Installed hooks: ${result.hooks.map(h => `${h.hook}${h.preservedExisting ? ' (composed with existing)' : ''}`).join(', ')}`);
+        const rows = [
+          ['Hooks directory', `${result.hooksDir} (${result.source})`],
+          ['Installed hooks', result.hooks.map(h => `${h.hook}${h.preservedExisting ? ' (composed with existing)' : ''}`).join(', ')],
+        ];
+        fmt.print([
+          `${fmt.okBold(`${fmt.sym.ok} Weavex Guard installed`)} (${result.strict ? 'strict' : 'advisory'} mode)`,
+          ...fmt.kv(rows, { indent: 2, minWidth: 16 }),
+        ]);
       }
     } else if (action === 'status') {
       const status = guardStatus(root);
       if (jsonOut) console.log(JSON.stringify(status, null, 2));
       else {
-        console.log(`Hooks directory: ${status.hooksDir} (${status.source})`);
-        for (const info of status.hooks) {
-          console.log(`  ${info.hook}: ${info.installed ? `installed (${info.strict ? 'strict' : 'advisory'}${info.preservedOriginal ? ', composed' : ''})` : info.hasOtherContent ? 'user hook only' : 'not installed'}`);
-        }
+        const rows = [
+          ['Hooks directory', `${status.hooksDir} (${status.source})`],
+          ...status.hooks.map((info) => {
+            const state = info.installed
+              ? `${fmt.ok(fmt.sym.ok)} installed (${info.strict ? 'strict' : 'advisory'}${info.preservedOriginal ? ', composed' : ''})`
+              : info.hasOtherContent
+                ? `${fmt.warn(fmt.sym.warn)} user hook only`
+                : fmt.dim(`${fmt.sym.inactive} not installed`);
+            return [info.hook, state];
+          }),
+        ];
+        fmt.print([
+          `${fmt.heading(`${fmt.sym.diamond} Weavex Guard Status`)}`,
+          '',
+          ...fmt.kv(rows, { indent: 2, minWidth: 16 }),
+        ]);
       }
     } else {
       const result = uninstallGuard(root);
       if (jsonOut) console.log(JSON.stringify(result, null, 2));
       else {
-        console.log(result.removed.length ? `Updated hooks: ${result.removed.map(r => `${r.hook} (${r.action})`).join(', ')}` : 'No Weavex Guard hooks were installed.');
+        fmt.print(result.removed.length
+          ? `${fmt.ok(fmt.sym.ok)} Updated hooks: ${result.removed.map(r => `${r.hook} (${r.action})`).join(', ')}`
+          : `${fmt.dim(fmt.sym.info)} No Weavex Guard hooks were installed.`);
       }
     }
   } else if (command === 'test') {
@@ -420,16 +690,17 @@ try {
     if (jsonOut) {
       console.log(JSON.stringify(sel, null, 2));
     } else if (!sel?.totalFiles) {
-      console.log('No statically linked tests identified.');
+      fmt.print(`${fmt.dim(fmt.sym.info)} No statically linked tests identified.`);
     } else {
-      console.log(`Affected test files (${sel.totalFiles}):`);
+      const lines = [`${fmt.bold(`Affected test files (${formatCount(sel.totalFiles)}):`)}`];
       for (const t of sel.tests) {
-        console.log(`  - ${t.file} [${t.runner}] — ${t.reasons.join('; ')}`);
+        lines.push(`  ${fmt.ok(fmt.sym.check)} ${t.file} ${fmt.dim(`[${t.runner}]`)} ${fmt.dim(fmt.sym.dot)} ${t.reasons.join('; ')}`);
       }
       if (sel.commands?.length) {
-        console.log('Recommended commands:');
-        for (const cmd of sel.commands) console.log(`  ${typeof cmd === 'string' ? cmd : cmd.command}`);
+        lines.push(`${fmt.dim('Recommended commands:')}`);
+        for (const cmd of sel.commands) lines.push(`  ${fmt.cmd(typeof cmd === 'string' ? cmd : cmd.command)}`);
       }
+      fmt.print(lines);
     }
   } else if (command === 'diff') {
     const revA = positional[0];
@@ -449,19 +720,22 @@ try {
     if (args.includes('--json')) {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log(formatChangeReportText(report, { explain: args.includes('--explain') }));
+      fmt.print(formatChangeReportText(report, {
+        explain: args.includes('--explain'),
+        color: fmt.useColor,
+        unicode: fmt.useUnicode,
+      }));
     }
-  } else if (command === 'integrations') {
-    const { runIntegrationsCommand } = await import('./integrations-cli.mjs');
-    const sub = integrationActions.has(positional[0]) ? positional[0] : 'list';
-    await runIntegrationsCommand({ subcommand: sub, args, root });
-  } else if (command === 'skills') {
-    const { runSkillsCommand } = await import('./integrations-cli.mjs');
-    const sub = skillActions.has(positional[0]) ? positional[0] : 'list';
-    await runSkillsCommand({ subcommand: sub, args, root });
   } else if (command === 'mcp') {
-    const { startMcpServer } = await import('./mcp.mjs');
-    await startMcpServer(root);
+    if (args.includes('--help') || args.includes('-h')) {
+      usage();
+    } else if (mcpActions.has(positional[0])) {
+      const { runMcpCommand } = await import('./integrations-cli.mjs');
+      await runMcpCommand({ subcommand: positional[0], skillSubcommand: mcpSkillSub, args, root, fmt });
+    } else {
+      const { startMcpServer } = await import('./mcp.mjs');
+      await startMcpServer(root);
+    }
   } else if (command === 'serve') {
     if (!existsSync(databasePath(root))) {
       throw new Error(`Weavex is not initialized in ${root}. Run "weavex init" first.`);
@@ -474,7 +748,7 @@ try {
     const noOpen = args.includes('--no-open');
     const { startServer } = await import('./server.mjs');
     store = openStore(root);
-    const server = await startServer({ root, store, port, openBrowser: !noOpen, analysisMode });
+    const server = await startServer({ root, store, port, openBrowser: !noOpen, analysisMode, fmt });
     let finish;
     const finished = new Promise(res => { finish = res; });
     process.once('SIGINT', finish);
@@ -491,7 +765,7 @@ try {
     if (command) process.exitCode = 1;
   }
 } catch (error) {
-  console.error(`weavex: ${error.message}`);
+  fmtErr.print(`${fmtErr.failBold(`${fmtErr.sym.fail} weavex:`)} ${error.message}`);
   process.exitCode = command === 'check' ? 2 : 1;
 } finally {
   store?.close();

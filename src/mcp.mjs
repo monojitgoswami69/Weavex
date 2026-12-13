@@ -613,7 +613,7 @@ export async function startMcpServer(root = process.cwd()) {
           result: {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
-            serverInfo: { name: 'weavex', version: '0.1.0' },
+            serverInfo: { name: 'weavex', version: '1.0.0' },
           },
         });
       } else if (method === 'ping') {

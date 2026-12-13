@@ -134,15 +134,5 @@ app.get('/api/items', listItems);
   const catchup = await (await fetch(`${srv.url}/api/graph?sinceVersion=1`)).json();
   assert.equal(catchup.mode, 'delta');
   assert.equal(catchup.version, 2);
-
-  // Verify graph-grounded assistant tools offline
-  const routeQ = await (await fetch(`${srv.url}/api/assistant`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ question: 'what routes exist?' }),
-  })).json();
-  assert.equal(routeQ.mode, 'local-search');
-  assert.ok(routeQ.toolCalls.some(tc => (tc.name ?? tc.tool) === 'find_routes'));
-  assert.ok(routeQ.highlightIds.some(id => id.includes('%2Fapi%2Fitems') || id.includes('/api/items')));
-  assert.ok(routeQ.nodes.some(n => n.name === 'GET /api/items'));
+  assert.equal((await fetch(`${srv.url}/api/assistant`, { method: 'POST' })).status, 404);
 });

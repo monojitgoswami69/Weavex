@@ -11,6 +11,7 @@ import { impact } from './impact.mjs';
 import { fingerprintTree, isSourceCodeFile, readEligibleWorktreeFiles } from './intake.mjs';
 import { canonicalLabel } from './schema.mjs';
 import { headRevision, treeFiles } from './sync.mjs';
+import { createFormatter, formatCount } from './term.mjs';
 import { selectAffectedTests } from './test-selector.mjs';
 
 const clean = (p) => String(p ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
@@ -780,58 +781,135 @@ export async function analyzeChangeReport({
   });
 }
 
+const DEFAULT_CONSUMER_PREVIEW = 3;
+const EXPLAIN_CONSUMER_LIMIT = 25;
+
+function formatRevisionLabel(rev) {
+  if (typeof rev === 'string' && /^[0-9a-f]{40}$/i.test(rev)) return rev.slice(0, 7);
+  return String(rev ?? '');
+}
+
+function selectConsumerPreview(consumers, limit) {
+  if (!Array.isArray(consumers) || consumers.length <= limit) return consumers ?? [];
+  const chosen = [];
+  const seenFiles = new Set();
+  for (const c of consumers) {
+    if (chosen.length >= limit) break;
+    const key = c.file ?? c.name ?? '';
+    if (key && !seenFiles.has(key)) {
+      seenFiles.add(key);
+      chosen.push(c);
+    }
+  }
+  if (chosen.length < limit) {
+    const pickedSet = new Set(chosen);
+    for (const c of consumers) {
+      if (chosen.length >= limit) break;
+      if (!pickedSet.has(c)) chosen.push(c);
+    }
+  }
+  return chosen;
+}
+
 /**
  * Format ChangeReport into readable terminal output for `weavex check`.
  */
-export function formatChangeReportText(report, { explain = false } = {}) {
+export function formatChangeReportText(report, { explain = false, strict = false, color = false, unicode } = {}) {
+  const fmt = createFormatter({ color, unicode });
   const s = report.summary;
+  const breakingCount = s.breakingChanges ?? 0;
+  const hasBreaking = breakingCount > 0;
   const lines = [];
-  lines.push('◆ WEAVEX CHECK');
+
+  const statusBadge = hasBreaking && strict
+    ? fmt.failBold(`${fmt.sym.fail} BLOCKED (${formatCount(breakingCount)} breaking finding${breakingCount === 1 ? '' : 's'})`)
+    : hasBreaking
+      ? fmt.warnBold(`${fmt.sym.warn} BREAKING CHANGES (${formatCount(breakingCount)} finding${breakingCount === 1 ? '' : 's'}, advisory)`)
+      : fmt.okBold(`${fmt.sym.ok} PASSED`);
+
+  lines.push(`${fmt.heading(`${fmt.sym.diamond} WEAVEX CHECK`)}  ${statusBadge}`);
   lines.push('');
-  lines.push(`Comparing ${report.base} → ${report.target}`);
-  lines.push(`${s.filesChanged} file${s.filesChanged === 1 ? '' : 's'} changed · ${s.symbolsChanged} symbol${s.symbolsChanged === 1 ? '' : 's'} changed · ${s.affectedServices} service${s.affectedServices === 1 ? '' : 's'} affected`);
+  lines.push(...fmt.kv([
+    ['Comparing', `${formatRevisionLabel(report.base)} ${fmt.sym.arrow} ${formatRevisionLabel(report.target)}`],
+    ['Scope', `${formatCount(s.filesChanged)} file${s.filesChanged === 1 ? '' : 's'} changed ${fmt.sym.dot} ${formatCount(s.symbolsChanged)} symbol${s.symbolsChanged === 1 ? '' : 's'} changed ${fmt.sym.dot} ${formatCount(s.affectedServices)} service${s.affectedServices === 1 ? '' : 's'} affected`],
+  ], { indent: 2, minWidth: 10 }));
   lines.push('');
 
   const actionable = report.findings.filter((f) => f.severity !== 'INFO');
-  if (!actionable.length && s.breakingChanges === 0) {
-    lines.push('No breaking changes detected.');
+  if (!actionable.length && !hasBreaking) {
+    lines.push(`  ${fmt.ok(fmt.sym.ok)} No breaking changes detected.`);
+    lines.push('');
   }
 
-  for (const f of report.findings.slice(0, explain ? 25 : 8)) {
-    if (!explain && f.severity === 'INFO' && actionable.length) continue;
+  const visibleFindings = report.findings.filter((f) => explain || f.severity !== 'INFO' || !actionable.length);
+  const findingLimit = explain ? 25 : 8;
+  const shownFindings = visibleFindings.slice(0, findingLimit);
+
+  for (const f of shownFindings) {
     const tag = f.severity === 'CRITICAL' ? 'CRITICAL RISK'
       : f.severity === 'HIGH' ? 'HIGH RISK'
       : f.severity === 'MEDIUM' ? 'MEDIUM RISK'
       : f.severity;
-    lines.push(tag);
-    lines.push(f.title);
-    if (explain && f.explanation) lines.push(`  ${f.explanation}`);
+    const styledTag = f.severity === 'CRITICAL' || f.severity === 'HIGH'
+      ? fmt.failBold(tag)
+      : f.severity === 'MEDIUM'
+        ? fmt.warnBold(tag)
+        : fmt.cmd(tag);
+
+    lines.push(`  ${styledTag}  ${fmt.bold(f.title)}`);
+    if (explain && f.explanation) lines.push(`    ${fmt.dim(f.explanation)}`);
     if (f.consumers?.length) {
-      lines.push('  Affected consumers');
-      f.consumers.slice(0, 10).forEach((c, idx, arr) => {
-        const branch = idx === arr.length - 1 ? '└──' : '├──';
-        lines.push(`    ${branch} ${c.file ?? c.name}${c.line ? ':' + c.line : ''}${c.field ? ` (reads ${c.field})` : ''}`);
+      const limit = explain ? EXPLAIN_CONSUMER_LIMIT : DEFAULT_CONSUMER_PREVIEW;
+      const preview = selectConsumerPreview(f.consumers, limit);
+      const hiddenCount = f.consumers.length - preview.length;
+      lines.push(`    ${fmt.dim(`Affected consumers (${formatCount(f.consumers.length)})`)}`);
+      preview.forEach((c, idx) => {
+        const isLast = idx === preview.length - 1 && hiddenCount <= 0;
+        const branch = isLast ? fmt.sym.lastBranch : fmt.sym.branch;
+        const loc = `${c.file ?? c.name}${c.line ? `:${c.line}` : ''}`;
+        const fieldNote = c.field ? fmt.dim(` (reads ${c.field})`) : '';
+        lines.push(`      ${fmt.dim(branch)} ${loc}${fieldNote}`);
       });
+      if (hiddenCount > 0) {
+        const hint = explain ? '' : ' (--explain for full list)';
+        lines.push(`      ${fmt.dim(fmt.sym.lastBranch)} ${fmt.dim(`+${formatCount(hiddenCount)} more affected reference${hiddenCount === 1 ? '' : 's'}${hint}`)}`);
+      }
     }
-    if (explain && f.remediation) lines.push(`  Remediation: ${f.remediation}`);
+    if (explain && f.remediation) lines.push(`    ${fmt.cmd('Remediation:')} ${f.remediation}`);
+    lines.push('');
+  }
+
+  if (visibleFindings.length > shownFindings.length) {
+    lines.push(`  ${fmt.dim(`+${formatCount(visibleFindings.length - shownFindings.length)} more finding(s) omitted.`)}`);
     lines.push('');
   }
 
   if (report.affectedTests?.tests?.length) {
-    lines.push('Suggested tests');
-    for (const t of report.affectedTests.tests.slice(0, 8)) {
-      lines.push(`  ✓ ${t.file}`);
+    const totalTests = report.affectedTests.totalFiles ?? report.affectedTests.tests.length;
+    const shownTests = report.affectedTests.tests.slice(0, explain ? 8 : 4);
+    lines.push(`  ${fmt.bold(`Suggested tests (${formatCount(totalTests)})`)}`);
+    for (const t of shownTests) {
+      lines.push(`    ${fmt.ok(fmt.sym.check)} ${t.file}`);
+    }
+    if (report.affectedTests.tests.length > shownTests.length) {
+      lines.push(`    ${fmt.dim(`+${formatCount(report.affectedTests.tests.length - shownTests.length)} more test file(s)`)}`);
     }
     if (report.affectedTests.commands?.length) {
-      lines.push(`  Run: ${report.affectedTests.commands.map((c) => c.command).join(' && ')}`);
+      lines.push(`    ${fmt.dim('Run:')} ${fmt.cmd(report.affectedTests.commands.map((c) => c.command).join(' && '))}`);
     }
     lines.push('');
   } else {
-    lines.push('Suggested tests: No statically linked tests identified.');
+    lines.push(`  ${fmt.dim('Suggested tests:')} ${fmt.dim('No statically linked tests identified.')}`);
+  }
+
+  if (hasBreaking && strict) {
+    lines.push(`  ${fmt.failBold(`${fmt.sym.fail} Result:`)} Strict guard blocked this change (${formatCount(breakingCount)} breaking finding${breakingCount === 1 ? '' : 's'}, exit 1).`);
+  } else if (hasBreaking) {
+    lines.push(`  ${fmt.warnBold(`${fmt.sym.warn} Result:`)} ${formatCount(breakingCount)} breaking finding${breakingCount === 1 ? '' : 's'} detected (advisory mode).`);
   }
 
   if (!explain && report.findings.length) {
-    lines.push('Run weavex check --explain for details.');
+    lines.push(`  ${fmt.dim('Tip:')} Run ${fmt.cmd('weavex check --explain')} for full consumer paths and remediation.`);
   }
   return lines.join('\n').trimEnd();
 }

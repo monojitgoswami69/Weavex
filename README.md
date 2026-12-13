@@ -54,19 +54,11 @@ It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, Mongo
    ```sh
    weavex guard install --strict
    ```
-7. **Optionally connect an MCP-compatible coding agent** (works even before `weavex init`):
+7. **Optionally connect an MCP-compatible coding agent** (works even before `weavex init`, so your agent can query Weavex’s graph tools directly from its own chat interface):
    ```sh
-   weavex integrations list
-   weavex integrations setup --client claude-code --scope project --dry-run
-   weavex integrations setup --client claude-code --scope project
-   weavex skills install --client claude-code --scope project
-   ```
-8. **Optionally configure on-demand AI chat** (uses deterministic local graph search when unset):
-   ```sh
-   export WEAVEX_AI_URL="https://your-provider.example/v1/chat/completions"
-   export WEAVEX_AI_MODEL="your-model-name"
-   export WEAVEX_AI_KEY="your-api-key" # if required by your endpoint
-   weavex ask "What did I just change and what could break?"
+   weavex mcp list
+   weavex mcp install --agent claude-code --scope project --skills yes --dry-run
+   weavex mcp install --agent claude-code --scope project --skills yes --yes
    ```
 
 ## Commands
@@ -83,12 +75,12 @@ weavex check [directory] [--staged] [--incoming] [--pre-push] [--explain] [--jso
 weavex guard <install|status|uninstall> [directory] [--strict] [--pre-push] [--json]
 weavex test [directory] [--affected] [--staged] [--json] [--base REV] [--target REV]
 weavex diff <revA> <revB> [directory] [--explain] [--json]
-weavex ask "Which endpoints depend on this function?"
-weavex chat [directory]
 weavex serve [directory] [--port N] [--no-open] [--analysis auto|structural|full]
 weavex mcp [directory]
-weavex integrations [list|setup|remove] [directory] [--client <name>] [--scope user|project|all] [--dry-run] [--yes] [--json]
-weavex skills [list|print|install|remove] [directory] [--client <name>] [--scope project|user|all] [--dry-run] [--yes] [--generic] [--json]
+weavex mcp list [directory] [--json]
+weavex mcp install [directory] [--agent <name>] [--scope global|project] [--skills yes|no] [--dry-run] [--yes] [--json]
+weavex mcp remove [directory] [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--json]
+weavex mcp skills [list|install|remove|print] [directory] [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--generic] [--json]
 ```
 
 Analysis modes (`--analysis` or `WEAVEX_ANALYSIS_MODE`):
@@ -147,7 +139,7 @@ weavex guard uninstall             # Restore preserved original hook and remove 
 
 ## Live Change Radar, Time Machine & MCP Server
 
-- **Live Change Radar & Time Machine** (`weavex serve`): `LIVE CHANGES` floats in the Explorer over live `change-report` SSE events, highlighting breaking/stale consumers, modified/added nodes, and removed ghosts. Developers can jump to affected consumers, inspect paths (`View impact`), check suggested tests, ask `Weavex AI` (`"What did I just break?"`), or scrub commit history with the Time Machine bar.
+- **Live Change Radar & Time Machine** (`weavex serve`): `LIVE CHANGES` highlights breaking/stale consumers, modified/added nodes, and removed symbols over live `change-report` SSE events. Developers can inspect affected consumers, trace paths (`View impact`), check suggested tests, or scrub commit history with the Time Machine bar.
 - **Interactive Guard Demo**: run `npm run demo:guard` to walk offline through baseline -> breaking `username` removal -> Live Change Radar & deterministic explanation -> rejected breaking commit -> staged consumer/test repair -> clean commit -> Time Machine history.
 - **Offline Architecture Walkthrough**: run `npm run demo` to launch a live sample storefront + Express API and toggle `loadOrders` filter changes live in the Explorer.
 - **Local Stdio MCP Server** (`weavex mcp [directory]`): runs over clean newline-delimited JSON-RPC 2.0 on stdout (diagnostics on stderr) and works even in a fresh, uninitialized repository with **zero automatic indexing or LLM calls on connect**. It exposes repository-scoped lifecycle tools (`get_weavex_status`, `initialize_weavex`, `analyze_repository`) plus 11 read-only architectural query tools (`search_symbols`, `get_node`, `get_dependencies`, `get_dependents`, `get_blast_radius`, `get_worktree_changes`, `get_breaking_changes`, `get_affected_tests`, `compare_revisions`, `get_service_map`, `trace_request`). Never edits source code or executes arbitrary shell commands.
@@ -158,7 +150,7 @@ Weavex can safely configure MCP connections (tools) and reusable `SKILL.md` work
 
 ### Supported Clients & Verified Configuration Paths
 
-| Client (`--client`) | MCP Support & Format | User Config (`--scope user`) | Project Config (`--scope project`) | Skills Support (`weavex skills`) |
+| Agent (`--agent`) | MCP Support & Format | Global Config (`--scope global`) | Project Config (`--scope project`) | Skills Support (`weavex mcp skills`) |
 |---|---|---|---|---|
 | `codex` | `stdio` (TOML `[mcp_servers.weavex]`) | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` | `.codex/config.toml` (team-committable) | `~/.agents/skills/weavex/SKILL.md` / `.agents/skills/weavex/SKILL.md` |
 | `claude-code` | `stdio` (JSON `mcpServers`) | `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`) | `.mcp.json` (team-committable) | `~/.claude/skills/weavex/SKILL.md` / `.claude/skills/weavex/SKILL.md` |
@@ -167,20 +159,20 @@ Weavex can safely configure MCP connections (tools) and reusable `SKILL.md` work
 | `antigravity` | `stdio` (JSON `mcpServers`) | `~/.gemini/config/mcp_config.json` | Unsupported (`project` MCP not standalone; use `.agents/skills/`) | `~/.gemini/config/skills/weavex/SKILL.md` / `.agents/skills/weavex/SKILL.md` |
 | `copilot` | `stdio` (`"type": "stdio"`, JSON) | `~/.copilot/mcp-config.json` (`$COPILOT_HOME`, Copilot CLI `mcpServers`) | `.vscode/mcp.json` (VS Code Copilot Workspace `servers`, team-committable) | `~/.copilot/skills/weavex/SKILL.md` / `.github/skills/weavex/SKILL.md` |
 
-### Integration & Skill Commands
+### MCP Setup & Skill Commands
 
 ```sh
-weavex integrations                                       # Detect installed & configured clients cleanly
-weavex integrations setup --client cursor --dry-run       # Preview exact paths & JSON/TOML changes without writing
-weavex integrations setup --client cursor --scope project # Interactive confirmation; adds Weavex to .cursor/mcp.json
-weavex integrations setup --client codex --scope user --yes # Non-interactive setup with explicit --yes
-weavex integrations remove --client cursor --scope all    # Remove only Weavex entries cleanly (with backup)
+weavex mcp list                                                         # Detect installed & configured agents + skills
+weavex mcp install                                                      # Interactive setup wizard (agents, scope, skills, preview)
+weavex mcp install --agent cursor --scope project --skills yes --dry-run
+weavex mcp install --agent codex --scope global --skills yes --yes      # Non-interactive setup with explicit --yes
+weavex mcp remove --agent cursor --scope all                            # Remove only Weavex entries cleanly (with backup)
 
-weavex skills                                             # List user & project skill paths
-weavex skills print                                       # Print Weavex SKILL.md without writing
-weavex skills print --generic                             # Print portable AGENTS.md / CLAUDE.md snippet
-weavex skills install --client codex --scope project      # Install .agents/skills/weavex/SKILL.md
-weavex skills remove --client codex --scope all           # Remove only Weavex-managed SKILL.md
+weavex mcp skills list                                                  # List global & project skill paths
+weavex mcp skills print                                                 # Print Weavex SKILL.md without writing
+weavex mcp skills print --generic                                       # Print portable AGENTS.md / CLAUDE.md snippet
+weavex mcp skills install --agent codex --scope project                 # Install .agents/skills/weavex/SKILL.md
+weavex mcp skills remove --agent codex --scope all                      # Remove only Weavex-managed SKILL.md
 ```
 
 ### Verified Manual MCP Config Examples
@@ -229,26 +221,13 @@ enabled = true
 }
 ```
 
-## Optional On-Demand AI Chat
-
-Core graph indexing, contract checking, Explorer browsing, Live Change Radar, Git guards, and MCP run with **zero automatic LLM inference**. Both `weavex ask` / `weavex chat` and the Explorer **Weavex AI** / **Explain** controls operate offline via deterministic local graph search (`local-search`) by default.
-
-If you explicitly want LLM phrasing on top of Weavex's graph tool results when you ask a question, configure an OpenAI-compatible chat completions endpoint:
-- `WEAVEX_AI_URL`: chat completions HTTP(S) URL (e.g., `http://127.0.0.1:11434/v1/chat/completions` or a remote provider URL)
-- `WEAVEX_AI_MODEL`: model identifier
-- `WEAVEX_AI_KEY`: optional bearer token
-- `WEAVEX_AI_TIMEOUT_MS`: per-chat request timeout in milliseconds (default `12000`, clamped `100`–`60000`)
-- `WEAVEX_AI_REASONING_EFFORT`: optional reasoning-effort parameter forwarded to compatible endpoints
-
-Providers initialize lazily only when you explicitly invoke `weavex ask`, `weavex chat`, or submit a question / **Explain** action in the Explorer. If a provider fails or times out, Weavex reports the fallback notice and still returns deterministic graph-grounded answers and citations.
-
 ## Privacy & Intake Boundaries
 
-- Core graph generation, structural analysis, contract checking, blast radius, and Explorer visualization run locally on your machine.
-- Optional remote AI chat, when explicitly triggered by you, can transmit selected sanitized graph facts, tool results, change evidence, your prompt, and recent conversation turns to the configured `WEAVEX_AI_URL` endpoint. Raw `.env` secrets, key files, and secret literals are never ingested into the graph or forwarded.
+- Core graph generation, structural analysis, contract checking, blast radius, and Explorer visualization run locally on your machine with **zero LLM inference**.
+- If you want conversational graph Q&A, connect an MCP-compatible coding agent with `weavex mcp` so it can query Weavex’s architecture tools from its own chat interface.
 - External MCP clients control how they handle the structured JSON tool results returned by `weavex mcp`.
 - `.env` and `.env*` variants (including `.envrc*`), private keys, certificates, keystores, service-account JSONs, `.npmrc`/`.pypirc`/`.netrc`, and credential data files are excluded from intake; only `.env.example`/`.env.sample`/`.env.template` are scanned for uppercase variable names.
-- Centralized sanitization strips URL userinfo, fragments, query parameter values (retaining parameter names only), Bearer/Basic auth headers, and connection-string passwords across snapshots, APIs, MCP responses, and optional chat payloads.
+- Centralized sanitization strips URL userinfo, fragments, query parameter values (retaining parameter names only), Bearer/Basic auth headers, and connection-string passwords across snapshots, APIs, and MCP responses.
 - Add `.weavexignore` in a repository root for project-specific ignore patterns.
 - Snapshots are stored unencrypted in `.weavex/project.weavex` (SQLite with WAL mode and atomic transactions, ignored by `.weavex/.gitignore`).
 

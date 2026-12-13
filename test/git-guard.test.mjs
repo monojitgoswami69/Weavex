@@ -64,9 +64,6 @@ function makeFakeWeavexBinDir(cliAbsPath, includeWeavex = true) {
     env: {
       ...process.env,
       PATH: includeWeavex ? `${binDir}:${process.env.PATH}` : '/usr/bin:/bin',
-      WEAVEX_AI_URL: '',
-      WEAVEX_AI_KEY: '',
-      WEAVEX_AI_MODEL: '',
     },
     cleanup: () => rmSync(binDir, { recursive: true, force: true }),
   };
