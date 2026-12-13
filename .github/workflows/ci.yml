@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22.x, 24.x, 26.x]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install Explorer dependencies
+        run: npm --prefix explorer ci
+
+      - name: Install website dependencies
+        run: npm --prefix landing-page ci
+
+      - name: Build Explorer
+        run: npm run build:explorer
+
+      - name: Typecheck Explorer
+        working-directory: explorer
+        run: ./node_modules/.bin/tsc --noEmit -p tsconfig.json
+
+      - name: Typecheck website
+        run: npm --prefix landing-page run typecheck
+
+      - name: Build website
+        run: npm --prefix landing-page run build
+
+      - name: Test suite
+        run: npm test
+        env:
+          # node:sqlite needs the experimental flag on Node 22; unflagged on 24+.
+          NODE_OPTIONS: ${{ matrix.node == '22.x' && '--experimental-sqlite' || '' }}
+          NO_COLOR: '1'
+          TERM: dumb
