@@ -1,24 +1,45 @@
-# Weavex landing page
+# Weavex Website (`landing-page/`)
 
-Static marketing site and documentation for Weavex. It is not part of the npm package.
+Standalone Next.js App Router marketing site and documentation for Weavex, styled with a light neobrutalist system adapted from the Yoink reference.
 
-## Preview
+This app is deployed independently on Vercel with **Root Directory** set to `landing-page` and is excluded from the `@monojitgoswami69/weavex` npm tarball.
 
-From the repository root:
+## Local Development
 
 ```sh
-python3 -m http.server 4173 --directory landing-page
+cd landing-page
+npm install
+npm run dev
 ```
 
-Open [http://127.0.0.1:4173](http://127.0.0.1:4173). Docs start at [http://127.0.0.1:4173/docs/](http://127.0.0.1:4173/docs/).
+Open [http://localhost:3000](http://localhost:3000).
 
-No build step. Pages are HTML, `styles.css`, and `main.js`.
+## Type Check & Production Build
 
-## What is here
+```sh
+cd landing-page
+npm run typecheck
+npm run build
+npm run start
+```
 
-- `index.html` — homepage
-- `docs/` — getting started, installation, configuration, commands, architecture, MCP, skills, privacy, and troubleshooting
-- `assets/weavex-logo.png` — Weavex brand mark
-- root favicon files — browser, touch, and Android icons
+## Vercel Deployment Setup
 
-Command examples match `node src/cli.mjs --help` and the handlers in `src/`. The homepage terminal is labeled demo output.
+1. Create or open the Vercel project connected to `https://github.com/monojitgoswami69/Weavex`.
+2. In **Project Settings → General → Root Directory**, set it to **`landing-page`**.
+3. Keep Framework Preset as **Next.js** (Install Command: `npm install`, Build Command: `npm run build`).
+4. Deploy. The root CLI/MCP package (`src/`, `bin/`) and `explorer/` Vite app are unaffected.
+
+## Routes
+
+- `/` — Marketing homepage (interactive contract graph, install tabs, demo terminal, workflow, feature bento, privacy/limits, FAQ)
+- `/docs` — Documentation overview
+- `/docs/getting-started`
+- `/docs/installation`
+- `/docs/configuration`
+- `/docs/commands`
+- `/docs/architecture`
+- `/docs/mcp-integrations`
+- `/docs/skills`
+- `/docs/privacy`
+- `/docs/troubleshooting`
