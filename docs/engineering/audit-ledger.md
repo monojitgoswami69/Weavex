@@ -72,16 +72,16 @@ paths only, no credentials, no personal machine contents.
 
 | ID | Sev | Evidence | Root cause | Correction | Status |
 |----|-----|----------|------------|------------|--------|
-| GG-01 | high | api-contracts.mjs:146,649 | adjacent-route inline callback misattribution (±1 line fuzzy) | match exact route path/method/line | reproduced |
-| GG-02 | high | api-contracts.mjs:785 | required read dropped when left operand of ANY binary expr | only assignment `=` operator | reproduced |
-| GG-03 | high | git-guard.mjs:451 | new remote branch ≥2 commits → empty baseline → break allowed | compute real outgoing boundary | reproduced |
-| GG-04 | high | applications.mjs:161,34 | server filename with space → port/entry detection fails | content/init-based entry detection | reproduced |
-| GG-05 | high | api-contracts.mjs:976 | removed-endpoint surviving-consumer substring heuristic false block | require real request ref; downgrade confidence | reproduced |
-| GG-06 | high | api-contracts.mjs:781 | optional-chain receiver recorded required → false CRITICAL | propagate optionality to base-field reads | reproduced |
-| GG-07 | med | change-intelligence.mjs:24 | normalizeCodeNoise strips // inside strings → real change hidden | string-aware/AST comment strip | reproduced |
-| GG-08 | med | change-intelligence.mjs:398 | symbolChanges.slice(0,24) silently truncates findings | iterate all / explicit truncation diagnostic | reproduced |
-| GG-09 | med | git-guard.mjs:436; cli.mjs:577 | missing remote baseline → strict pre-push exits 0 | strict block/hold on incomplete analysis | reproduced |
-| GG-10 | low | change-impact.mjs | orphaned dead module (only its own test imports) | remove or wire; document canonical buildChangeReport | reproduced |
+| GG-01 | high | api-contracts.mjs:146,649 | adjacent-route inline callback misattribution (±1 line fuzzy) | exact registration line + method/path identity; unmatched → dynamic | verified (checkpoint 9) |
+| GG-02 | high | api-contracts.mjs:785 | required read dropped when left operand of ANY binary expr | only strict `=` (EqualsToken) drops the read | verified (checkpoint 9) |
+| GG-03 | high | git-guard.mjs:451 | new remote branch ≥2 commits → empty baseline → break allowed | rev-list --boundary --not --remotes fork point; rootless stays unbaselined | verified (checkpoint 9) |
+| GG-04 | high | applications.mjs:161,34 | server filename with space → port/entry detection fails | content/init-based entry detection | in progress (frameworks) |
+| GG-05 | high | api-contracts.mjs:976 | removed-endpoint surviving-consumer substring heuristic false block | strong (request/AST) vs weak (substring); weak-only → MEDIUM/inferred | verified (checkpoint 9) |
+| GG-06 | high | api-contracts.mjs:781 | optional-chain receiver recorded required → false CRITICAL | optional-chain receiver reads marked optional | verified (checkpoint 9) |
+| GG-07 | med | change-intelligence.mjs:24 | normalizeCodeNoise strips // inside strings → real change hidden | string-aware escape/interpolation-aware comment strip | verified (checkpoint 9) |
+| GG-08 | med | change-intelligence.mjs:398 | symbolChanges.slice(0,24) silently truncates findings | iterate all symbolChanges; output caps unchanged | verified (checkpoint 9) |
+| GG-09 | med | git-guard.mjs:436; cli.mjs:577 | missing remote baseline → strict pre-push exits 0 | parsePrePushRefs.incomplete; CLI strict holds exit 1 | verified (checkpoint 9) |
+| GG-10 | low | change-impact.mjs | orphaned dead module (only its own test imports) | removed module + test (zero importers); buildChangeReport canonical | verified (checkpoint 9) |
 
 ### MCP / integrations (audit-mcp) — pending report
 ### Storage / sync / server (audit-store) — pending report
@@ -112,6 +112,10 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
   - Checkpoint 3 (`3265d04`) = identity/docs CW-02 npm-publication release gate; landing typecheck + build pass.
   - Checkpoint 4 (`d67171a`) = explorer CW-10/CW-17; rebuilt stale tracked explorer/dist; tsc + vite build pass.
   - Checkpoint 5 (`fa4a37a`) = analyzer AN-08 class-field arrows (structural + semantic); analyzer-correctness 17/17, core 21/21.
+  - Checkpoint 6 (`3297cab`) = legal CW-14 MIT LICENSE + attribution NOTICE (Relio heritage); license field; README.
+  - Checkpoint 7 (`d4fb3c0`) = CI GitHub Actions workflow (Node 22/24/26 matrix; tests + builds + typechecks).
+  - Checkpoint 8 (`51defa7`) = CLI `status --json` (CW-03 partial) + 3 tests; cli-parsing 11/11.
+  - Checkpoint 9 (`205a487`) = guard GG-01/02/03/05/06/07/08/09/10 + Relio hook coexistence; GG-09 CLI wiring; scoped 40/40.
   - Implementation workers (disjoint write scopes, lead integrates/commits): impl-mcp (MCP-01..05,07..19 + CW-04,05 + Relio coexistence), impl-guard (GG-01,02,03,05..10 + Relio hook detection), impl-frameworks (FW-01..15 + GG-04 + AN-04), impl-store (ST-01..15 + MCP-06 + CW-08).
   - Lead lane: CLI output contract (CW-03, MCP-20), explorer (CW-10,17), identity/docs/packaging (CW-02,07,09,13,14,15,16), AN-08, security, integration, cycles B–E, morning report.
 - Cycles B–E: pending.
