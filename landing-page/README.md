@@ -2,6 +2,8 @@
 
 Standalone Next.js App Router marketing site and documentation for Weavex, styled with a light neobrutalist system adapted from the Yoink reference.
 
+Live site: [https://weavex.mgbuilds.in](https://weavex.mgbuilds.in)
+
 This app is deployed independently on Vercel with **Root Directory** set to `landing-page` and is excluded from the `@monojitgoswami69/weavex` npm tarball.
 
 ## Local Development

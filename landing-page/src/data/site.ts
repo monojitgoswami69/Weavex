@@ -1,7 +1,8 @@
 export const SITE = {
   name: 'Weavex',
   packageName: '@monojitgoswami69/weavex',
-  packageVersion: '0.1.2',
+  packageVersion: '0.1.3',
+  websiteUrl: 'https://weavex.mgbuilds.in/',
   githubUrl: 'https://github.com/monojitgoswami69/Weavex',
   npmUrl: 'https://www.npmjs.com/package/@monojitgoswami69/weavex',
   tagline: 'Local-first architecture intelligence & graph explorer',
