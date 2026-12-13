@@ -3,11 +3,14 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createHeadReader, createLiveEnrichment } from './live-ai.mjs';
-import { watch } from './sync.mjs';
+import { createHeadReader, watch, treeFiles, headRevision } from './sync.mjs';
 import { impact, neighborhood, normalizeImpactOptions } from './impact.mjs';
 import { diffGraphs } from './diff.mjs';
 import { formatChangeImpact, getChangeImpact, isChangeImpactQuestion } from './change-impact.mjs';
+import { buildChangeReport, analyzeChangeReport, formatChangeReportText } from './change-intelligence.mjs';
+import { detectGitRenames, readCommitMetadata } from './git-guard.mjs';
+import { selectAffectedTests } from './test-selector.mjs';
+import { readEligibleWorktreeFiles } from './intake.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
 import { sanitizeString, sanitizeValue } from './sanitize.mjs';
 import { buildAdjacencyIndex, canonicalLabel, nodeMeta, edgeMeta, NODE_TYPES, EDGE_TYPES } from './schema.mjs';
@@ -121,6 +124,7 @@ function snapshotGraph(graph) {
     analysis: graph.analysis ? structuredClone(graph.analysis) : null,
     stats: graph.stats ? structuredClone(graph.stats) : null,
     unresolvedCount: Array.isArray(graph.unresolved) ? graph.unresolved.length : 0,
+    files: graph.files ? structuredClone(graph.files) : {},
     nodes: Array.isArray(graph.nodes) ? graph.nodes.map(n => structuredClone(n)) : [],
     edges: Array.isArray(graph.edges) ? graph.edges.map(e => structuredClone(e)) : [],
   };
@@ -297,11 +301,15 @@ function summarizeNode(node) {
     id: node.id,
     name: node.name,
     type: node.type,
+    kind: node.kind ?? null,
     file: node.file ?? null,
     line: node.line ?? null,
+    endLine: node.endLine ?? null,
     path: node.path ?? null,
     method: node.method ?? null,
-    summary: typeof node.summary === 'string' ? node.summary : null,
+    signature: node.signature ?? null,
+    params: Array.isArray(node.params) ? node.params : null,
+    returnType: node.returnType ?? null,
   }, 'node');
 }
 
@@ -325,7 +333,7 @@ const PKG_EDGE_LABELS = new Set(['requires_package', 'depends_on', 'imports']);
  * Build validated, graph-only tool executors bounded to MAX_TOOL_ITEMS (25).
  * Never reads raw source files from disk.
  */
-function createGraphTools(graph, { loadRevision, listRevisions }) {
+function createGraphTools(graph, { loadRevision, listRevisions, cachedChangeReport = null, cachedIncomingReport = null, cachedHeadFiles = null, cachedWorktreeFiles = null } = {}) {
   const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
   const edges = Array.isArray(graph?.edges) ? graph.edges : [];
   const { byId, outgoing, incoming } = buildAdjacencyIndex({ nodes, edges });
@@ -448,7 +456,7 @@ function createGraphTools(graph, { loadRevision, listRevisions }) {
         const file = String(node.file ?? '').toLowerCase();
         const routePath = String(node.path ?? '').toLowerCase();
         const nodeType = String(node.type ?? '').toLowerCase();
-        const summary = String(node.summary ?? '').toLowerCase();
+        const sig = String(node.signature ?? '').toLowerCase();
         let score = 0;
         if (name === qLower || id === qLower || routePath === qLower) score += 20;
         for (const tok of effectiveTokens) {
@@ -457,7 +465,7 @@ function createGraphTools(graph, { loadRevision, listRevisions }) {
           if (routePath.includes(tok)) score += 4;
           if (file.includes(tok)) score += 3;
           if (id.includes(tok)) score += 2;
-          if (nodeType.includes(tok) || summary.includes(tok)) score += 1;
+          if (nodeType.includes(tok) || sig.includes(tok)) score += 1;
         }
         if (score > 0) scored.push({ node, score });
       }
@@ -768,6 +776,94 @@ function createGraphTools(graph, { loadRevision, listRevisions }) {
       return sanitizeValue(getChangeImpact(loadRevision('HEAD'), loadRevision('WORKTREE'), { limit: MAX_TOOL_ITEMS }));
     },
 
+    get_change_report(args = {}) {
+      const baseRev = typeof args.base === 'string' && args.base.trim() ? args.base.trim() : 'HEAD';
+      const targetRev = typeof args.target === 'string' && args.target.trim() ? args.target.trim() : 'WORKTREE';
+      if (baseRev === 'HEAD' && targetRev === 'WORKTREE' && cachedChangeReport) {
+        return sanitizeValue(cachedChangeReport);
+      }
+      const before = loadRevision(baseRev);
+      const after = loadRevision(targetRev) ?? (targetRev === 'WORKTREE' ? graph : null);
+      if (!before && !after) return { error: `No graph snapshot available for ${baseRev} or ${targetRev}` };
+      return sanitizeValue(buildChangeReport({
+        beforeGraph: before ?? { nodes: [], edges: [], files: {} },
+        afterGraph: after ?? { nodes: [], edges: [], files: {} },
+        beforeFiles: baseRev === 'HEAD' && cachedHeadFiles ? cachedHeadFiles : {},
+        afterFiles: targetRev === 'WORKTREE' && cachedWorktreeFiles ? cachedWorktreeFiles : {},
+        base: baseRev,
+        target: targetRev,
+      }));
+    },
+
+    get_breaking_changes(args = {}) {
+      const report = executors.get_change_report(args);
+      if (report.error) return report;
+      const breaking = (report.findings ?? []).filter((f) => ['CRITICAL', 'HIGH', 'MEDIUM'].includes(f.severity));
+      return sanitizeValue({
+        base: report.base,
+        target: report.target,
+        breakingChanges: report.summary?.breakingChanges ?? 0,
+        potentialBreakages: report.summary?.potentialBreakages ?? 0,
+        findings: breaking.slice(0, MAX_TOOL_ITEMS),
+        affectedServices: report.affectedServices ?? [],
+      });
+    },
+
+    get_api_contract_diff(args = {}) {
+      const report = executors.get_change_report(args);
+      if (report.error) return report;
+      const contracts = report.contractDiffs ?? [];
+      return sanitizeValue({
+        base: report.base,
+        target: report.target,
+        total: contracts.length,
+        breakingCount: contracts.filter((c) => c.breaking).length,
+        contractDiffs: contracts.slice(0, MAX_TOOL_ITEMS),
+      });
+    },
+
+    get_affected_tests(args = {}) {
+      const symbolInput = typeof args.symbol === 'string' ? args.symbol.trim() : '';
+      if (symbolInput) {
+        const resolvedId = byId.has(symbolInput) ? symbolInput : resolveNodeId(symbolInput);
+        const sel = selectAffectedTests({
+          beforeGraph: loadRevision('HEAD'),
+          afterGraph: graph,
+          changedNodeIds: resolvedId ? [resolvedId] : [],
+          changedFiles: [],
+          files: cachedWorktreeFiles ?? {},
+        });
+        return sanitizeValue({ symbol: resolvedId ?? symbolInput, ...sel });
+      }
+      const report = executors.get_change_report(args);
+      if (report.error) return report;
+      return sanitizeValue(report.affectedTests ?? { totalFiles: 0, tests: [], commands: [], summary: 'No statically linked tests identified.' });
+    },
+
+    explain_finding(args = {}) {
+      const report = executors.get_change_report(args);
+      if (report.error) return report;
+      const findings = report.findings ?? [];
+      const idNeedle = typeof args.findingId === 'string' ? args.findingId.trim() : '';
+      const qNeedle = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+      let hit = idNeedle ? findings.find((f) => f.id === idNeedle) : null;
+      if (!hit && qNeedle) {
+        hit = findings.find((f) =>
+          `${f.title ?? ''} ${f.explanation ?? ''} ${f.location?.file ?? ''} ${f.category ?? ''}`.toLowerCase().includes(qNeedle),
+        );
+      }
+      if (!hit) hit = findings[0] ?? null;
+      if (!hit) return { found: false, message: 'No change findings detected between HEAD and WORKTREE.' };
+      return sanitizeValue({ found: true, finding: hit });
+    },
+
+    get_incoming_changes() {
+      if (!cachedIncomingReport) {
+        return { hasTransition: false, message: 'No previous indexed HEAD transition recorded yet.' };
+      }
+      return sanitizeValue(cachedIncomingReport);
+    },
+
     compare_revisions(args = {}) {
       const toRev = typeof args.to === 'string' && args.to.trim() ? args.to.trim() : 'WORKTREE';
       let fromRev = typeof args.from === 'string' && args.from.trim() ? args.from.trim() : '';
@@ -782,10 +878,20 @@ function createGraphTools(graph, { loadRevision, listRevisions }) {
       if (!before) return { error: `Revision "${fromRev}" not found` };
       if (!after) return { error: `Revision "${toRev}" not found` };
       const diff = diffGraphs(before, after, { limit: MAX_TOOL_ITEMS });
+      const report = buildChangeReport({
+        beforeGraph: before,
+        afterGraph: after,
+        beforeFiles: {},
+        afterFiles: {},
+        base: fromRev,
+        target: toRev,
+      });
       return sanitizeValue({
         from: fromRev,
         to: toRev,
         summary: diff.summary,
+        changeReportSummary: report.summary,
+        breakingFindings: (report.findings ?? []).filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH').slice(0, 8),
         addedNodes: diff.addedNodes.map(summarizeNode),
         removedNodes: diff.removedNodes.map(summarizeNode),
         changedNodes: diff.changedNodes.map(c => ({
@@ -959,6 +1065,69 @@ const TOOL_SCHEMAS = [
   {
     type: 'function',
     function: {
+      name: 'get_change_report',
+      description: 'Get the unified change intelligence report comparing base (default HEAD) against target (default WORKTREE), including breaking changes, API contracts, affected services and affected tests.',
+      parameters: {
+        type: 'object',
+        properties: { base: { type: 'string' }, target: { type: 'string' } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_breaking_changes',
+      description: 'List CRITICAL, HIGH and MEDIUM breaking change findings between HEAD and WORKTREE.',
+      parameters: {
+        type: 'object',
+        properties: { base: { type: 'string' }, target: { type: 'string' } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_api_contract_diff',
+      description: 'Compare backend API response/route contracts and frontend consumers between HEAD and WORKTREE.',
+      parameters: {
+        type: 'object',
+        properties: { base: { type: 'string' }, target: { type: 'string' } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_affected_tests',
+      description: 'List statically affected test files and runnable commands for current changes or a specific symbol.',
+      parameters: {
+        type: 'object',
+        properties: { symbol: { type: 'string' }, base: { type: 'string' }, target: { type: 'string' } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'explain_finding',
+      description: 'Return full evidence, before/after state, affected consumers, and remediation for a change finding.',
+      parameters: {
+        type: 'object',
+        properties: { findingId: { type: 'string' }, query: { type: 'string' } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_incoming_changes',
+      description: 'Compare the previous indexed Git HEAD commit against the current HEAD commit (recorded across pull/checkout/merge transitions).',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'compare_revisions',
       description: 'Compare two stored graph revisions and summarize architectural changes.',
       parameters: {
@@ -1036,6 +1205,43 @@ function collectFromToolResult(name, result, state) {
   if (Array.isArray(result.changedNodes)) {
     for (const c of result.changedNodes) pushNode(c.node);
   }
+  const collectFinding = (f) => {
+    if (!f || typeof f !== 'object') return;
+    for (const id of f.nodeIds ?? []) {
+      if (typeof id === 'string') state.highlightIds.push(id);
+    }
+    for (const c of f.affectedConsumers ?? []) {
+      if (typeof c.nodeId === 'string') state.highlightIds.push(c.nodeId);
+    }
+    if (!state.highlightPath.length && Array.isArray(f.paths?.[0]) && f.paths[0].length) {
+      state.highlightPath = f.paths[0].slice();
+    }
+  };
+  if (Array.isArray(result.findings)) {
+    for (const f of result.findings) collectFinding(f);
+  }
+  if (result.finding) collectFinding(result.finding);
+  if (Array.isArray(result.affectedNodes)) {
+    for (const n of result.affectedNodes) {
+      pushNode(n);
+      if (typeof n?.id === 'string') state.highlightIds.push(n.id);
+    }
+  }
+  if (Array.isArray(result.affectedTests?.tests)) {
+    for (const t of result.affectedTests.tests) {
+      for (const nid of t.nodeIds ?? []) {
+        if (typeof nid === 'string') state.highlightIds.push(nid);
+      }
+    }
+  }
+  if (Array.isArray(result.tests)) {
+    for (const t of result.tests) {
+      if (t?.id) pushNode(t);
+      for (const nid of t?.nodeIds ?? []) {
+        if (typeof nid === 'string') state.highlightIds.push(nid);
+      }
+    }
+  }
   if (name === 'trace_path' && Array.isArray(result.path) && result.path.length) {
     state.highlightPath = result.path.slice();
     for (const n of result.nodes ?? []) pushNode(n);
@@ -1050,7 +1256,7 @@ function collectFromToolResult(name, result, state) {
   }
 }
 
-function finalizeAssistantPayload({ configured, mode, answer, toolCalls, state, validIds }) {
+function finalizeAssistantPayload({ configured, mode, providerError = undefined, answer, toolCalls, state, validIds }) {
   const verifiedNodes = [...state.nodeMap.values()]
     .filter(n => n && typeof n.id === 'string' && validIds.has(n.id))
     .slice(0, MAX_TOOL_ITEMS);
@@ -1067,6 +1273,7 @@ function finalizeAssistantPayload({ configured, mode, answer, toolCalls, state, 
   return sanitizeValue({
     configured,
     mode,
+    ...(providerError ? { providerError: sanitizeString(String(providerError)) } : {}),
     answer: sanitizeString(String(answer ?? '').trim()),
     toolCalls: toolCalls.slice(0, 20),
     nodes: verifiedNodes,
@@ -1149,6 +1356,77 @@ function runLocalDeterministicPlanner(question, toolsCtx, selectedId) {
     return { answer, toolCalls, state };
   }
 
+  // 2a. Incoming HEAD transition changes (e.g. "What changed after my last Git pull?")
+  if (/\b(?:last\s+(?:git\s+)?pull|incoming\s+(?:changes?|commits?|updates?)|after\s+(?:my\s+)?(?:last\s+)?pull|head\s+transition)\b/i.test(qLower)) {
+    const inc = invoke('get_incoming_changes', {});
+    if (!inc || inc.hasTransition === false || inc.error) {
+      return {
+        answer: inc?.message ?? 'No previous indexed HEAD transition has been recorded yet.',
+        toolCalls,
+        state,
+      };
+    }
+    const prevShort = String(inc.transition?.previousHead ?? inc.base ?? '').slice(0, 7);
+    const currShort = String(inc.transition?.currentHead ?? inc.target ?? '').slice(0, 7);
+    const s = inc.summary ?? {};
+    const topFindings = (inc.findings ?? []).slice(0, 5).map((f) => {
+      const loc = f.location?.file ? ` (${f.location.file}${f.location.line ? ':' + f.location.line : ''})` : '';
+      return `- [${f.severity}] ${f.title}${loc}: ${f.explanation}`;
+    });
+    return {
+      answer: [
+        `Recorded HEAD transition ${prevShort} → ${currShort}: ${s.filesChanged ?? 0} file(s) changed, ${s.symbolsChanged ?? 0} symbol(s) changed, ${s.breakingChanges ?? 0} breaking finding(s).`,
+        ...topFindings,
+      ].filter(Boolean).join('\n'),
+      toolCalls,
+      state,
+    };
+  }
+
+  // 2b. Breaking changes, API contract compatibility, and stale consumers
+  const asksBreaking =
+    /\b(?:what\s+did\s+i\s+(?:just\s+)?break|breaking\s+changes?|api\s+contract|contract\s+diff|backward\s*compat|compatible|incompatib|resolved|stale\s+consumers?|still\s+(?:read|expect|call|use|depend)s?|depend\s+on\s+[a-z0-9_]+|endpoint\s+changed|changed?\s+endpoint|explain\s+(?:this\s+)?finding|resolve\s+(?:this\s+)?incompatib|what\s+should\s+i\s+change|dependency\s+path\s+responsible)\b/i.test(qLower) ||
+    (/\b(?:break|broke|broken)\b/i.test(qLower) && !/\bif\s+i\s+(?:change|edit|modify)\b/i.test(qLower) && !useSelected);
+  if (asksBreaking) {
+    const brk = invoke('get_breaking_changes', {});
+    const testsRes = invoke('get_affected_tests', {});
+    if (brk.error) return { answer: brk.error, toolCalls, state };
+    const findings = brk.findings ?? [];
+    if (!findings.length) {
+      return {
+        answer: 'No breaking API contracts or broken dependency consumers were detected between HEAD and WORKTREE.',
+        toolCalls,
+        state,
+      };
+    }
+    const lines = findings.slice(0, 5).map((f) => {
+      const loc = f.location?.file ? ` (${f.location.file}${f.location.line ? ':' + f.location.line : ''})` : '';
+      const consumers = (f.affectedConsumers ?? []).slice(0, 8).map((c) => {
+        const fileLoc = c.file ? `${c.file}${c.line ? ':' + c.line : ''}` : '';
+        if (c.name && fileLoc && !c.name.includes(c.file)) return `${c.name} (${fileLoc})`;
+        return fileLoc || c.name || '';
+      }).filter(Boolean).join(', ');
+      const fix = f.suggestedRemediation ? ` Fix: ${f.suggestedRemediation}` : '';
+      return `- [${f.severity}] ${f.title}${loc}: ${f.explanation}${consumers ? ` Consumers: ${consumers}.` : ''}${fix}`;
+    });
+    const firstCmd = testsRes?.commands?.[0];
+    const testCmdText = typeof firstCmd === 'string' ? firstCmd : firstCmd?.command;
+    const testLine = testCmdText
+      ? `Suggested tests (${testsRes.totalFiles}): ${testCmdText}`
+      : testsRes?.totalFiles
+        ? `Affected tests (${testsRes.totalFiles}): ${testsRes.tests.slice(0, 3).map((t) => t.file).join(', ')}`
+        : '';
+    return {
+      answer: [
+        `Detected ${brk.breakingChanges} breaking change(s)${brk.potentialBreakages ? ` and ${brk.potentialBreakages} potential compatibility warning(s)` : ''} between ${brk.base} and ${brk.target}:`,
+        ...lines,
+        testLine,
+      ].filter(Boolean).join('\n'),
+      toolCalls,
+      state,
+    };
+  }
+
   // 2. Revision diff / comparison
   if (/\b(diff|compare|revision)\b/i.test(qLower) || (!useSelected && /\b(changes|changed)\b/i.test(qLower))) {
     const diffRes = invoke('compare_revisions', { to: 'WORKTREE' });
@@ -1158,6 +1436,22 @@ function runLocalDeterministicPlanner(question, toolsCtx, selectedId) {
     const s = diffRes.summary;
     const answer = `Comparing ${diffRes.from} -> ${diffRes.to}: +${s.addedNodes}/-${s.removedNodes}/~${s.changedNodes} nodes, +${s.addedEdges}/-${s.removedEdges} edges.`;
     return { answer, toolCalls, state };
+  }
+
+  // 2c. Affected tests for current changes
+  if (/\b(?:which|what)\s+tests?\s+(?:should|to|must|need)\b|\baffected\s+tests?\b|\btests?\s+(?:to|for)\s+(?:run|verify|these|my|recent|current)\b/i.test(qLower)) {
+    const testSel = invoke('get_affected_tests', {});
+    if (!testSel.totalFiles) {
+      return { answer: 'No statically linked tests identified.', toolCalls, state };
+    }
+    const items = (testSel.tests ?? []).slice(0, 6).map((t) => `- ${t.file} [${t.runner}] (${(t.reasons ?? []).join('; ')})`);
+    const cmdList = (testSel.commands ?? []).map((c) => (typeof c === 'string' ? c : c.command)).filter(Boolean);
+    const cmds = cmdList.length ? `\nRun: ${cmdList.join(' && ')}` : '';
+    return {
+      answer: `Identified ${testSel.totalFiles} affected test file(s):\n${items.join('\n')}${cmds}`,
+      toolCalls,
+      state,
+    };
   }
 
   // 3. Impact / blast radius
@@ -1275,7 +1569,14 @@ function sanitizeHistory(rawHistory) {
 }
 
 
-export async function answerQuestion(body, { loadRevision, listRevisions }) {
+export async function answerQuestion(body, {
+  loadRevision,
+  listRevisions,
+  getChangeReport = null,
+  getIncomingReport = null,
+  cachedHeadFiles = null,
+  cachedWorktreeFiles = null,
+} = {}) {
   const question = sanitizeString(String(body?.question ?? '').trim()).slice(0, 2000);
   const revision = String(body?.revision ?? 'WORKTREE');
   if (!question) return { error: 'Missing question' };
@@ -1284,7 +1585,20 @@ export async function answerQuestion(body, { loadRevision, listRevisions }) {
 
   const validIds = new Set((graph.nodes ?? []).map(node => node.id));
   const selectedId = validIds.has(body?.selectedId) ? body.selectedId : null;
-  const toolsCtx = createGraphTools(graph, { loadRevision, listRevisions });
+  const resolvedChangeReport = revision === 'WORKTREE' && typeof getChangeReport === 'function'
+    ? await getChangeReport()
+    : null;
+  const resolvedIncomingReport = typeof getIncomingReport === 'function'
+    ? await getIncomingReport()
+    : null;
+  const toolsCtx = createGraphTools(graph, {
+    loadRevision,
+    listRevisions,
+    cachedChangeReport: resolvedChangeReport,
+    cachedIncomingReport: resolvedIncomingReport,
+    cachedHeadFiles,
+    cachedWorktreeFiles,
+  });
 
   const aiUrl = process.env.WEAVEX_AI_URL;
   const aiModel = process.env.WEAVEX_AI_MODEL;
@@ -1307,19 +1621,40 @@ export async function answerQuestion(body, { loadRevision, listRevisions }) {
     }
     changeResult = toolsCtx.executors.get_change_impact({});
     collectFromToolResult('get_change_impact', changeResult, state);
+    const toolCalls = [toolCallRecord('get_change_impact', {}, changeResult)];
+    let answerText = formatChangeImpact(changeResult);
+    if ((resolvedChangeReport?.summary?.breakingChanges ?? 0) > 0) {
+      const brk = toolsCtx.executors.get_breaking_changes({});
+      collectFromToolResult('get_breaking_changes', brk, state);
+      toolCalls.push(toolCallRecord('get_breaking_changes', {}, brk));
+      const breakingLines = (brk.findings ?? [])
+        .filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH')
+        .slice(0, 4)
+        .map((f) => `- [${f.severity}] ${f.title}: ${f.explanation}`);
+      const cmds = (resolvedChangeReport?.affectedTests?.commands ?? []).map((c) => (typeof c === 'string' ? c : c.command)).filter(Boolean);
+      if (breakingLines.length) {
+        answerText += '\n\nBreaking API / contract risks:\n' + breakingLines.join('\n') +
+          (cmds.length ? `\nSuggested tests: ${cmds[0]}` : '');
+      }
+    }
     firstPlan = {
-      answer: formatChangeImpact(changeResult),
-      toolCalls: [toolCallRecord('get_change_impact', {}, changeResult)],
+      answer: answerText,
+      toolCalls,
       state,
     };
   }
 
-  const localResponse = () => finalizeAssistantPayload({
-    configured: aiConfigured,
-    mode: 'local-search',
-    ...(firstPlan ?? runLocalDeterministicPlanner(question, toolsCtx, selectedId)),
-    validIds,
-  });
+  const localResponse = (providerNotice = '') => {
+    const plan = firstPlan ?? runLocalDeterministicPlanner(question, toolsCtx, selectedId);
+    return finalizeAssistantPayload({
+      configured: aiConfigured,
+      mode: 'local-search',
+      ...(providerNotice ? { providerError: providerNotice } : {}),
+      ...plan,
+      answer: providerNotice ? `[${providerNotice} — falling back to deterministic graph search]\n\n${plan.answer}` : plan.answer,
+      validIds,
+    });
+  };
   if (!aiConfigured || (changeResult && !changeResult.count)) return localResponse();
 
   const headers = { 'content-type': 'application/json' };
@@ -1334,8 +1669,9 @@ export async function answerQuestion(body, { loadRevision, listRevisions }) {
         'Never read or ask for raw source code, and never fabricate symbols, routes, tables, or dependencies.',
         'Describe static impact paths as potential effects. Cite repository-relative files and lines from the tools.',
         'Graph overview: ' + JSON.stringify(sanitizeValue(graph.stats ?? {})),
+        !changeResult ? 'When asked about breakages, failing API contracts, affected consumers, changed endpoints, recent tests to run, or incoming Git transitions, call get_breaking_changes, get_change_report, get_affected_tests, or get_incoming_changes first and cite exact files, lines, endpoints, and paths returned.' : '',
         selectedId ? 'The currently selected graph node ID is ' + JSON.stringify(sanitizeString(selectedId)) + '. Use this ID to resolve references such as "this" or "it".' : '',
-        changeResult ? 'A verified change report and available before/after summaries are already shown. Give just one concrete regression check the developer can run, in a single imperative sentence starting with Verify or Check. Use only names and behavior present in the evidence. Never claim something broke or guess what a consumer expects. No markdown.' : '',
+        changeResult ? 'A verified deterministic change report and affected consumers are already shown. Give just one concrete regression check the developer can run, in a single imperative sentence starting with Verify or Check. Use only names and behavior present in the evidence. Never claim something broke or guess what a consumer expects. No markdown.' : '',
       ].filter(Boolean).join(' '),
     },
     ...sanitizeHistory(body?.history),
@@ -1375,7 +1711,7 @@ export async function answerQuestion(body, { loadRevision, listRevisions }) {
         ...(withTools ? { tools: toolSchemas, tool_choice: 'auto' } : {}),
       }),
     });
-    if (!response.ok) throw new Error('AI provider request failed');
+    if (!response.ok) throw new Error(`AI provider returned HTTP ${response.status}`);
     const data = await response.json();
     return data?.choices?.[0]?.message;
   };
@@ -1427,8 +1763,9 @@ export async function answerQuestion(body, { loadRevision, listRevisions }) {
       const finalMessage = await requestModel(false);
       aiAnswer = typeof finalMessage?.content === 'string' ? finalMessage.content.trim() : '';
     }
-  } catch {
-    return localResponse();
+  } catch (err) {
+    const timedOut = err?.name === 'TimeoutError' || /abort|timed?\s*out/i.test(String(err?.message ?? ''));
+    return localResponse(timedOut ? 'AI provider request timed out' : (err?.message || 'AI provider unavailable'));
   }
 
   if (!grounded || !aiAnswer) return localResponse();
@@ -1490,7 +1827,6 @@ export async function startServer({
   host = '127.0.0.1',
   openBrowser = true,
   enableWatch = true,
-  enableEnrich = false,
   analysisMode = undefined,
   staticDir = EXPLORER_DIST,
 } = {}) {
@@ -1529,12 +1865,91 @@ export async function startServer({
   };
 
   const readHead = createHeadReader(absRoot, store);
-  readHead.remember(initialWorktree);
-  const liveAI = createLiveEnrichment({
-    root: absRoot, store, enabled: enableEnrich,
-    notify: progress => broadcast('enrichment', progress),
-    publish: graph => publishGraph(graph),
-  });
+  let serverClosed = false;
+  let headFilesCache = { revision: null, files: null };
+  let lastChangeReport = null;
+  let changeReportVersion = 0;
+  let changeReportSeq = 0;
+  let pendingChangeReport = null;
+
+  const getHeadFiles = () => {
+    try {
+      const head = headRevision(absRoot);
+      if (!head || head === 'UNBORN') return {};
+      if (headFilesCache.revision === head && headFilesCache.files) return headFilesCache.files;
+      const files = treeFiles(absRoot, head);
+      headFilesCache = { revision: head, files };
+      return files;
+    } catch {
+      return {};
+    }
+  };
+
+  const getWorktreeFilesSafe = () => {
+    try {
+      return readEligibleWorktreeFiles(absRoot);
+    } catch {
+      return {};
+    }
+  };
+
+  const getCommitFilesSafe = (rev) => {
+    if (!rev) return {};
+    if (rev === 'WORKTREE') return getWorktreeFilesSafe();
+    if (rev === 'HEAD') return getHeadFiles();
+    try {
+      return treeFiles(absRoot, rev);
+    } catch {
+      return {};
+    }
+  };
+
+  async function computeHeadWorktreeReport(worktreeGraph) {
+    if (!worktreeGraph) return null;
+    let head = 'UNBORN';
+    try {
+      head = headRevision(absRoot);
+    } catch {
+      head = 'UNBORN';
+    }
+    const beforeGraph = head === 'UNBORN'
+      ? { nodes: [], edges: [], files: {}, unresolved: [], diagnostics: [] }
+      : (await readHead()) ?? { nodes: [], edges: [], files: {}, unresolved: [], diagnostics: [] };
+    const beforeFiles = head === 'UNBORN' ? {} : getHeadFiles();
+    const afterFiles = getWorktreeFilesSafe();
+    const renames = head === 'UNBORN' ? [] : detectGitRenames(absRoot, head, 'WORKTREE');
+    const report = buildChangeReport({
+      beforeGraph,
+      afterGraph: worktreeGraph,
+      beforeFiles,
+      afterFiles,
+      base: head === 'UNBORN' ? 'UNBORN' : 'HEAD',
+      target: 'WORKTREE',
+      renames,
+    });
+    return {
+      ...report,
+      _headRev: head,
+      _worktreeKey: worktreeGraph.worktreeKey ?? null,
+    };
+  }
+
+  function refreshChangeReport(worktreeGraph) {
+    if (!worktreeGraph) return Promise.resolve(null);
+    const seq = ++changeReportSeq;
+    const expectedKey = worktreeGraph.worktreeKey ?? null;
+    pendingChangeReport = computeHeadWorktreeReport(worktreeGraph).then((report) => {
+      if (seq === changeReportSeq && report && (!lastCompleteGraph || (lastCompleteGraph.worktreeKey ?? null) === expectedKey)) {
+        lastChangeReport = report;
+      }
+      return seq === changeReportSeq ? report : lastChangeReport;
+    });
+    return pendingChangeReport;
+  }
+
+  if (initialWorktree) {
+    refreshChangeReport(initialWorktree).catch(() => {});
+  }
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -1542,23 +1957,6 @@ export async function startServer({
       const pathname = reqUrl.pathname;
 
       // API routes
-      if (pathname === '/api/enrichment') {
-        if (req.method === 'GET') return sendJson(res, 200, liveAI.status());
-        if (req.method !== 'POST') return sendJson(res, 405, { error: 'Use GET or POST' });
-        if (!liveAI.status().enabled) return sendJson(res, 403, { error: 'Start weavex serve --enrich to enable analysis.' });
-        if (!req.headers['content-type']?.startsWith('application/json') ||
-            (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host)) {
-          return sendJson(res, 403, { error: 'Expected a local JSON request' });
-        }
-        let body;
-        try { body = await readJsonBody(req); } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
-        if (!body?.id || !lastCompleteGraph?.nodes.some(node => node.id === body.id && node.type !== 'file')) {
-          return sendJson(res, 400, { error: 'Choose an indexed symbol in the working tree.' });
-        }
-        if (!liveAI.request(body.id)) return sendJson(res, 409, { error: 'Analysis busy. Try again in a moment.' });
-        return sendJson(res, 202, liveAI.status());
-      }
-
       if (pathname === '/api/health') {
         const revisions = store.listMeta ? store.listMeta() : store.list().map(r => ({ revision: r }));
         sendJson(res, 200, {
@@ -1579,8 +1977,150 @@ export async function startServer({
       }
 
       if (pathname === '/api/revisions') {
-        const revisions = store.listMeta ? store.listMeta() : store.list().map(r => ({ revision: r }));
+        const raw = store.listMeta ? store.listMeta() : store.list().map(r => ({ revision: r }));
+        const commitShas = raw.map(r => r.revision).filter(r => r && r !== 'WORKTREE');
+        const commitMeta = readCommitMetadata(absRoot, commitShas);
+        const revisions = raw.map((r) => {
+          if (r.revision === 'WORKTREE') return r;
+          const meta = commitMeta[r.revision];
+          return meta ? { ...r, ...meta } : r;
+        });
         sendJson(res, 200, { revisions });
+        return;
+      }
+
+      if (pathname === '/api/changes') {
+        const incomingParam = reqUrl.searchParams.get('incoming') === '1' || reqUrl.searchParams.get('incoming') === 'true';
+        if (incomingParam) {
+          const transition = store.getMeta?.('last_head_transition') ?? null;
+          if (!transition?.previousHead || !transition?.currentHead) {
+            sendJson(res, 200, { version: 1, hasTransition: false, transition: null });
+            return;
+          }
+          try {
+            const rep = await analyzeChangeReport({
+              root: absRoot,
+              store,
+              base: transition.previousHead,
+              target: transition.currentHead,
+              analysisMode,
+            });
+            rep.transition = transition;
+            sendJson(res, 200, sanitizeValue(rep));
+          } catch (err) {
+            sendJson(res, 404, { error: err.message });
+          }
+          return;
+        }
+        const baseParam = reqUrl.searchParams.get('base') || 'HEAD';
+        const targetParam = reqUrl.searchParams.get('target') || 'WORKTREE';
+        if (targetParam === 'INDEX') {
+          try {
+            const report = await analyzeChangeReport({
+              root: absRoot,
+              store,
+              base: baseParam,
+              target: 'INDEX',
+              analysisMode,
+            });
+            sendJson(res, 200, sanitizeValue(report));
+          } catch (err) {
+            sendJson(res, 400, { error: err.message });
+          }
+          return;
+        }
+        if (baseParam === 'HEAD' && targetParam === 'WORKTREE') {
+          const current = lastCompleteGraph ?? loadRevision('WORKTREE');
+          if (!current) {
+            sendJson(res, 404, { error: 'No WORKTREE graph found' });
+            return;
+          }
+          let headNow = 'UNBORN';
+          try { headNow = headRevision(absRoot); } catch {}
+          const matchesCache = Boolean(
+            lastChangeReport &&
+            lastChangeReport._headRev === headNow &&
+            lastChangeReport._worktreeKey === (current.worktreeKey ?? null),
+          );
+          const report = matchesCache ? lastChangeReport : (await refreshChangeReport(current));
+          const { _worktreeKey, _headRev, ...publicReport } = report ?? {};
+          sendJson(res, 200, sanitizeValue(publicReport));
+          return;
+        }
+        const before = baseParam === 'HEAD' ? await readHead() : loadRevision(baseParam);
+        const after = targetParam === 'WORKTREE'
+          ? (lastCompleteGraph ?? loadRevision('WORKTREE'))
+          : loadRevision(targetParam);
+        if (before && after) {
+          const beforeFiles = getCommitFilesSafe(baseParam);
+          const afterFiles = getCommitFilesSafe(targetParam);
+          const renames = detectGitRenames(
+            absRoot,
+            baseParam === 'HEAD' ? headRevision(absRoot) : baseParam,
+            targetParam,
+          );
+          const report = buildChangeReport({
+            beforeGraph: before,
+            afterGraph: after,
+            beforeFiles,
+            afterFiles,
+            base: baseParam,
+            target: targetParam,
+            renames,
+          });
+          sendJson(res, 200, sanitizeValue(report));
+          return;
+        }
+        try {
+          const report = await analyzeChangeReport({
+            root: absRoot,
+            store,
+            base: baseParam,
+            target: targetParam,
+            analysisMode,
+          });
+          sendJson(res, 200, sanitizeValue(report));
+        } catch (err) {
+          sendJson(res, 404, { error: err.message });
+        }
+        return;
+      }
+
+      if (pathname === '/api/tests/affected') {
+        const baseParam = reqUrl.searchParams.get('base') || 'HEAD';
+        const targetParam = reqUrl.searchParams.get('target') || 'WORKTREE';
+        const symbolParam = reqUrl.searchParams.get('symbol')?.trim() || '';
+        const current = lastCompleteGraph ?? loadRevision('WORKTREE');
+        if (symbolParam && current) {
+          const sel = selectAffectedTests({
+            beforeGraph: baseParam === 'HEAD' ? await readHead() : loadRevision(baseParam),
+            afterGraph: current,
+            changedNodeIds: [symbolParam],
+            changedFiles: [],
+            files: getWorktreeFilesSafe(),
+          });
+          sendJson(res, 200, sanitizeValue({ base: baseParam, target: targetParam, symbol: symbolParam, ...sel }));
+          return;
+        }
+        if (baseParam === 'HEAD' && targetParam === 'WORKTREE' && current) {
+          const report = (lastChangeReport && lastChangeReport._worktreeKey === (current.worktreeKey ?? null))
+            ? lastChangeReport
+            : (await refreshChangeReport(current));
+          sendJson(res, 200, sanitizeValue({ base: report?.base ?? 'HEAD', target: 'WORKTREE', ...(report?.affectedTests ?? {}) }));
+          return;
+        }
+        try {
+          const report = await analyzeChangeReport({
+            root: absRoot,
+            store,
+            base: baseParam,
+            target: targetParam,
+            analysisMode,
+          });
+          sendJson(res, 200, sanitizeValue({ base: report.base, target: report.target, ...(report.affectedTests ?? {}) }));
+        } catch (err) {
+          sendJson(res, 404, { error: err.message });
+        }
         return;
       }
 
@@ -1733,6 +2273,40 @@ export async function startServer({
         const result = await answerQuestion(body, {
           loadRevision: rev => rev === 'HEAD' ? headGraph : loadRevision(rev),
           listRevisions,
+          cachedHeadFiles: revision === 'WORKTREE' ? getHeadFiles() : null,
+          cachedWorktreeFiles: revision === 'WORKTREE' ? getWorktreeFilesSafe() : null,
+          getChangeReport: async () => {
+            if (revision !== 'WORKTREE') return null;
+            const current = lastCompleteGraph ?? loadRevision('WORKTREE');
+            if (!current) return null;
+            let headNow = 'UNBORN';
+            try { headNow = headRevision(absRoot); } catch {}
+            if (lastChangeReport && lastChangeReport._headRev === headNow && lastChangeReport._worktreeKey === (current.worktreeKey ?? null)) {
+              const { _worktreeKey, _headRev, ...cleanReport } = lastChangeReport;
+              return cleanReport;
+            }
+            const report = await refreshChangeReport(current);
+            if (!report) return null;
+            const { _worktreeKey, _headRev, ...cleanReport } = report;
+            return cleanReport;
+          },
+          getIncomingReport: async () => {
+            const transition = store.getMeta?.('last_head_transition') ?? null;
+            if (!transition?.previousHead || !transition?.currentHead) return null;
+            try {
+              const rep = await analyzeChangeReport({
+                root: absRoot,
+                store,
+                base: transition.previousHead,
+                target: transition.currentHead,
+                analysisMode,
+              });
+              rep.transition = transition;
+              return rep;
+            } catch {
+              return null;
+            }
+          },
         });
         sendJson(res, result.error === 'Missing question' ? 400 : result.error ? 404 : 200, result);
         return;
@@ -1745,7 +2319,8 @@ export async function startServer({
           connection: 'keep-alive',
           'x-accel-buffering': 'no',
         });
-        res.write(`event: connected\ndata: ${JSON.stringify({ root: absRoot, version: graphVersion, sync: syncStatus })}\n\n`);
+        const cleanReport = lastChangeReport ? (({ _worktreeKey, _headRev, ...r }) => r)(lastChangeReport) : null;
+        res.write(`event: connected\ndata: ${JSON.stringify({ root: absRoot, version: graphVersion, sync: syncStatus, reportVersion: changeReportVersion, changeReport: cleanReport })}\n\n`);
         clients.add(res);
         res.once('close', () => clients.delete(res));
         return;
@@ -1802,10 +2377,6 @@ export async function startServer({
   function publishGraph(graph) {
     const phase = graph?.phase ?? 'complete';
     const updatedAt = new Date().toISOString();
-    if (phase === 'complete') {
-      readHead.remember(graph);
-      liveAI.refresh(graph, lastCompleteGraph?.nodes);
-    }
 
     if (phase === 'structural') {
       syncStatus = {
@@ -1872,6 +2443,19 @@ export async function startServer({
         nodeCount: syncStatus.nodeCount,
         edgeCount: syncStatus.edgeCount,
       });
+      const initKey = graph?.worktreeKey ?? null;
+      refreshChangeReport(snapshotGraph(graph)).then((report) => {
+        if (!report || serverClosed) return;
+        if ((lastCompleteGraph?.worktreeKey ?? null) !== initKey) return;
+        changeReportVersion += 1;
+        const { _worktreeKey, _headRev, ...publicReport } = report;
+        broadcast('change-report', {
+          revision: 'WORKTREE',
+          version: graphVersion,
+          reportVersion: changeReportVersion,
+          report: sanitizeValue(publicReport),
+        });
+      }).catch(() => {});
       return;
     }
 
@@ -1893,6 +2477,24 @@ export async function startServer({
       graph.worktreeKey !== lastCompleteGraph.worktreeKey,
     );
 
+    const triggerChangeReportBroadcast = () => {
+      const publishedGraphVersion = graphVersion;
+      const publishedKey = graph?.worktreeKey ?? null;
+      refreshChangeReport(snapshotGraph(graph)).then((report) => {
+        if (!report || serverClosed) return;
+        if ((lastCompleteGraph?.worktreeKey ?? null) !== publishedKey) return;
+        if (publishedKey && report._worktreeKey && report._worktreeKey !== publishedKey) return;
+        changeReportVersion += 1;
+        const { _worktreeKey, _headRev, ...publicReport } = report;
+        broadcast('change-report', {
+          revision: 'WORKTREE',
+          version: publishedGraphVersion,
+          reportVersion: changeReportVersion,
+          report: sanitizeValue(publicReport),
+        });
+      }).catch(() => {});
+    };
+
     if (!hasStructuralDelta && !keyChanged) {
       syncStatus = {
         state: 'synced',
@@ -1911,6 +2513,7 @@ export async function startServer({
         nodeCount: syncStatus.nodeCount,
         edgeCount: syncStatus.edgeCount,
       });
+      triggerChangeReportBroadcast();
       return;
     }
 
@@ -1943,13 +2546,14 @@ export async function startServer({
       nodeCount: syncStatus.nodeCount,
       edgeCount: syncStatus.edgeCount,
     });
+    triggerChangeReportBroadcast();
   }
 
-  // The watcher always publishes static analysis first. AI works on a disposable copy.
+  // The watcher runs static/semantic structural analysis with zero automatic inference.
   let stopWatcher;
   if (enableWatch) {
     try {
-      const analyzeWorktree = createWorktreeAnalyzer({ store, enableEnrich: false, analysisMode });
+      const analyzeWorktree = createWorktreeAnalyzer({ store, analysisMode });
       stopWatcher = await watch(absRoot, store, analyzeWorktree, publishGraph);
     } catch (err) {
       syncStatus = { ...syncStatus, state: 'error', message: err.message, updatedAt: new Date().toISOString() };
@@ -1957,14 +2561,12 @@ export async function startServer({
     }
   }
 
-  if (!enableWatch && initialWorktree) liveAI.refresh(initialWorktree);
-
   return {
     url,
     port: actualPort,
     host,
     async close() {
-      liveAI.close();
+      serverClosed = true;
       for (const res of clients) {
         try { res.end(); } catch {}
       }

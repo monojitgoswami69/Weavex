@@ -764,7 +764,7 @@ function buildView(req: ViewRequest): ViewResult {
 
       const order = relationshipOrder(M, leafLinks, leafPri);
       const orderedViewIndices = Array.from(order, (k) => idxs[k]);
-      const spacing = M > 1500 ? 11 : M > 250 ? 14 : 18;
+      const spacing = M > 1500 ? 11 : M > 250 ? 14 : V <= 900 ? 30 : 18;
       const spiral = spiralPositions(orderedViewIndices, spacing, (vIdx) => hash01(viewNodesList[vIdx].id));
       secNodeLocalOffsets[sIdx] = spiral;
 
@@ -827,6 +827,21 @@ function buildView(req: ViewRequest): ViewResult {
         },
       )
     : [];
+
+  // Orient the long axis of the first service layout to the canvas.
+  // Never rotate a live graph when files change or the viewport resizes.
+  if (R > 1 && !existingRegDisks.some(Boolean)) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const d of regDisks) {
+      minX = Math.min(minX, d.x - d.r);
+      minY = Math.min(minY, d.y - d.r);
+      maxX = Math.max(maxX, d.x + d.r);
+      maxY = Math.max(maxY, d.y + d.r);
+    }
+    if ((maxX - minX > maxY - minY) !== req.landscape) {
+      for (const d of regDisks) [d.x, d.y] = [d.y, d.x];
+    }
+  }
 
   for (let rIdx = 0; rIdx < R; rIdx++) {
     regionCenters.set(regionList[rIdx], regDisks[rIdx]);
@@ -940,10 +955,9 @@ function buildView(req: ViewRequest): ViewResult {
     const rMaxX = field.nx > 0 ? rc.x + field.x0 + field.nx * field.cell : rc.x + pad;
     const rMaxY = field.ny > 0 ? rc.y + field.y0 + field.ny * field.cell : rc.y + pad;
 
-    minX = Math.min(minX, rMinX);
-    minY = Math.min(minY, rMinY);
-    maxX = Math.max(maxX, rMaxX);
-    maxY = Math.max(maxY, rMaxY);
+    // Fit the visible nodes, not the invisible padding of the glow field.
+    // Keep space above service groups for their captions.
+    if (app && visibleInRegion) minY = Math.min(minY, rMinY);
 
     const kind: RegionKind = app
       ? 'service'

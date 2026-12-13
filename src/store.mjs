@@ -35,6 +35,11 @@ function createSchema(db) {
       stats_json TEXT,
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS weavex_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
   `);
 }
 
@@ -44,7 +49,7 @@ export function initStore(root) {
   const storeDirectory = join(resolve(root), STORE_DIRECTORY);
   mkdirSync(storeDirectory, { recursive: true });
   try {
-    writeFileSync(join(storeDirectory, '.gitignore'), '*\n!.gitignore\n', { flag: 'wx' });
+    writeFileSync(join(storeDirectory, '.gitignore'), '*\n', { flag: 'wx' });
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
   }
@@ -117,25 +122,6 @@ export function openStore(root) {
           try {
             const parsed = JSON.parse(existingRow.graph_json);
             if (parsed.phase === 'complete') return revision;
-          } catch {}
-        }
-      }
-      // Preserve valid summaries if a competing writer had enriched the same file hashes.
-      if (revision === 'WORKTREE' && Array.isArray(graph?.nodes) && !graph.nodes.some(n => n.summary)) {
-        const existingRow = db.prepare('SELECT graph_json FROM snapshots WHERE revision = ?').get(revision);
-        if (existingRow) {
-          try {
-            const existing = JSON.parse(existingRow.graph_json);
-            if (existing.worktreeKey && existing.worktreeKey === graph.worktreeKey && existing.nodes?.some(n => n.summary)) {
-              const byId = new Map(existing.nodes.filter(n => n.summary).map(n => [n.id, n]));
-              for (const n of graph.nodes) {
-                const prev = byId.get(n.id);
-                if (prev) {
-                  n.summary = prev.summary;
-                  n.summaryDigest = prev.summaryDigest;
-                }
-              }
-            }
           } catch {}
         }
       }
@@ -217,6 +203,26 @@ export function openStore(root) {
         schemaVersion: row.schema_version ?? 1,
         stats: row.stats_json ? JSON.parse(row.stats_json) : null,
       }));
+    },
+
+    getMeta(key) {
+      ensureOpen();
+      if (typeof key !== 'string' || !key) return null;
+      const row = db.prepare('SELECT value FROM weavex_meta WHERE key = ?').get(key);
+      if (!row) return null;
+      try { return JSON.parse(row.value); } catch { return null; }
+    },
+
+    setMeta(key, value) {
+      ensureOpen();
+      if (typeof key !== 'string' || !key) throw new TypeError('meta key must be non-empty');
+      db.prepare(`
+        INSERT INTO weavex_meta (key, value)
+        VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          value = excluded.value,
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      `).run(key, JSON.stringify(value));
     },
 
     close() {

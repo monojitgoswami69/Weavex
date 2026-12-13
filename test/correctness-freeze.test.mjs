@@ -49,13 +49,13 @@ test('Issue 1 CLI: runtime capability changes invalidate cached WORKTREE snapsho
     const { stdout: s1 } = await execFileAsync(process.execPath, [CLI_PATH, 'status', dir], { env: noPyEnv });
     assert.match(s1, /python=unavailable/);
 
-    // Seed an AI summary to confirm compatible summary retention on capability upgrade
+    // Seed legacy obsolete enrichment fields to confirm compatibility + automatic stripping on reload/sync
     store = openStore(dir);
     const snap1 = store.load('WORKTREE');
     const helloNode = snap1.nodes.find((n) => n.id === 'function:main.py:hello');
     assert.ok(helloNode);
-    helloNode.summary = 'Returns 1.';
-    helloNode.summaryDigest = 'keep-me';
+    helloNode.summary = 'Legacy summary.';
+    helloNode.summaryDigest = 'legacy-digest';
     store.save('WORKTREE', snap1);
     store.close();
     store = undefined;
@@ -78,7 +78,9 @@ test('Issue 1 CLI: runtime capability changes invalidate cached WORKTREE snapsho
 
     store = openStore(dir);
     const snap2 = store.load('WORKTREE');
-    assert.equal(snap2.nodes.find((n) => n.id === 'function:main.py:hello')?.summary, 'Returns 1.');
+    const helloAfter = snap2.nodes.find((n) => n.id === 'function:main.py:hello');
+    assert.ok(helloAfter);
+    assert.equal(helloAfter.summary, undefined);
     store.close();
     store = undefined;
 

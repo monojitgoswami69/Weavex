@@ -80,6 +80,7 @@ export interface ViewRequest {
   selected: string | null;
   impact: ImpactInput | null;
   /** Discard remembered positions and lay everything out again. */
+  landscape?: boolean;
   resetLayout?: boolean;
 }
 

@@ -1,17 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Search, Sun, Moon, PanelLeft, PanelRight, Maximize2, ZoomIn, ZoomOut,
-  RotateCcw, Focus, Zap, GitCompare, MessageSquare, X, Send, Layers,
+  Search, Sun, Moon, Map as MapIcon, PanelRight, Bot, ChevronDown, Network, Cloud, Maximize2, ZoomIn, ZoomOut,
+  RotateCcw, Focus, Zap, GitCompare, X, Send, Layers,
   Eye, EyeOff, Crosshair, Filter, Palette, ChevronRight, Sparkles, LoaderCircle,
+  AlertTriangle, History, Play, Pause, ChevronLeft, FlaskConical, CheckCircle2,
 } from 'lucide-react';
 import GraphView, { type ExplorerWorkerApi, type GraphStatsPayload } from './GraphView';
 import { GROUP_COLORS, groupForNode, impactStyle, serviceColors } from './palette';
 import { appRoleLabel, appTechLabel } from './services';
 import type { MembersResponse, RegionView, ServiceDetailResponse, ServiceInfo } from './protocol';
 import type {
-  AssistantResponse, ColorMode, DiffResponse, GraphDeltaPayload, GraphResponse,
+  AssistantResponse, ChangeFinding, ChangeReport, ColorMode, DiffResponse, GraphDeltaPayload, GraphResponse,
   ImpactResult, ImpactScope, LodLevel, NodeContext, NodeDetailResponse, WeavexEdge, WeavexNode,
-  RevisionMeta, ThemeMode, EnrichmentStatus,
+  RevisionMeta, ThemeMode,
 } from './types';
 
 function applyGraphDelta(prev: GraphResponse, delta: GraphDeltaPayload): GraphResponse {
@@ -39,7 +40,7 @@ function applyGraphDelta(prev: GraphResponse, delta: GraphDeltaPayload): GraphRe
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() =>
-    (localStorage.getItem('weavex-theme') as ThemeMode) || 'dark');
+    (localStorage.getItem('weavex-theme') as ThemeMode) || 'light');
   const [graph, setGraph] = useState<GraphResponse | null>(null);
   const [deltaSignal, setDeltaSignal] = useState(0);
   const [lastDelta, setLastDelta] = useState<GraphDeltaPayload | null>(null);
@@ -47,6 +48,12 @@ export default function App() {
   const [activeRevision, setActiveRevision] = useState('WORKTREE');
   const [compareRevision, setCompareRevision] = useState<string>('');
   const [diff, setDiff] = useState<DiffResponse | null>(null);
+  const [changeReport, setChangeReport] = useState<ChangeReport | null>(null);
+  const [radarOpen, setRadarOpen] = useState(true);
+  const [radarTestsOpen, setRadarTestsOpen] = useState(false);
+  const [radarDismissedKey, setRadarDismissedKey] = useState<string | null>(null);
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [timelinePlaying, setTimelinePlaying] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [syncState, setSyncState] = useState<'connected' | 'updating' | 'offline'>('offline');
@@ -66,8 +73,8 @@ export default function App() {
     () => new Set(Object.keys(GROUP_COLORS)));
   const [enabledEdgeLabels, setEnabledEdgeLabels] = useState<Set<string> | null>(null);
 
-  const [leftOpen, setLeftOpen] = useState(true);
-  const [rightOpen, setRightOpen] = useState(true);
+  const [leftOpen, setLeftOpen] = useState(false);
+  const [rightOpen, setRightOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -101,17 +108,14 @@ export default function App() {
   }>>([]);
   const [chatLoading, setChatLoading] = useState(false);
   const [chatMode, setChatMode] = useState<string | null>(null);
+  const [aiConfigured, setAiConfigured] = useState(false);
   const chatAbortRef = useRef<AbortController | null>(null);
-  const [enrichment, setEnrichment] = useState<EnrichmentStatus | null>(null);
-  const [enrichmentBusy, setEnrichmentBusy] = useState(false);
-  const [enrichmentError, setEnrichmentError] = useState('');
   const messagesRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const box = messagesRef.current;
     if (box) box.scrollTop = box.lastElementChild instanceof HTMLElement
       ? box.lastElementChild.offsetTop - box.offsetTop : box.scrollHeight;
   }, [chatMessages, chatLoading]);
-  useEffect(() => { setEnrichmentError(''); }, [selectedId]);
 
   const graphRef = useRef<GraphResponse | null>(null);
   const activeRevisionRef = useRef(activeRevision);
@@ -151,7 +155,7 @@ export default function App() {
       if (!autoDefaultsPicked.current) {
         const appCount = data.nodes.filter(n => n.type === 'application').length;
         setColorMode(appCount > 1 ? 'service' : 'type');
-        setLod(data.nodes.length > 15000 ? 'overview' : data.nodes.length > 2500 ? 'architecture' : 'architecture');
+        setLod(data.nodes.length > 15000 ? 'overview' : data.nodes.length > 900 ? 'architecture' : 'all');
         autoDefaultsPicked.current = true;
       }
     } catch (e) {
@@ -179,17 +183,13 @@ export default function App() {
   // Live SSE synchronization with versioned incremental graph deltas
   useEffect(() => {
     const es = new EventSource('/api/events');
-    es.addEventListener('enrichment', (ev) => {
-      try {
-        const payload = JSON.parse((ev as MessageEvent).data) as EnrichmentStatus;
-        setEnrichment(payload);
-        // Summary changes arrive in the normal versioned graph delta.
-      } catch {}
-    });
     es.addEventListener('connected', async (ev) => {
       setSyncState('connected');
       try {
         const payload = JSON.parse((ev as MessageEvent).data);
+        if (payload.changeReport && activeRevisionRef.current === 'WORKTREE') {
+          setChangeReport(payload.changeReport as ChangeReport);
+        }
         const cur = graphRef.current;
         if (activeRevisionRef.current !== 'WORKTREE' || cur?.revision !== 'WORKTREE') return;
         if (payload.version < (cur.version ?? 0)) {
@@ -246,27 +246,36 @@ export default function App() {
       } catch {}
     });
 
+    es.addEventListener('change-report', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data);
+        if (activeRevisionRef.current !== 'WORKTREE') return;
+        const rep = payload?.report as ChangeReport | undefined;
+        if (!rep) return;
+        setChangeReport(rep);
+        const empty = (rep.summary?.filesChanged ?? 0) === 0 && (rep.summary?.symbolsChanged ?? 0) === 0 && (rep.findings?.length ?? 0) === 0;
+        if (empty) {
+          setRadarDismissedKey(null);
+          setRadarTestsOpen(false);
+        } else {
+          setRadarOpen(true);
+        }
+      } catch {}
+    });
+
     es.onerror = () => setSyncState('offline');
     return () => es.close();
   }, []);
 
-  // Enrichment state is available over HTTP as well as the live event stream.
   useEffect(() => {
     let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      try {
-        const r = await fetch('/api/enrichment');
-        if (r.ok) {
-          const payload: EnrichmentStatus = await r.json();
-          if (!alive) return;
-          setEnrichment(payload);
-          if (payload.status === 'running') timer = setTimeout(poll, 1800);
-        }
-      } catch { if (alive) timer = setTimeout(poll, 4000); }
-    };
-    void poll();
-    return () => { alive = false; if (timer) clearTimeout(timer); };
+    fetch('/api/health')
+      .then(r => (r.ok ? r.json() : null))
+      .then((h) => {
+        if (alive && h && typeof h.aiConfigured === 'boolean') setAiConfigured(h.aiConfigured);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
   }, []);
 
   // Load selected node detail and refresh automatically on live sync (`graph?.version`)
@@ -277,7 +286,6 @@ export default function App() {
       setImpactResults(null);
       return;
     }
-    setRightOpen(true);
     setSelectedEdge(null);
     setEdgeMembers(null);
     if (selectedId.startsWith('sec:') || selectedId.startsWith('agg:') || selectedId.startsWith('hub:')) {
@@ -325,13 +333,53 @@ export default function App() {
   useEffect(() => {
     if (!compareRevision || compareRevision === activeRevision) {
       setDiff(null);
+    } else {
+      fetch(`/api/diff?from=${encodeURIComponent(compareRevision)}&to=${encodeURIComponent(activeRevision)}&limit=5000`)
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => setDiff(data))
+        .catch(() => setDiff(null));
+    }
+    const baseRev = compareRevision && compareRevision !== activeRevision ? compareRevision : (activeRevision === 'WORKTREE' ? 'HEAD' : '');
+    if (!baseRev) {
+      setChangeReport(null);
       return;
     }
-    fetch(`/api/diff?from=${encodeURIComponent(compareRevision)}&to=${encodeURIComponent(activeRevision)}&limit=5000`)
+    fetch(`/api/changes?base=${encodeURIComponent(baseRev)}&target=${encodeURIComponent(activeRevision)}`)
       .then(r => (r.ok ? r.json() : null))
-      .then(data => setDiff(data))
-      .catch(() => setDiff(null));
-  }, [compareRevision, activeRevision]);
+      .then((data: ChangeReport | null) => {
+        setChangeReport(data);
+        if (data && ((data.summary?.filesChanged ?? 0) === 0 && (data.summary?.symbolsChanged ?? 0) === 0 && (data.findings?.length ?? 0) === 0)) {
+          setRadarDismissedKey(null);
+          setRadarTestsOpen(false);
+        }
+      })
+      .catch(() => {});
+  }, [compareRevision, activeRevision, graph?.version]);
+
+  const timelineRevisions = useMemo(() => {
+    const commits = revisions
+      .filter(r => r.revision !== 'WORKTREE')
+      .slice()
+      .sort((a, b) => String(a.timestamp ?? a.createdAt ?? '').localeCompare(String(b.timestamp ?? b.createdAt ?? '')));
+    const wt = revisions.find(r => r.revision === 'WORKTREE');
+    return wt ? [...commits, wt] : commits;
+  }, [revisions]);
+
+  useEffect(() => {
+    if (!timelinePlaying || timelineRevisions.length < 2) return;
+    const timer = window.setInterval(() => {
+      setActiveRevision((curr) => {
+        const idx = timelineRevisions.findIndex(r => r.revision === curr);
+        const nextIdx = idx < 0 ? 0 : idx + 1;
+        if (nextIdx >= timelineRevisions.length) {
+          setTimelinePlaying(false);
+          return 'WORKTREE';
+        }
+        return timelineRevisions[nextIdx].revision;
+      });
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [timelinePlaying, timelineRevisions]);
 
   const nodeNameById = useMemo(() => {
     const m = new Map<string, string>();
@@ -400,9 +448,13 @@ export default function App() {
     });
   };
 
-  const jumpToNode = (id: string) => {
+  const jumpToNode = (id: string, inspect = true) => {
     setSelectedEdge(null);
     setSelectedId(id);
+    if (inspect) {
+      setRightOpen(true);
+      setAssistantOpen(false);
+    }
     setSearchFocused(false);
     const targetNode = graph?.nodes.find(n => n.id === id);
     const needsSymbols = targetNode && ['function', 'class', 'method', 'interface', 'enum', 'hook', 'validation_schema', 'test_case', 'cache_key'].includes(targetNode.type);
@@ -437,10 +489,10 @@ export default function App() {
     setHiddenServices([]);
   };
 
-  const sendChat = async () => {
-    const q = chatInput.trim();
+  const sendChat = async (customQuestion?: string) => {
+    const q = (customQuestion ?? chatInput).trim();
     if (!q || chatLoading) return;
-    setChatInput('');
+    if (!customQuestion) setChatInput('');
     setHighlightIds([]);
     setHighlightPath([]);
     const historyTurns = chatMessages.slice(-6).map(m => ({ role: m.role, content: m.text }));
@@ -471,7 +523,7 @@ export default function App() {
         setImpactResults(null);
         setSelectedId(data.focusNodeId && validIds.has(data.focusNodeId) ? data.focusNodeId : path[0]);
         graphApiRef.current?.fitPath(path);
-      } else if (data.focusNodeId && validIds.has(data.focusNodeId)) jumpToNode(data.focusNodeId);
+      } else if (data.focusNodeId && validIds.has(data.focusNodeId)) jumpToNode(data.focusNodeId, false);
       setChatMessages(m => [...m, {
         role: 'assistant',
         text: data.answer ?? data.error ?? 'No response.',
@@ -493,20 +545,74 @@ export default function App() {
     }
   };
 
+  const radarSummaryKey = useMemo(() => {
+    if (!changeReport) return '';
+    return `${changeReport.base}:${changeReport.target}:${changeReport.summary.filesChanged}:${changeReport.summary.symbolsChanged}:${changeReport.summary.breakingChanges}:${changeReport.findings.map(f => f.id).join(',')}`;
+  }, [changeReport]);
+
+  const hasRadarChanges = Boolean(
+    changeReport && (
+      (changeReport.summary?.filesChanged ?? 0) > 0 ||
+      (changeReport.summary?.symbolsChanged ?? 0) > 0 ||
+      (changeReport.findings?.length ?? 0) > 0
+    ),
+  );
+
+  const viewFindingImpact = (finding: ChangeFinding) => {
+    const validIds = new Set(graph?.nodes.map(n => n.id) ?? []);
+    const consumerIds = (finding.affectedConsumers ?? []).map(c => c.nodeId).filter((id): id is string => Boolean(id && validIds.has(id)));
+    const sourceIds = (finding.nodeIds ?? []).filter(id => validIds.has(id));
+    const allIds = [...new Set([...sourceIds, ...consumerIds])];
+    const path = (finding.paths?.[0] ?? []).filter(id => validIds.has(id));
+    setLod('symbols');
+    setFocusMode(false);
+    setImpactResults(null);
+    setHighlightIds(allIds);
+    setHighlightPath(path);
+    const targetId = consumerIds[0] ?? sourceIds[0] ?? path[0] ?? null;
+    if (targetId) {
+      setSelectedId(targetId);
+      setAssistantOpen(false);
+      setRightOpen(true);
+    }
+    setTimeout(() => {
+      if (allIds.length >= 2) graphApiRef.current?.fitPath(allIds);
+      else if (path.length >= 2) graphApiRef.current?.fitPath(path);
+      else if (targetId) graphApiRef.current?.focusNode(targetId);
+    }, 140);
+  };
+
+  const explainFindingWithAI = (finding?: ChangeFinding) => {
+    setAssistantOpen(true);
+    setRightOpen(false);
+    const prompt = finding
+      ? `What did I just break with ${finding.title}? Which consumers and tests are affected?`
+      : 'What did I just break?';
+    void sendChat(prompt);
+  };
+
+  const toggleSuggestedTestsOverlay = () => {
+    const next = !radarTestsOpen;
+    setRadarTestsOpen(next);
+    if (next && changeReport?.affectedTests?.tests?.length) {
+      const validIds = new Set(graph?.nodes.map(n => n.id) ?? []);
+      const testNodeIds = changeReport.affectedTests.tests
+        .flatMap(t => t.nodeIds ?? [])
+        .filter(id => validIds.has(id));
+      if (testNodeIds.length) {
+        setLod('symbols');
+        setHighlightIds([...new Set(testNodeIds)]);
+      }
+    }
+  };
+
   const cancelChat = () => { chatAbortRef.current?.abort(); chatAbortRef.current = null; setChatLoading(false); };
 
-  const requestEnrichment = async () => {
-    if (!selectedId || activeRevision !== 'WORKTREE' || !enrichment?.enabled || enrichmentBusy) return;
-    setEnrichmentBusy(true);
-    setEnrichmentError('');
-    try {
-      const resp = await fetch('/api/enrichment', {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: selectedId }),
-      });
-      const status = await resp.json();
-      if (!resp.ok) throw new Error(status.error || 'Unable to queue analysis.');
-      setEnrichment(status);
-    } catch (err) { setEnrichmentError(err instanceof Error ? err.message : 'Analysis unavailable.'); } finally { setEnrichmentBusy(false); }
+  const askAboutNode = () => {
+    if (!nodeDetail) return;
+    setRightOpen(false);
+    setAssistantOpen(true);
+    setChatInput(`Explain ${nodeDetail.node.name}, its dependencies, and what impacts it.`);
   };
 
   const anyServiceFilter = isolatedService !== null || collapsedServices.length > 0 || hiddenServices.length > 0;
@@ -532,11 +638,16 @@ export default function App() {
           hiddenServices={hiddenServices}
           impactResults={impactResults}
           diff={diff}
+          changeReport={activeRevision === 'WORKTREE' && !diff ? changeReport : null}
           highlightIds={highlightIds}
           highlightPath={highlightPath}
           expandedClusters={expandedClusters}
           onSelectNode={(id) => {
             setSelectedId(id);
+            if (id) {
+              setRightOpen(true);
+              setAssistantOpen(false);
+            }
             if (id && services.some(s => s.id === id)) setSelectedServiceId(id);
           }}
           onSelectEdge={setSelectedEdge}
@@ -551,134 +662,156 @@ export default function App() {
       {error && <div className="empty-state">Error: {error}</div>}
 
       <header className="topbar">
-        <div className="brand-pill">
-          <span className={`status-dot ${syncState === 'updating' ? 'updating' : syncState === 'offline' ? 'offline' : ''}`} />
-          <strong>Weavex</strong>
-          <button className="icon-btn" title="Toggle outline & filters" onClick={() => setLeftOpen(o => !o)}>
-            <PanelLeft size={15} />
+        <div className="discovery">
+          <button className="outline-trigger" title="Toggle outline & filters" aria-expanded={leftOpen}
+            onClick={() => setLeftOpen(o => !o)}>
+            <MapIcon size={17} /> Repository outline <ChevronDown size={14} />
           </button>
+          <div className="search-wrap">
+            <span className="wordmark"><Network size={20}/>Weavex</span>
+            <Search size={18} />
+            <input
+              placeholder="Search graph…" aria-label="Search files, symbols, routes and tables"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setTimeout(() => setSearchFocused(false), 180)}
+            />
+            {search && (
+              <button className="icon-btn" style={{ padding: 2 }} onClick={() => setSearch('')}>
+                <X size={13} />
+              </button>
+            )}
+            {searchFocused && searchMatches.length > 0 && (
+              <div className="search-dropdown">
+                {searchMatches.map(n => (
+                  <button key={n.id} className="search-item" onClick={() => jumpToNode(n.id)}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 6, overflow: 'hidden' }}>
+                      <span className="dot" style={{ background: GROUP_COLORS[groupForNode(n)]?.[theme] }} />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{n.name}</span>
+                    </span>
+                    <span className="badge">{n.type}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
         </div>
 
-        <div className="search-wrap">
-          <Search size={14} color="var(--muted)" />
-          <input
-            placeholder="Search files, symbols, routes, tables…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            onFocus={() => setSearchFocused(true)}
-            onBlur={() => setTimeout(() => setSearchFocused(false), 180)}
-          />
-          {search && (
-            <button className="icon-btn" style={{ padding: 2 }} onClick={() => setSearch('')}>
-              <X size={13} />
-            </button>
-          )}
-          {searchFocused && searchMatches.length > 0 && (
-            <div className="search-dropdown">
-              {searchMatches.map(n => (
-                <button key={n.id} className="search-item" onMouseDown={() => jumpToNode(n.id)}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, overflow: 'hidden' }}>
-                    <span className="dot" style={{ background: GROUP_COLORS[groupForNode(n)]?.[theme] }} />
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{n.name}</span>
-                  </span>
-                  <span className="badge">{n.type}</span>
-                </button>
-              ))}
+        <div className="view-controls">
+          <div className="toolbar-group">
+            <Layers size={13} color="var(--muted)" />
+            <select className="compact-select" value={lod} onChange={(e) => setLod(e.target.value as LodLevel)} title="Semantic zoom level">
+              <option value="overview">1 · Overview</option>
+              <option value="architecture">2 · Subsystems</option>
+              <option value="modules">3 · Modules</option>
+              <option value="symbols">4 · Symbols</option>
+              <option value="all">5 · Full Detail</option>
+            </select>
+            {expandedClusters.length > 0 && (
+              <button className="icon-btn" title="Collapse expanded clusters" onClick={() => setExpandedClusters([])}>
+                <X size={12} /> {expandedClusters.length}
+              </button>
+            )}
+          </div>
+
+          <div className="toolbar-group">
+            <Palette size={13} color="var(--muted)" />
+            <select className="compact-select" value={colorMode} onChange={(e) => setColorMode(e.target.value as ColorMode)} title="Node color encoding">
+              <option value="service">By Service</option>
+              <option value="type">By Type</option>
+              <option value="subsystem">By Subsystem</option>
+              <option value="impact">Impact Surface</option>
+            </select>
+          </div>
+
+        </div>
+        <div className="quick-actions">
+          {revisions.length > 1 && (
+            <div className="revision-menu">
+              <button
+                className={`icon-btn ${timelineOpen || activeRevision !== 'WORKTREE' ? 'active' : ''}`}
+                title="Toggle Time Machine revision bar"
+                onClick={() => setTimelineOpen(o => !o)}
+                aria-label="Time Machine"
+              >
+                <History size={14} />
+              </button>
             </div>
           )}
-        </div>
 
-        <div className="toolbar-group">
-          <Layers size={13} color="var(--muted)" />
-          <select className="compact-select" value={lod} onChange={(e) => setLod(e.target.value as LodLevel)} title="Semantic zoom level">
-            <option value="overview">1 · Overview</option>
-            <option value="architecture">2 · Subsystems</option>
-            <option value="modules">3 · Modules</option>
-            <option value="symbols">4 · Symbols</option>
-            <option value="all">5 · Full Detail</option>
-          </select>
-          {expandedClusters.length > 0 && (
-            <button className="icon-btn" title="Collapse expanded clusters" onClick={() => setExpandedClusters([])}>
-              <X size={12} /> {expandedClusters.length}
+          <div className="change-controls">
+            {hasRadarChanges && changeReport && (
+              <button
+                className={`diff-pill radar-pill ${(changeReport.summary?.breakingChanges ?? 0) > 0 ? 'breaking' : ''}`}
+                onClick={() => {
+                  setRadarDismissedKey(null);
+                  const covered = (leftOpen && window.innerWidth <= 1040) || ((rightOpen || assistantOpen) && window.innerWidth <= 850);
+                  if (covered) {
+                    setLeftOpen(false);
+                    setRightOpen(false);
+                    setAssistantOpen(false);
+                  }
+                  setRadarOpen(o => covered || radarDismissedKey === radarSummaryKey || !o);
+                }}
+                title="Toggle Live Change Radar"
+              >
+                {(changeReport.summary?.breakingChanges ?? 0) > 0
+                  ? <AlertTriangle size={12} color="var(--danger)" />
+                  : <CheckCircle2 size={12} color="var(--success)" />}
+                <span>
+                  {(changeReport.summary?.breakingChanges ?? 0) > 0
+                    ? `${changeReport.summary.breakingChanges} breaking`
+                    : `${changeReport.summary.filesChanged} changed`}
+                </span>
+              </button>
+            )}
+
+            {isolatedService && (
+              <div className="diff-pill">
+                <span>Isolated: {services.find(s => s.id === isolatedService)?.name ?? isolatedService}</span>
+                <button className="icon-btn" style={{ padding: 1 }} onClick={() => setIsolatedService(null)}><X size={12} /></button>
+              </div>
+            )}
+
+            {impactResults && (
+              <div className="diff-pill">
+                <Zap size={12} color="var(--warning)" />
+                <span>{impactResults.length} impacted</span>
+                <button className="icon-btn" style={{ padding: 1 }} onClick={() => setImpactResults(null)}><X size={12} /></button>
+              </div>
+            )}
+
+            {diff && (
+              <div className="diff-pill">
+                <span style={{ color: 'var(--success)' }}>+{diff.summary.addedNodes}</span>
+                <span style={{ color: 'var(--danger)' }}>-{diff.summary.removedNodes}</span>
+                <span style={{ color: 'var(--warning)' }}>~{diff.summary.changedNodes}</span>
+                <button className="icon-btn" style={{ padding: 1 }} onClick={() => setCompareRevision('')}><X size={12} /></button>
+              </div>
+            )}
+
+          </div>
+          <div className="action-tools">
+            <button
+              className={`icon-btn ${assistantOpen ? 'active' : ''}`}
+              title="Graph assistant"
+              onClick={() => { setAssistantOpen(o => !o); setRightOpen(false); }}
+            >
+              <Bot size={19} />
             </button>
-          )}
-        </div>
-
-        <div className="toolbar-group">
-          <Palette size={13} color="var(--muted)" />
-          <select className="compact-select" value={colorMode} onChange={(e) => setColorMode(e.target.value as ColorMode)} title="Node color encoding">
-            <option value="service">By Service</option>
-            <option value="type">By Type</option>
-            <option value="subsystem">By Subsystem</option>
-            <option value="impact">Impact Surface</option>
-          </select>
-        </div>
-
-        {revisions.length > 1 && (
-          <div className="toolbar-group">
-            <GitCompare size={13} color="var(--muted)" />
-            <select className="compact-select" value={activeRevision} onChange={(e) => setActiveRevision(e.target.value)} title="Active revision">
-              {revisions.map(r => (
-                <option key={r.revision} value={r.revision}>
-                  {r.revision === 'WORKTREE' ? 'WORKTREE' : r.revision.slice(0, 8)}
-                </option>
-              ))}
-            </select>
-            <select className="compact-select" value={compareRevision} onChange={(e) => setCompareRevision(e.target.value)} title="Compare against revision">
-              <option value="">Diff…</option>
-              {revisions.filter(r => r.revision !== activeRevision).map(r => (
-                <option key={r.revision} value={r.revision}>
-                  vs {r.revision === 'WORKTREE' ? 'WORKTREE' : r.revision.slice(0, 8)}
-                </option>
-              ))}
-            </select>
+            <button
+              className="icon-btn sky-switch"
+              title="Toggle theme" aria-label="Toggle theme" aria-pressed={theme === 'dark'}
+              onClick={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
+            >
+              <span>{theme === 'dark' ? <Moon size={15} /> : <Sun size={15} />}</span><Cloud size={18} />
+            </button>
+            <button className="icon-btn" title="Toggle inspector" onClick={() => { setRightOpen(o => !o); setAssistantOpen(false); }}>
+              <PanelRight size={15} />
+            </button>
           </div>
-        )}
-
-        <div className="spacer" />
-
-        {isolatedService && (
-          <div className="diff-pill">
-            <span>Isolated: {services.find(s => s.id === isolatedService)?.name ?? isolatedService}</span>
-            <button className="icon-btn" style={{ padding: 1 }} onClick={() => setIsolatedService(null)}><X size={12} /></button>
-          </div>
-        )}
-
-        {impactResults && (
-          <div className="diff-pill">
-            <Zap size={12} color="var(--warning)" />
-            <span>{impactResults.length} impacted</span>
-            <button className="icon-btn" style={{ padding: 1 }} onClick={() => setImpactResults(null)}><X size={12} /></button>
-          </div>
-        )}
-
-        {diff && (
-          <div className="diff-pill">
-            <span style={{ color: 'var(--success)' }}>+{diff.summary.addedNodes}</span>
-            <span style={{ color: 'var(--danger)' }}>-{diff.summary.removedNodes}</span>
-            <span style={{ color: 'var(--warning)' }}>~{diff.summary.changedNodes}</span>
-            <button className="icon-btn" style={{ padding: 1 }} onClick={() => setCompareRevision('')}><X size={12} /></button>
-          </div>
-        )}
-
-        <div className="toolbar-group">
-          <button
-            className={`icon-btn ${assistantOpen ? 'active' : ''}`}
-            title="Graph assistant"
-            onClick={() => { setAssistantOpen(o => !o); setRightOpen(false); }}
-          >
-            <MessageSquare size={15} />
-          </button>
-          <button
-            className="icon-btn"
-            title="Toggle theme"
-            onClick={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
-          >
-            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
-          <button className="icon-btn" title="Toggle inspector" onClick={() => { setRightOpen(o => !o); setAssistantOpen(false); }}>
-            <PanelRight size={15} />
-          </button>
         </div>
       </header>
 
@@ -918,6 +1051,12 @@ export default function App() {
                   <span className="badge">{nodeDetail.node.type}</span>
                   {nodeDetail.node.kind && <span className="badge">{nodeDetail.node.kind}</span>}
                   {nodeDetail.node.method && <span className="badge extracted">{nodeDetail.node.method}</span>}
+                  {(() => {
+                    const svcEdge = nodeDetail.dependents.find(d => d.edge.label === 'belongs_to' && d.node.type === 'application')
+                      ?? nodeDetail.dependencies.find(d => d.edge.label === 'belongs_to' && d.node.type === 'application');
+                    const svcName = svcEdge?.node.name ?? (typeof nodeDetail.node.metadata?.service === 'string' ? nodeDetail.node.metadata.service : null);
+                    return svcName ? <span className="badge">{svcName}</span> : null;
+                  })()}
                   {(nodeDetail.node.metadata?.context as NodeContext | undefined)?.category && (
                     <span className="badge">
                       {(nodeDetail.node.metadata?.context as NodeContext).category}
@@ -928,23 +1067,58 @@ export default function App() {
                 <div className="mono">{nodeDetail.node.id}</div>
                 {nodeDetail.node.file && !nodeDetail.node.file.endsWith('/') && (
                   <div className="mono" style={{ marginTop: 4 }}>
-                    {nodeDetail.node.file}{nodeDetail.node.line ? `:${nodeDetail.node.line}` : ''}
+                    {nodeDetail.node.file}
+                    {nodeDetail.node.line
+                      ? `:${nodeDetail.node.line}${nodeDetail.node.endLine && nodeDetail.node.endLine > nodeDetail.node.line ? `–${nodeDetail.node.endLine}` : ''}`
+                      : ''}
                   </div>
                 )}
-                {!nodeDetail.node.summary && activeRevision === 'WORKTREE' && enrichment?.enabled && nodeDetail.node.type !== 'file' && (
-                  <>
-                    <button className="action-btn enrichment-btn" disabled={enrichmentBusy} onClick={requestEnrichment}>
-                      <Sparkles size={13} /> {enrichmentBusy ? 'Requesting…' : enrichment.status === 'running' ? 'Queue AI analysis' : 'Analyze with AI'}
-                    </button>
-                    {enrichmentError && <div role="alert">{enrichmentError}</div>}
-                  </>
-                )}
-                {nodeDetail.node.summary && (
-                  <div className="summary-box">
-                    {nodeDetail.node.summaryDigest && <div className="analysis-label"><Sparkles size={11} /> AI analysis</div>}
-                    {nodeDetail.node.summary}
-                  </div>
-                )}
+                {(() => {
+                  const n = nodeDetail.node;
+                  const meta = n.metadata ?? {};
+                  const params = Array.isArray(n.params) ? n.params : Array.isArray(meta.params) ? meta.params as string[] : [];
+                  const returnType = typeof n.returnType === 'string' ? n.returnType : typeof meta.returnType === 'string' ? meta.returnType : '';
+                  const signature = typeof n.signature === 'string' ? n.signature : (n.method && n.path ? `${n.method} ${n.path}` : typeof n.path === 'string' ? n.path : '');
+                  const docstring = typeof n.docstring === 'string' ? n.docstring : typeof meta.docstring === 'string' ? meta.docstring : typeof meta.jsdoc === 'string' ? meta.jsdoc : '';
+                  const nodeFindings = (changeReport?.findings ?? []).filter(f =>
+                    f.nodeIds?.includes(n.id) || (n.file && f.location?.file === n.file),
+                  );
+                  if (!signature && !params.length && !returnType && !docstring && !nodeFindings.length) return null;
+                  return (
+                    <div className="inspector-meta">
+                      {signature && (
+                        <div className="inspector-field">
+                          <div className="inspector-field-label">{n.path ? 'Route' : 'Signature'}</div>
+                          <div className="mono">{signature}</div>
+                        </div>
+                      )}
+                      {(params.length > 0 || returnType) && (
+                        <div className="inspector-field">
+                          <div className="inspector-field-label">Interface</div>
+                          {params.length > 0 && <div className="mono">params: ({params.join(', ')})</div>}
+                          {returnType && <div className="mono">returns: {returnType}</div>}
+                        </div>
+                      )}
+                      {docstring && (
+                        <div className="inspector-field">
+                          <div className="inspector-field-label">Documentation</div>
+                          <div>{docstring}</div>
+                        </div>
+                      )}
+                      {nodeFindings.length > 0 && (
+                        <div className="inspector-field">
+                          <div className="inspector-field-label">Active Findings ({nodeFindings.length})</div>
+                          {nodeFindings.slice(0, 3).map(f => (
+                            <div key={f.id} style={{ marginTop: 3 }}>
+                              <span className={`badge ${f.severity === 'CRITICAL' || f.severity === 'HIGH' ? 'danger' : ''}`}>{f.severity}</span>{' '}
+                              <span>{f.title}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="btn-row">
                   <button className="action-btn primary" onClick={() => void runImpact()}>
@@ -955,6 +1129,9 @@ export default function App() {
                     onClick={() => setFocusMode(f => !f)}
                   >
                     <Focus size={13} /> {focusMode ? 'Exit Focus' : 'Focus'}
+                  </button>
+                  <button className="action-btn" onClick={askAboutNode}>
+                    <Bot size={13} /> Ask about this node
                   </button>
                 </div>
                 <div style={{ display: 'flex', gap: 6, marginTop: 6, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1074,16 +1251,9 @@ export default function App() {
         <aside className="drawer drawer-right assistant-drawer">
           <div className="drawer-header assistant-header">
             <span className="assistant-title"><span className="assistant-mark"><Sparkles size={14} /></span>Weavex AI</span>
-            <span className="assistant-mode">{chatMode ?? (enrichment?.enabled ? `${enrichment.mode} enrichment` : 'graph grounded')}</span>
+            <span className="assistant-mode">{chatMode ?? (aiConfigured ? 'ai chat ready' : 'local deterministic search')}</span>
             <button className="icon-btn" style={{ padding: 2 }} onClick={() => setAssistantOpen(false)} aria-label="Close assistant"><X size={13} /></button>
           </div>
-          {enrichment && (
-            <div className={`enrichment-strip ${enrichment.status}`} title={enrichment.message}>
-              <span className={`status-dot ${enrichment.status === 'running' ? 'updating' : enrichment.status === 'failed' ? 'offline' : ''}`} />
-              <span>{enrichment.status === 'running' ? `Analyzing ${enrichment.completed}/${enrichment.total}` : enrichment.status === 'failed' ? 'Analysis failed · check provider' : enrichment.status === 'completed' ? `${enrichment.completed + enrichment.cached}/${enrichment.total} summaries ready${enrichment.failed ? ' · ' + enrichment.failed + ' failed' : ''}` : enrichment.enabled ? 'AI analysis available' : 'AI enrichment disabled'}</span>
-              {enrichment.status === 'running' && <span className="enrichment-count">{enrichment.pending} pending</span>}
-            </div>
-          )}
           <div ref={messagesRef} className="drawer-body assistant-messages">
             {chatMessages.length === 0 && (
               <div className="assistant-welcome">
@@ -1091,6 +1261,8 @@ export default function App() {
                 <strong>Understand your codebase</strong>
                 <p>Ask about architecture, dependencies, routes, data stores, or change impact.</p>
                 <button className="suggestion-card" onClick={() => setChatInput('What did I just change and what could break?')}><span>WORKTREE</span>What did I just change and what could break?<ChevronRight size={14} /></button>
+                <button className="suggestion-card" style={{ marginTop: 6 }} onClick={() => setChatInput('What did I just break?')}><span>CONTRACT</span>What did I just break?<ChevronRight size={14} /></button>
+                <button className="suggestion-card" style={{ marginTop: 6 }} onClick={() => setChatInput('Which tests should I run?')}><span>TESTS</span>Which tests should I run?<ChevronRight size={14} /></button>
               </div>
             )}
             {chatMessages.map((msg, i) => (
@@ -1151,6 +1323,227 @@ export default function App() {
         </aside>
       )}
 
+      {hasRadarChanges && changeReport && radarOpen && radarDismissedKey !== radarSummaryKey && (
+        <section
+          className="radar-panel"
+
+          aria-label="Live Change Radar"
+        >
+          <div className="radar-header">
+            <span className={`radar-dot ${(changeReport.summary?.breakingChanges ?? 0) > 0 ? 'breaking' : 'safe'}`} />
+            <strong>LIVE CHANGES</strong>
+            <span className="badge">
+              {changeReport.base === 'UNBORN' ? 'NEW' : changeReport.base.slice(0, 7)} → {changeReport.target}
+            </span>
+            <div className="radar-header-actions">
+              {(highlightIds.length > 0 || highlightPath.length > 0) && (
+                <button className="icon-btn" title="Clear radar highlights" onClick={() => { setHighlightIds([]); setHighlightPath([]); }}>
+                  <RotateCcw size={12} />
+                </button>
+              )}
+              <button className="icon-btn" title="Collapse" onClick={() => setRadarOpen(false)} aria-label="Collapse Live Change Radar">
+                <span style={{ fontSize: 12, fontWeight: 700, lineHeight: 1 }}>−</span>
+              </button>
+              <button className="icon-btn" title="Dismiss" onClick={() => setRadarDismissedKey(radarSummaryKey)} aria-label="Dismiss Live Change Radar">
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+
+          <div className="radar-metrics">
+            <span><strong>{changeReport.summary.filesChanged}</strong> files</span>
+            <span><strong>{changeReport.summary.symbolsChanged}</strong> symbols</span>
+            <span><strong>{changeReport.summary.affectedNodes}</strong> affected</span>
+            <span style={{ color: (changeReport.summary.breakingChanges ?? 0) > 0 ? 'var(--danger)' : 'var(--success)' }}>
+              <strong>{changeReport.summary.breakingChanges ?? 0}</strong> breaking
+            </span>
+          </div>
+
+          <div className="radar-body">
+            {(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'] as const).map((sev) => {
+              const group = (changeReport.findings ?? []).filter(f => f.severity === sev);
+              if (!group.length) return null;
+              return (
+                <div key={sev} className="radar-group">
+                  <div className={`radar-sev sev-${sev.toLowerCase()}`}>{sev} ({group.length})</div>
+                  {group.slice(0, 4).map((f) => {
+                    const targetJumpId = f.affectedConsumers?.[0]?.nodeId ?? f.nodeIds?.[0] ?? null;
+                    return (
+                      <div key={f.id} className="radar-card">
+                        <div className="radar-card-title">{f.title}</div>
+                        {f.location?.file && (
+                          <button
+                            className="radar-loc"
+                            disabled={!targetJumpId}
+                            onClick={() => targetJumpId && jumpToNode(targetJumpId)}
+                          >
+                            {f.location.file}{f.location.line ? `:${f.location.line}` : ''}
+                            {(f.affectedConsumers?.length ?? 0) > 0 ? ` · ${f.affectedConsumers!.length} consumer(s)` : ''}
+                          </button>
+                        )}
+                        <div className="radar-card-desc">{f.explanation}</div>
+                        <div className="radar-actions">
+                          <button className="filter-chip on" onClick={() => viewFindingImpact(f)}>View impact</button>
+                          <button className="filter-chip" onClick={() => explainFindingWithAI(f)}>{aiConfigured ? 'Explain with AI' : 'Explain finding'}</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
+
+            {radarTestsOpen && (
+              <div className="radar-tests">
+                <div className="radar-sev" style={{ color: 'var(--accent)' }}>
+                  <FlaskConical size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                  Suggested Tests ({changeReport.affectedTests?.totalFiles ?? 0})
+                </div>
+                {changeReport.affectedTests?.tests?.length ? (
+                  <>
+                    {changeReport.affectedTests.tests.slice(0, 5).map((t) => (
+                      <div key={t.file} className="radar-test-item">
+                        <code>{t.file}</code>
+                        <span className="badge">{t.runner}</span>
+                      </div>
+                    ))}
+                    {changeReport.affectedTests.commands?.length ? (
+                      <div className="radar-test-cmd">
+                        <code>
+                          {typeof changeReport.affectedTests.commands[0] === 'string'
+                            ? changeReport.affectedTests.commands[0]
+                            : changeReport.affectedTests.commands[0].command}
+                        </code>
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
+                  <div className="radar-card-desc">No statically linked tests identified.</div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="radar-footer">
+            <button className="filter-chip" onClick={toggleSuggestedTestsOverlay}>
+              <FlaskConical size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              {radarTestsOpen ? 'Hide tests' : `Show suggested tests (${changeReport.affectedTests?.totalFiles ?? 0})`}
+            </button>
+            <button className="filter-chip" onClick={() => explainFindingWithAI()}>
+              <Sparkles size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              {aiConfigured ? 'Explain with AI' : 'Explain finding'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {(timelineOpen || activeRevision !== 'WORKTREE') && timelineRevisions.length > 0 && (
+        <section className="timeline-strip" aria-label="Weavex Time Machine">
+          <div className="timeline-controls">
+            <GitCompare size={13} color="var(--muted)" />
+            <select className="compact-select" value={activeRevision} onChange={(e) => setActiveRevision(e.target.value)} title="Active revision">
+              {revisions.map(r => (
+                <option key={r.revision} value={r.revision}>
+                  {r.revision === 'WORKTREE' ? 'WORKTREE' : (r.shortSha || r.revision.slice(0, 8))}
+                </option>
+              ))}
+            </select>
+            <select className="compact-select" value={compareRevision} onChange={(e) => setCompareRevision(e.target.value)} title="Compare against revision">
+              <option value="">Diff…</option>
+              {revisions.filter(r => r.revision !== activeRevision).map(r => (
+                <option key={r.revision} value={r.revision}>
+                  vs {r.revision === 'WORKTREE' ? 'WORKTREE' : (r.shortSha || r.revision.slice(0, 8))}
+                </option>
+              ))}
+            </select>
+
+            <button
+              className="icon-btn"
+              title="Previous revision"
+              onClick={() => {
+                setTimelinePlaying(false);
+                const idx = timelineRevisions.findIndex(r => r.revision === activeRevision);
+                if (idx > 0) setActiveRevision(timelineRevisions[idx - 1].revision);
+              }}
+              disabled={timelineRevisions.findIndex(r => r.revision === activeRevision) <= 0}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <button
+              className="icon-btn"
+              title={timelinePlaying ? 'Pause playback' : 'Play evolution'}
+              onClick={() => {
+                if (!timelinePlaying && activeRevision === 'WORKTREE' && timelineRevisions.length > 1) {
+                  setActiveRevision(timelineRevisions[0].revision);
+                }
+                setTimelinePlaying(p => !p);
+              }}
+            >
+              {timelinePlaying ? <Pause size={13} /> : <Play size={13} />}
+            </button>
+            <button
+              className="icon-btn"
+              title="Next revision"
+              onClick={() => {
+                setTimelinePlaying(false);
+                const idx = timelineRevisions.findIndex(r => r.revision === activeRevision);
+                if (idx >= 0 && idx + 1 < timelineRevisions.length) {
+                  setActiveRevision(timelineRevisions[idx + 1].revision);
+                }
+              }}
+              disabled={timelineRevisions.findIndex(r => r.revision === activeRevision) >= timelineRevisions.length - 1}
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+
+          <div className="timeline-nodes">
+            {timelineRevisions.slice(-10).map((r) => {
+              const isActive = r.revision === activeRevision;
+              const isWt = r.revision === 'WORKTREE';
+              const label = isWt ? 'LIVE' : (r.shortSha || r.revision.slice(0, 7));
+              return (
+                <button
+                  key={r.revision}
+                  className={`timeline-node ${isActive ? 'active' : ''}`}
+                  onClick={() => { setTimelinePlaying(false); setActiveRevision(r.revision); }}
+                  title={isWt ? 'Live working tree' : `${label}${r.message ? ' — ' + r.message : ''}${r.author ? ' (' + r.author + ')' : ''}`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          {(() => {
+            const curMeta = timelineRevisions.find(r => r.revision === activeRevision);
+            if (!curMeta || curMeta.revision === 'WORKTREE') return null;
+            return (
+              <div className="timeline-meta" title={curMeta.message || curMeta.revision}>
+                <strong>{curMeta.shortSha || curMeta.revision.slice(0, 7)}</strong>
+                {curMeta.message && <span>{curMeta.message}</span>}
+              </div>
+            );
+          })()}
+
+          {activeRevision !== 'WORKTREE' && (
+            <button
+              className="filter-chip on"
+              onClick={() => {
+                setTimelinePlaying(false);
+                setCompareRevision('');
+                setActiveRevision('WORKTREE');
+              }}
+            >
+              Return to Live
+            </button>
+          )}
+          <button className="icon-btn" title="Close timeline" onClick={() => { setTimelinePlaying(false); setTimelineOpen(false); }}>
+            <X size={13} />
+          </button>
+        </section>
+      )}
+
       <footer className="bottombar">
         <div className="stats-pill">
           {viewStats && <span>showing <strong>{viewStats.visibleNodes}</strong>/{graph?.nodes.length ?? 0} nodes</span>}
@@ -1184,41 +1577,57 @@ export default function App() {
           </span>
         </div>
 
-        {/* Dynamic Legend reflecting active color mode */}
-        {!impactResults && colorMode === 'service' && services.length > 0 && (
-          <div className="legend-pill">
-            {services.slice(0, 6).map(s => (
-              <span key={s.id} className="legend-item">
-                <span className="dot" style={{ background: serviceColors(s.hue, theme).accent }} />
-                {s.name}
-              </span>
-            ))}
-            {services.length > 6 && <span>+{services.length - 6}</span>}
-            <span className="legend-item">
-              <span className="dot" style={{ background: theme === 'dark' ? '#2dd4bf' : '#0d9488' }} />
-              Shared
-            </span>
-          </div>
-        )}
-        {!impactResults && colorMode === 'impact' && (
-          <div className="legend-pill">
-            <span className="legend-item"><span className="dot" style={{ background: theme === 'dark' ? '#38bdf8' : '#0284c7' }} />Service-local</span>
-            <span className="legend-item"><span className="dot" style={{ background: theme === 'dark' ? '#34d399' : '#059669' }} />Shared DB/Queue</span>
-            <span className="legend-item"><span className="dot" style={{ background: theme === 'dark' ? '#f472b6' : '#db2777' }} />Cross-service</span>
-            <span className="legend-item"><span className="dot" style={{ background: theme === 'dark' ? '#a78bfa' : '#7c3aed' }} />Tests</span>
-          </div>
-        )}
-        {impactResults && (
-          <div className="legend-pill">
-            <span className="legend-item"><span className="dot" style={{ background: impactStyle('selected', theme).color }} />Target</span>
-            <span className="legend-item"><span className="dot" style={{ background: impactStyle('direct', theme).color }} />1 hop</span>
-            <span className="legend-item"><span className="dot" style={{ background: impactStyle('near', theme).color }} />2 hops</span>
-            <span className="legend-item"><span className="dot" style={{ background: impactStyle('far', theme).color }} />3+ hops</span>
-            <span className="legend-item"><span className="dot" style={{ background: impactStyle('test', theme).color }} />Tests</span>
-          </div>
-        )}
+        <details className="legend">
+          <summary>Legend <ChevronDown size={15} /></summary>
+          <div className="legend-content">
+              {colorMode === 'type' && !impactResults && <>
+              <div className="section-title">Node groups</div>
+              <div className="legend-groups">
+                {Object.entries(GROUP_COLORS).map(([key, info]) => (
+                  <span className="legend-item" key={key}>
+                    <span className="dot" style={{background:info[theme]}} />{info.label}
+                  </span>
+                ))}
+              </div>
+            </>}
+            {!impactResults && colorMode === 'service' && <div className="section-title">Services</div>}
+            {!impactResults && colorMode === 'subsystem' && <div>Each color groups nodes from the same subsystem.</div>}
+            <div className="legend-hint">Select a node to trace its connections.</div>
+            {!impactResults && colorMode === 'service' && services.length > 0 && (
+              <div className="legend-pill">
+                {services.map(s => (
+                  <span key={s.id} className="legend-item">
+                    <span className="dot" style={{ background: serviceColors(s.hue, theme).accent }} />
+                    {s.name}
+                  </span>
+                ))}
+                <span className="legend-item">
+                  <span className="dot" style={{ background: theme === 'dark' ? '#2dd4bf' : '#0d9488' }} />
+                  Shared
+                </span>
+              </div>
+            )}
+            {!impactResults && colorMode === 'impact' && (
+              <div className="legend-pill">
+                <span className="legend-item"><span className="dot" style={{ background: theme === 'dark' ? '#38bdf8' : '#0284c7' }} />Service-local</span>
+                <span className="legend-item"><span className="dot" style={{ background: theme === 'dark' ? '#34d399' : '#059669' }} />Shared DB/Queue</span>
+                <span className="legend-item"><span className="dot" style={{ background: theme === 'dark' ? '#f472b6' : '#db2777' }} />Cross-service</span>
+                <span className="legend-item"><span className="dot" style={{ background: theme === 'dark' ? '#a78bfa' : '#7c3aed' }} />Tests</span>
+              </div>
+            )}
+            {impactResults && (
+              <div className="legend-pill">
+                <span className="legend-item"><span className="dot" style={{ background: impactStyle('selected', theme).color }} />Target</span>
+                <span className="legend-item"><span className="dot" style={{ background: impactStyle('direct', theme).color }} />1 hop</span>
+                <span className="legend-item"><span className="dot" style={{ background: impactStyle('near', theme).color }} />2 hops</span>
+                <span className="legend-item"><span className="dot" style={{ background: impactStyle('far', theme).color }} />3+ hops</span>
+                <span className="legend-item"><span className="dot" style={{ background: impactStyle('test', theme).color }} />Tests</span>
+              </div>
+            )}
 
-        <div className="toolbar-group">
+          </div>
+        </details>
+        <div className="toolbar-group zoom-rail">
           <button className="icon-btn" title="Zoom in" onClick={() => graphApiRef.current?.zoomIn()}><ZoomIn size={14} /></button>
           <button className="icon-btn" title="Zoom out" onClick={() => graphApiRef.current?.zoomOut()}><ZoomOut size={14} /></button>
           <button className="icon-btn" title="Fit to view" onClick={() => graphApiRef.current?.fit()}><Maximize2 size={14} /></button>

@@ -27,37 +27,32 @@ const deferred = () => {
   return { promise, resolve };
 };
 
-test('forced enrichment refreshes unchanged worktrees while reusing valid summaries', async (t) => {
+test('sync skips redundant analysis when worktree matches while forceRefresh rebuilds cleanly', async (t) => {
   const repo = makeRepo(t);
   writeFileSync(join(repo.root, 'main.js'), 'export function main() { return 1; }');
-  const oldUrl = process.env.WEAVEX_AI_URL;
-  const oldModel = process.env.WEAVEX_AI_MODEL;
-  const oldFetch = globalThis.fetch;
-  let requests = 0;
-  process.env.WEAVEX_AI_URL = 'http://localhost/v1/chat/completions';
-  process.env.WEAVEX_AI_MODEL = 'test-model';
-  globalThis.fetch = async () => {
-    requests++;
-    return Response.json({ choices: [{ message: { content: 'A stable summary.' } }] });
+  let runs = 0;
+  const analyzer = async (files) => {
+    runs++;
+    return {
+      pipelineVersion: 99,
+      nodes: [{ id: 'function:main.js:main', name: 'main', type: 'function', file: 'main.js' }],
+      edges: [],
+      files: { ...files },
+    };
   };
-  t.after(() => {
-    globalThis.fetch = oldFetch;
-    if (oldUrl === undefined) delete process.env.WEAVEX_AI_URL; else process.env.WEAVEX_AI_URL = oldUrl;
-    if (oldModel === undefined) delete process.env.WEAVEX_AI_MODEL; else process.env.WEAVEX_AI_MODEL = oldModel;
-  });
+  analyzer.pipelineVersion = 99;
 
-  let enriched = 0;
-  const analyzer = createWorktreeAnalyzer({ store: repo.store, enableEnrich: true, onEnrichSummary: () => enriched++ });
   const first = await sync(repo.root, repo.store, analyzer);
-  assert.ok(first.nodes.some(node => node.summary));
-  const firstRequestCount = requests;
-  assert.ok(firstRequestCount > 0);
+  assert.equal(runs, 1);
+  assert.equal(first.nodes[0].name, 'main');
 
-  const second = await sync(repo.root, repo.store, analyzer);
-  assert.notEqual(second, first, 'explicit enrichment should bypass the unchanged-tree cache');
-  assert.equal(enriched, 2, 'the analyzer should run on both explicit requests');
-  assert.equal(requests, firstRequestCount, 'valid cached summary digests should avoid repeat AI requests');
-  assert.ok(second.nodes.some(node => node.summary));
+  const cachedSame = await sync(repo.root, repo.store, analyzer);
+  assert.equal(runs, 1, 'unchanged worktree should reuse cached snapshot');
+  assert.equal(cachedSame.nodes[0].name, 'main');
+
+  const forced = await sync(repo.root, repo.store, analyzer, undefined, { forceRefresh: true });
+  assert.notEqual(forced, cachedSame);
+  assert.equal(runs, 2);
 });
 
 test('sync retries after overlapping source changes and never saves a stale analysis', async (t) => {
@@ -90,7 +85,7 @@ test('sync retries after overlapping source changes and never saves a stale anal
   assert.ok(repo.saves.every(({ graph }) => graph.nodes[0].name === 'new source'), 'no stale source snapshot should be persisted');
 });
 
-test('cache checks pipeline version and adopts same-input summaries saved by another process', async (t) => {
+test('cache checks pipeline version and reuses compatible structural snapshots across processes', async (t) => {
   const repo = makeRepo(t);
   writeFileSync(join(repo.root, 'main.js'), 'current source');
   let calls = 0;
@@ -101,12 +96,12 @@ test('cache checks pipeline version and adopts same-input summaries saved by ano
   analyze.pipelineVersion = 'v1';
   await sync(repo.root, repo.store, analyze);
 
-  const externallyEnriched = repo.store.load('WORKTREE');
-  externallyEnriched.nodes[0].summary = 'Saved by another process';
-  repo.store.save('WORKTREE', externallyEnriched);
+  const savedByAnother = repo.store.load('WORKTREE');
+  savedByAnother.nodes[0].kind = 'external-tag';
+  repo.store.save('WORKTREE', savedByAnother);
   const reused = await sync(repo.root, repo.store, analyze);
-  assert.equal(reused.nodes[0].summary, 'Saved by another process');
-  assert.equal(calls, 1, 'same inputs and same pipeline should use the persisted enriched snapshot');
+  assert.equal(reused.nodes[0].kind, 'external-tag');
+  assert.equal(calls, 1, 'same inputs and same pipeline should use the persisted snapshot');
 
   analyze.pipelineVersion = 'v2';
   const rebuilt = await sync(repo.root, repo.store, analyze);

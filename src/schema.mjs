@@ -11,7 +11,7 @@
 
 import { sanitizeGraph, sanitizeValue } from './sanitize.mjs';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const PROVENANCE = Object.freeze({
   OBSERVED: 'OBSERVED',       // Reserved for future runtime instrumentation
@@ -387,7 +387,7 @@ export class GraphBuilder {
     const id = String(raw.id);
     const existing = this.nodes.get(id);
     if (existing) {
-      // Merge non-destructive enrichment fields onto existing node
+      // Merge non-destructive structural fields onto existing node
       for (const [k, v] of Object.entries(raw)) {
         if (v === undefined || k === 'id') continue;
         if (k === 'metadata' && v && typeof v === 'object') {

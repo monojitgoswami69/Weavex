@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { initStore, openStore, databasePath } from '../src/store.mjs';
-import { enrich } from '../src/enrich.mjs';
+import { answerQuestion } from '../src/server.mjs';
 
 const marker = 'FAKE_ROUTE_MARKER';
 const savedEnv = () => Object.fromEntries(['WEAVEX_AI_URL', 'WEAVEX_AI_MODEL', 'WEAVEX_AI_KEY'].map((key) => [key, process.env[key]]));
@@ -69,7 +69,7 @@ test('load sanitizes legacy stored snapshots even when the version field claims 
   store.close();
 });
 
-test('sanitize before AI enrichment so raw and encoded markers never enter mocked payloads', async (t) => {
+test('sanitize before on-demand chat so raw and encoded markers never enter mocked payloads', async (t) => {
   const saved = savedEnv();
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; restoreEnv(saved); });
@@ -77,16 +77,39 @@ test('sanitize before AI enrichment so raw and encoded markers never enter mocke
   process.env.WEAVEX_AI_MODEL = 'mock-model';
   delete process.env.WEAVEX_AI_KEY;
   const payloads = [];
+  let round = 0;
   globalThis.fetch = async (_url, options) => {
     payloads.push(options.body);
-    return response('safe summary');
+    round++;
+    if (round === 1) {
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            content: null,
+            tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'search_nodes', arguments: '{"query":"handler"}' } }],
+          },
+        }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return response('The GET /test endpoint handles requests via handler.');
   };
 
+  const root = tempProject();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initStore(root);
+  const store = openStore(root);
+  t.after(() => store.close());
   const graph = graphWithRoute();
   graph.sanitizedVersion = 2;
-  await enrich(graph);
-  assert.ok(payloads.length > 0);
+  store.save('WORKTREE', graph);
+  const loaded = store.load('WORKTREE');
+
+  const res = await answerQuestion(
+    { question: 'Where does handler live?', revision: 'WORKTREE' },
+    { loadRevision: () => loaded, listRevisions: () => ['WORKTREE'] },
+  );
+  assert.equal(res.mode, 'ai');
+  assert.ok(payloads.length >= 2);
   assert.equal(payloads.some((payload) => payload.includes(marker)), false);
-  assert.equal(JSON.stringify(graph).includes(marker), false);
-  assert.equal(graph.edges[0].target, graph.nodes.find((node) => node.type === 'route').id);
+  assert.equal(JSON.stringify(loaded).includes(marker), false);
 });

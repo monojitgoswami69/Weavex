@@ -20,7 +20,6 @@ function nodeEvidence(node) {
     type: node.type,
     file: node.file ?? null,
     line: node.line ?? null,
-    summary: typeof node.summary === 'string' ? node.summary : null,
   };
 }
 
@@ -36,10 +35,7 @@ function nodeChanges(before, after) {
   const filesWithDeclarations = new Set();
 
   const addChange = (status, node, basis) => {
-    changes.push({
-      status, node: nodeEvidence(node), basis,
-      previousSummary: status === 'modified' ? older.get(node.id)?.summary ?? null : null,
-    });
+    changes.push({ status, node: nodeEvidence(node), basis });
     if (basis !== 'file') {
       filesWithDeclarations.add(node.file);
       changedFileSet.add(node.file);
@@ -177,12 +173,8 @@ export function formatChangeImpact(result) {
     ? 'The graph traces ' + countText(result.impactCount, 'potentially affected node') + '.'
     : 'The graph did not find a downstream path from the traced changes.';
   const paths = result.paths.slice(0, 1).map(describePath);
-  const first = shown[0];
-  const behavior = first.status === 'modified' && first.node.summary
-    ? [first.previousSummary && 'Before · ' + first.previousSummary, 'Now · ' + first.node.summary].filter(Boolean).join('\n')
-    : '';
   const scope = result.tracedCount < result.count ? 'Impact was traced for ' + countText(result.tracedCount, 'change') + ' with graph nodes.' : '';
-  return [summary, changed.join('\n'), behavior, [downstream, ...paths, scope].filter(Boolean).join('\n')].join('\n\n');
+  return [summary, changed.join('\n'), [downstream, ...paths, scope].filter(Boolean).join('\n')].filter(Boolean).join('\n\n');
 }
 
 export function isChangeImpactQuestion(question) {

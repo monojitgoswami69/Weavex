@@ -1,7 +1,9 @@
 import { createInterface } from 'node:readline';
-import { createHeadReader } from './live-ai.mjs';
+import { analyzeChangeReport, buildChangeReport } from './change-intelligence.mjs';
+import { detectGitRenames } from './git-guard.mjs';
+import { readEligibleWorktreeFiles } from './intake.mjs';
 import { answerQuestion } from './server.mjs';
-import { sync } from './sync.mjs';
+import { createHeadReader, headRevision, sync, treeFiles } from './sync.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
 
 export async function runChat(root, store, question) {
@@ -9,12 +11,58 @@ export async function runChat(root, store, question) {
   const history = [];
   const analyzer = createWorktreeAnalyzer({ store });
   let selectedId;
+  let headFilesCache = { rev: null, files: {} };
+
+  const getHeadFiles = (rev) => {
+    if (!rev || rev === 'UNBORN') return {};
+    if (headFilesCache.rev === rev) return headFilesCache.files;
+    try {
+      const files = treeFiles(root, rev);
+      headFilesCache = { rev, files };
+      return files;
+    } catch {
+      return {};
+    }
+  };
+
   async function ask(text) {
     const current = await sync(root, store, analyzer);
     const head = await readHead();
+    const headRev = headRevision(root);
+    const beforeFiles = getHeadFiles(headRev);
+    const afterFiles = readEligibleWorktreeFiles(root);
+    const renames = headRev !== 'UNBORN' ? detectGitRenames(root, headRev, 'WORKTREE') : [];
+    const changeReport = buildChangeReport({
+      beforeGraph: head ?? { nodes: [], edges: [], files: {}, unresolved: [], diagnostics: [] },
+      afterGraph: current,
+      beforeFiles,
+      afterFiles,
+      base: headRev === 'UNBORN' ? 'UNBORN' : 'HEAD',
+      target: 'WORKTREE',
+      renames,
+    });
     const response = await answerQuestion({ question: text, history, selectedId, revision: 'WORKTREE' }, {
       loadRevision: (revision = 'WORKTREE') => revision === 'HEAD' ? head : revision === 'WORKTREE' ? current : store.load(revision),
       listRevisions: () => store.list(),
+      getChangeReport: async () => changeReport,
+      getIncomingReport: async () => {
+        const transition = store.getMeta?.('last_head_transition') ?? null;
+        if (!transition?.previousHead || !transition?.currentHead) return null;
+        try {
+          const rep = await analyzeChangeReport({
+            root,
+            store,
+            base: transition.previousHead,
+            target: transition.currentHead,
+          });
+          rep.transition = transition;
+          return rep;
+        } catch {
+          return null;
+        }
+      },
+      cachedHeadFiles: beforeFiles,
+      cachedWorktreeFiles: afterFiles,
     });
     if (response.error) throw new Error(response.error);
     console.log(`[${response.mode}] ${response.answer}`);

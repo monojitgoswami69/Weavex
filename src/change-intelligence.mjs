@@ -1,0 +1,837 @@
+import path from 'node:path';
+import ts from 'typescript';
+import { diffApiContracts } from './api-contracts.mjs';
+import { computeAnalysisCapability } from './analysis-mode.mjs';
+import { analyze } from './analyze.mjs';
+import { ownerOf } from './applications.mjs';
+import { contextOf } from './contexts.mjs';
+import { diffGraphs } from './diff.mjs';
+import { detectGitRenames, readStagedFiles } from './git-guard.mjs';
+import { impact } from './impact.mjs';
+import { fingerprintTree, isSourceCodeFile, readEligibleWorktreeFiles } from './intake.mjs';
+import { canonicalLabel } from './schema.mjs';
+import { headRevision, treeFiles } from './sync.mjs';
+import { selectAffectedTests } from './test-selector.mjs';
+
+const clean = (p) => String(p ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+const SEVERITY_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, INFO: 4 };
+const MAX_AFFECTED_NODES = 200;
+const MAX_PATHS = 25;
+const AST_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']);
+
+/** Strip comments & normalize whitespace for formatting-only edit suppression. */
+function normalizeCodeNoise(text, ext = '') {
+  if (typeof text !== 'string') return '';
+  if (ext === '.py') {
+    return text
+      .replace(/^[ \t]*#.*$/gm, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getAstCache(files) {
+  const cache = new Map();
+  return (file) => {
+    const f = clean(file);
+    if (cache.has(f)) return cache.get(f);
+    const text = files?.[f];
+    const ext = path.posix.extname(f).toLowerCase();
+    if (text === undefined || !AST_EXTS.has(ext) || f.endsWith('.d.ts')) {
+      cache.set(f, null);
+      return null;
+    }
+    const kind = ext === '.tsx' ? ts.ScriptKind.TSX
+      : ext === '.jsx' ? ts.ScriptKind.JSX
+      : ['.js', '.mjs', '.cjs'].includes(ext) ? ts.ScriptKind.JS
+      : ts.ScriptScriptKind ? ts.ScriptKind.TS : ts.ScriptKind.TS;
+    const sf = ts.createSourceFile(f, String(text), ts.ScriptTarget.Latest, true, kind);
+    cache.set(f, sf);
+    return sf;
+  };
+}
+
+function extractJsDeclSignatureMap(graph, files) {
+  const map = new Map(); // nodeId -> { params: [{ name, required, type }], returnType, exported, exportsList }
+  const getSf = getAstCache(files);
+  const declsByFile = new Map();
+  for (const n of graph?.nodes ?? []) {
+    if (!n.file || n.type === 'file') continue;
+    const f = clean(n.file);
+    let list = declsByFile.get(f);
+    if (!list) declsByFile.set(f, (list = []));
+    list.push(n);
+  }
+
+  const exportedNamesByFile = new Map();
+  const importedNamesByFile = new Map(); // file -> Array<{ local, imported, source, line }>
+
+  for (const [file, nodes] of declsByFile) {
+    if (file.endsWith('.py')) {
+      const pyMeta = graph?._pythonMeta?.[file] ?? graph?._fileFacts?.[file]?.py;
+      const fnMap = new Map((pyMeta?.functions ?? []).map((fn) => [fn.id, fn]));
+      for (const n of nodes) {
+        const fn = fnMap.get(n.id);
+        if (!fn) continue;
+        const params = (fn.params ?? [])
+          .filter((p) => p !== 'self' && p !== 'cls' && !p.startsWith('*'))
+          .map((p) => ({ name: p, required: true, type: fn.paramTypes?.[p]?.[0] ?? null }));
+        map.set(n.id, { params, returnType: fn.returnType ?? null, exported: true });
+      }
+      continue;
+    }
+
+    const sf = getSf(file);
+    if (!sf) continue;
+    const exported = new Set();
+    const imports = [];
+
+    for (const stmt of sf.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const src = stmt.moduleSpecifier.text;
+        const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
+        const clause = stmt.importClause;
+        if (clause?.name) imports.push({ local: clause.name.text, imported: 'default', source: src, line });
+        if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            imports.push({ local: el.name.text, imported: el.propertyName?.text ?? el.name.text, source: src, line });
+          }
+        }
+      }
+      if (stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+        if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) exported.add(stmt.name.text);
+        if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(d.name)) exported.add(d.name.text);
+          }
+        }
+      }
+      if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) exported.add((el.propertyName ?? el.name).text);
+      }
+    }
+    exportedNamesByFile.set(file, exported);
+    importedNamesByFile.set(file, imports);
+
+    const byLineName = new Map(nodes.map((n) => [`${n.line}\0${n.name}`, n]));
+    const visit = (nd) => {
+      if (ts.isFunctionDeclaration(nd) || ts.isMethodDeclaration(nd) || ts.isArrowFunction(nd) || ts.isFunctionExpression(nd)) {
+        let nm = nd.name && (ts.isIdentifier(nd.name) || ts.isStringLiteral(nd.name)) ? nd.name.text : null;
+        let ln = sf.getLineAndCharacterOfPosition(nd.getStart(sf)).line + 1;
+        if (!nm && ts.isVariableDeclaration(nd.parent) && ts.isIdentifier(nd.parent.name)) {
+          nm = nd.parent.name.text;
+          ln = sf.getLineAndCharacterOfPosition(nd.parent.getStart(sf)).line + 1;
+        }
+        const gNode = nm ? (byLineName.get(`${ln}\0${nm}`) ?? nodes.find((x) => x.name === nm && Math.abs((x.line ?? 0) - ln) <= 1)) : null;
+        if (gNode && !map.has(gNode.id)) {
+          const params = (nd.parameters ?? []).map((p) => ({
+            name: ts.isIdentifier(p.name) ? p.name.text : p.name.getText(sf),
+            required: !p.questionToken && !p.initializer && !p.dotDotDotToken,
+            type: p.type ? p.type.getText(sf).trim() : null,
+          }));
+          const returnType = nd.type ? nd.type.getText(sf).trim() : null;
+          map.set(gNode.id, { params, returnType, exported: exported.has(gNode.name) });
+        }
+      }
+      ts.forEachChild(nd, visit);
+    };
+    visit(sf);
+  }
+
+  return { signatures: map, exportedNamesByFile, importedNamesByFile, getSf };
+}
+
+function summarizeNodeBrief(node, graph) {
+  if (!node) return null;
+  const appId = node.file && graph?._apps ? ownerOf(graph._apps, node.file) : null;
+  const ctx = node.file ? (contextOf(graph, node.file)?.category ?? 'production') : null;
+  return {
+    id: node.id,
+    name: node.name ?? node.id,
+    type: canonicalLabel(node.type),
+    file: node.file ?? null,
+    line: node.line ?? null,
+    endLine: node.endLine ?? null,
+    application: appId,
+    context: ctx,
+    summary: node.summary ?? null,
+  };
+}
+
+function countCallArgumentsAtLine(sf, line, calleeName) {
+  if (!sf || !line) return null;
+  let argCount = null;
+  const visit = (node) => {
+    if (argCount !== null) return;
+    if (ts.isCallExpression(node)) {
+      const ln = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      const callee = ts.isIdentifier(node.expression)
+        ? node.expression.text
+        : ts.isPropertyAccessExpression(node.expression)
+          ? node.expression.name.text
+          : null;
+      if (Math.abs(ln - line) <= 1 && (!calleeName || callee === calleeName)) {
+        argCount = node.arguments.length;
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return argCount;
+}
+
+/**
+ * Compute deterministic unified Change Intelligence Report v1 comparing two repository states.
+ */
+export function buildChangeReport({
+  beforeGraph,
+  afterGraph,
+  beforeFiles = {},
+  afterFiles = {},
+  base = 'HEAD',
+  target = 'WORKTREE',
+  renames = [],
+  diagnostics = [],
+} = {}) {
+  if (!beforeGraph && !afterGraph) {
+    throw new Error('At least one graph snapshot is required to compute a change report');
+  }
+
+  const cleanBefore = Object.create(null);
+  const cleanAfter = Object.create(null);
+  for (const [k, v] of Object.entries(beforeFiles ?? {})) cleanBefore[clean(k)] = String(v ?? '');
+  for (const [k, v] of Object.entries(afterFiles ?? {})) cleanAfter[clean(k)] = String(v ?? '');
+
+  const older = new Map((beforeGraph?.nodes ?? []).map((n) => [n.id, n]));
+  const newer = new Map((afterGraph?.nodes ?? []).map((n) => [n.id, n]));
+  const beforeFileMap = beforeGraph?.files ?? {};
+  const afterFileMap = afterGraph?.files ?? {};
+  const allFilePaths = new Set([...Object.keys(beforeFileMap), ...Object.keys(afterFileMap)]);
+
+  const renamedByNew = new Map(renames.map((r) => [clean(r.to), clean(r.from)]));
+  const renamedByOld = new Map(renames.map((r) => [clean(r.from), clean(r.to)]));
+
+  const fileChanges = [];
+  const formattingOnlyFiles = new Set();
+
+  for (const f of [...allFilePaths].sort()) {
+    const inBefore = Object.hasOwn(beforeFileMap, f);
+    const inAfter = Object.hasOwn(afterFileMap, f);
+    if (!inBefore && inAfter) {
+      if (renamedByNew.has(f)) {
+        fileChanges.push({ status: 'renamed', file: f, previousFile: renamedByNew.get(f) });
+      } else {
+        fileChanges.push({ status: 'added', file: f });
+      }
+    } else if (inBefore && !inAfter) {
+      if (!renamedByOld.has(f)) fileChanges.push({ status: 'removed', file: f });
+    } else if ((typeof beforeFileMap[f] === 'object' ? (beforeFileMap[f]?.hash ?? JSON.stringify(beforeFileMap[f])) : beforeFileMap[f]) !==
+               (typeof afterFileMap[f] === 'object' ? (afterFileMap[f]?.hash ?? JSON.stringify(afterFileMap[f])) : afterFileMap[f])) {
+      const ext = path.posix.extname(f).toLowerCase();
+      const rawA = cleanBefore[f];
+      const rawB = cleanAfter[f];
+      if (rawA !== undefined && rawB !== undefined && rawA === rawB) continue;
+      if (rawA !== undefined && rawB !== undefined && normalizeCodeNoise(rawA, ext) === normalizeCodeNoise(rawB, ext)) {
+        formattingOnlyFiles.add(f);
+        fileChanges.push({ status: 'modified', file: f, formattingOnly: true });
+      } else {
+        fileChanges.push({ status: 'modified', file: f, formattingOnly: false });
+      }
+    }
+  }
+
+  const changedFileSet = new Set(fileChanges.map((c) => c.file));
+  const diff = (beforeGraph && afterGraph)
+    ? diffGraphs(beforeGraph, afterGraph, { includeFiles: true })
+    : { addedNodes: [], removedNodes: [], changedNodes: [], renamedNodes: [], addedEdges: [], removedEdges: [] };
+
+  const beforeSigs = extractJsDeclSignatureMap(beforeGraph, cleanBefore);
+  const afterSigs = extractJsDeclSignatureMap(afterGraph, cleanAfter);
+
+  const symbolChanges = [];
+  const findings = [];
+  const affectedNodesMap = new Map();
+  const affectedServicesSet = new Set();
+  const collectedPaths = [];
+  const pathKeys = new Set();
+
+  const fallbackFileOwners = new Map();
+  for (const g of [beforeGraph, afterGraph]) {
+    if (!g || g._apps) continue;
+    const nt = new Map((g.nodes ?? []).map((n) => [n.id, canonicalLabel(n.type)]));
+    const parentOf = new Map();
+    for (const e of g.edges ?? []) {
+      if (canonicalLabel(e.label) === 'belongs_to') parentOf.set(e.target, e.source);
+    }
+    const fMap = new Map();
+    for (const [child] of parentOf) {
+      if (!child.startsWith('file:')) continue;
+      let cur = child;
+      const seen = new Set();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        const t = nt.get(cur);
+        if (t === 'application' || t === 'service') { fMap.set(child.slice(5), cur); break; }
+        cur = parentOf.get(cur);
+      }
+    }
+    fallbackFileOwners.set(g, fMap);
+  }
+
+  const recordServiceFromNode = (node, graphRef) => {
+    if (!node) return null;
+    if (canonicalLabel(node.type) === 'application' || canonicalLabel(node.type) === 'service') {
+      affectedServicesSet.add(JSON.stringify({ id: node.id, name: node.name ?? node.id }));
+      return node.id;
+    }
+    let appId = node.file && graphRef?._apps ? ownerOf(graphRef._apps, node.file) : null;
+    if (!appId && node.file && graphRef && fallbackFileOwners.has(graphRef)) {
+      appId = fallbackFileOwners.get(graphRef).get(clean(node.file)) ?? null;
+    }
+    if (appId) {
+      const appNode = (graphRef?.nodes ?? []).find((x) => x.id === appId);
+      affectedServicesSet.add(JSON.stringify({ id: appId, name: appNode?.name ?? appId }));
+    }
+    return appId;
+  };
+
+  const DECLARATION_TYPES = new Set([
+    'function', 'method', 'class', 'component', 'hook', 'server_action',
+    'route', 'endpoint', 'webhook', 'controller', 'middleware', 'guard',
+    'interface', 'type_alias', 'enum', 'exported_constant', 'table', 'column', 'model',
+  ]);
+
+  const renamedOldIds = new Set(diff.renamedNodes.map((r) => r.fromId));
+  const renamedNewIds = new Set(diff.renamedNodes.map((r) => r.toId));
+
+  for (const r of diff.renamedNodes) {
+    if (!DECLARATION_TYPES.has(canonicalLabel(older.get(r.fromId)?.type))) continue;
+    symbolChanges.push({
+      status: 'renamed',
+      nodeId: r.toId,
+      previousId: r.fromId,
+      name: r.toName,
+      previousName: r.fromName,
+      type: canonicalLabel(newer.get(r.toId)?.type),
+      file: r.file,
+      line: newer.get(r.toId)?.line ?? null,
+    });
+  }
+
+  for (const n of diff.addedNodes) {
+    if (!DECLARATION_TYPES.has(canonicalLabel(n.type))) continue;
+    if (renamedNewIds.has(n.id)) continue;
+    symbolChanges.push({
+      status: 'added',
+      nodeId: n.id,
+      name: n.name ?? n.id,
+      type: canonicalLabel(n.type),
+      file: n.file ?? null,
+      line: n.line ?? null,
+    });
+  }
+
+  for (const n of diff.removedNodes) {
+    if (!DECLARATION_TYPES.has(canonicalLabel(n.type))) continue;
+    if (renamedOldIds.has(n.id)) continue;
+    symbolChanges.push({
+      status: 'removed',
+      nodeId: n.id,
+      name: n.name ?? n.id,
+      type: canonicalLabel(n.type),
+      file: n.file ?? null,
+      line: n.line ?? null,
+    });
+  }
+
+  // Detect body modifications (via symbolHash) and signature diffs for surviving symbols
+  for (const n of newer.values()) {
+    if (!n.file || !DECLARATION_TYPES.has(canonicalLabel(n.type)) || renamedNewIds.has(n.id)) continue;
+    const prev = older.get(n.id);
+    if (!prev) continue;
+    if (formattingOnlyFiles.has(clean(n.file))) continue;
+
+    const hashChanged = typeof prev.symbolHash === 'string' && typeof n.symbolHash === 'string' && prev.symbolHash !== n.symbolHash;
+    const propChanged = ['name', 'type', 'path', 'method', 'signature'].some((k) => prev[k] !== n[k]);
+    const bSig = beforeSigs.signatures.get(n.id);
+    const aSig = afterSigs.signatures.get(n.id);
+    const sigChanged = bSig && aSig && (
+      JSON.stringify(bSig.params) !== JSON.stringify(aSig.params) ||
+      bSig.returnType !== aSig.returnType
+    );
+
+    if (hashChanged || propChanged || sigChanged) {
+      let snippetSame = false;
+      if (hashChanged && !propChanged && !sigChanged && cleanBefore[clean(n.file)] && cleanAfter[clean(n.file)] && prev.line && n.line) {
+        const prevLines = cleanBefore[clean(n.file)].split(/\r?\n/).slice(prev.line - 1, prev.endLine ?? prev.line).join('\n');
+        const nextLines = cleanAfter[clean(n.file)].split(/\r?\n/).slice(n.line - 1, n.endLine ?? n.line).join('\n');
+        const ext = path.posix.extname(n.file).toLowerCase();
+        if (normalizeCodeNoise(prevLines, ext) === normalizeCodeNoise(nextLines, ext)) {
+          snippetSame = true;
+        }
+      }
+      if (snippetSame) continue;
+
+      symbolChanges.push({
+        status: 'modified',
+        nodeId: n.id,
+        name: n.name ?? n.id,
+        type: canonicalLabel(n.type),
+        file: n.file ?? null,
+        line: n.line ?? null,
+        signatureChanged: Boolean(sigChanged),
+        beforeSignature: bSig ?? null,
+        afterSignature: aSig ?? null,
+      });
+    }
+  }
+
+  // Dual-graph impact traversal: removed in BEFORE (filtered against surviving AFTER nodes), modified/added in AFTER
+  const changedSymbolIds = symbolChanges.map((s) => s.nodeId);
+  for (const ch of symbolChanges.slice(0, 24)) {
+    const isRemoved = ch.status === 'removed';
+    const refGraph = isRemoved ? beforeGraph : afterGraph;
+    const originNode = (isRemoved ? older : newer).get(ch.nodeId);
+    if (!originNode || !refGraph) continue;
+    recordServiceFromNode(originNode, refGraph);
+
+    let hits = [];
+    try {
+      hits = impact(refGraph, originNode.id, { maxDepth: 6, scope: 'all' });
+    } catch {
+      hits = [];
+    }
+
+    const validHits = isRemoved
+      ? hits.filter((h) => !h.node.file || Object.hasOwn(afterFileMap, clean(h.node.file)) || newer.has(h.node.id))
+      : hits;
+
+    for (const h of validHits) {
+      if (affectedNodesMap.size < MAX_AFFECTED_NODES) {
+        affectedNodesMap.set(h.node.id, {
+          ...summarizeNodeBrief(h.node, refGraph),
+          hops: h.hops,
+          crossService: h.crossService,
+          confidence: h.confidence,
+        });
+      }
+      recordServiceFromNode(h.node, refGraph);
+      if (collectedPaths.length < MAX_PATHS && h.path?.length >= 2) {
+        const pk = `${isRemoved ? 'before' : 'after'}:${h.path.join('->')}`;
+        if (!pathKeys.has(pk)) {
+          pathKeys.add(pk);
+          collectedPaths.push({
+            revision: isRemoved ? base : target,
+            originId: originNode.id,
+            targetId: h.node.id,
+            crossService: h.crossService,
+            path: h.path,
+            nodes: h.path.map((id) => summarizeNodeBrief((isRemoved ? older : newer).get(id), refGraph)).filter(Boolean),
+          });
+        }
+      }
+    }
+
+    // Check added required parameters against surviving callers
+    if (ch.status === 'modified' && ch.beforeSignature && ch.afterSignature) {
+      const prevReq = ch.beforeSignature.params.filter((p) => p.required).length;
+      const nextReq = ch.afterSignature.params.filter((p) => p.required).length;
+      if (nextReq > prevReq) {
+        const directCallers = validHits.filter((h) => h.hops === 1 && h.relations.some((r) => r.label === 'calls'));
+        const incompatible = [];
+        for (const dc of directCallers) {
+          const sf = dc.node.file ? afterSigs.getSf(dc.node.file) : null;
+          const callLine = dc.relations[0]?.evidence?.line ?? dc.node.line;
+          const argsPassed = countCallArgumentsAtLine(sf, callLine, ch.name);
+          if (argsPassed === null || argsPassed < nextReq) {
+            incompatible.push({
+              id: dc.node.id,
+              name: dc.node.name,
+              file: dc.node.file,
+              line: callLine,
+              argsPassed,
+              requiredArgs: nextReq,
+              context: dc.context,
+            });
+          }
+        }
+        if (incompatible.length) {
+          findings.push({
+            id: `signature:required-param:${ch.nodeId}`,
+            category: 'signature-breaking',
+            severity: incompatible.some((c) => (c.context?.category ?? c.context) === 'production') ? 'HIGH' : 'MEDIUM',
+            confidence: 'confirmed',
+            title: `Added required parameter on ${ch.name}() (${prevReq} → ${nextReq} required)`,
+            explanation: `${ch.name} now requires ${nextReq} parameter(s) (previously ${prevReq}); ${incompatible.length} caller(s) pass fewer arguments.`,
+            file: ch.file,
+            line: ch.line,
+            before: { requiredParams: prevReq, params: ch.beforeSignature.params },
+            after: { requiredParams: nextReq, params: ch.afterSignature.params },
+            nodeIds: [ch.nodeId, ...incompatible.map((c) => c.id)],
+            consumers: incompatible,
+            remediation: `Make the new parameter optional or update ${incompatible.length} caller(s).`,
+          });
+        }
+      }
+    }
+
+    // Check removed declaration with surviving consumers
+    if (isRemoved && canonicalLabel(originNode.type) !== 'route') {
+      const prodHits = validHits.filter((h) => h.hops <= 2 && ((h.context?.category ?? h.context) === 'production'));
+      if (prodHits.length) {
+        findings.push({
+          id: `symbol:removed-used:${originNode.id}`,
+          category: 'removed-used-symbol',
+          severity: 'HIGH',
+          confidence: 'confirmed',
+          title: `Removed ${canonicalLabel(originNode.type)} "${originNode.name}" still has surviving consumers`,
+          explanation: `${originNode.name} (${originNode.file}:${originNode.line ?? 1}) was removed while ${prodHits.length} consumer(s) in ${target} still depend on it.`,
+          file: originNode.file,
+          line: originNode.line,
+          before: summarizeNodeBrief(originNode, beforeGraph),
+          after: null,
+          nodeIds: [originNode.id, ...prodHits.map((h) => h.node.id)],
+          consumers: prodHits.map((h) => ({
+            id: h.node.id,
+            name: h.node.name,
+            file: h.node.file,
+            line: h.node.line,
+            context: h.context,
+          })),
+          remediation: `Restore ${originNode.name} or update surviving callers.`,
+        });
+      }
+    }
+  }
+
+  // Check removed exports with surviving imports in afterFiles
+  for (const [file, bExp] of beforeSigs.exportedNamesByFile) {
+    if (!Object.hasOwn(afterFileMap, file)) continue;
+    const aExp = afterSigs.exportedNamesByFile.get(file) ?? new Set();
+    for (const sym of bExp) {
+      if (aExp.has(sym)) continue;
+      const importers = [];
+      for (const [impFile, impList] of afterSigs.importedNamesByFile) {
+        if (impFile === file) continue;
+        const pointsToFile = (afterGraph?.edges ?? []).some((e) =>
+          canonicalLabel(e.label) === 'imports' && e.source === `file:${impFile}` && e.target === `file:${file}`,
+        );
+        if (!pointsToFile) continue;
+        for (const item of impList) {
+          if (item.imported === sym) {
+            importers.push({ id: `file:${impFile}`, name: impFile, file: impFile, line: item.line, context: contextOf(afterGraph, impFile)?.category ?? 'production' });
+          }
+        }
+      }
+      if (importers.length) {
+        const fid = `export:removed:${file}:${sym}`;
+        if (!findings.some((x) => x.id === fid)) {
+          findings.push({
+            id: fid,
+            category: 'removed-export',
+            severity: importers.some((i) => i.context === 'production') ? 'HIGH' : 'MEDIUM',
+            confidence: 'confirmed',
+            title: `Removed export "${sym}" from ${file} with surviving import(s)`,
+            explanation: `Export \`${sym}\` was removed from \`${file}\` while ${importers.length} file(s) still import it.`,
+            file,
+            line: null,
+            before: { export: sym, file },
+            after: null,
+            nodeIds: [`file:${file}`, ...importers.map((i) => i.id)],
+            consumers: importers,
+            remediation: `Re-export \`${sym}\` from \`${file}\` or update its importers.`,
+          });
+        }
+      }
+    }
+  }
+
+  // Flag API Contract diffs (Express, Next.js, FastAPI <-> fetch/Axios/components)
+  const { contractDiffs, findings: contractFindings } = diffApiContracts({
+    beforeGraph,
+    beforeFiles: cleanBefore,
+    afterGraph,
+    afterFiles: cleanAfter,
+  });
+  for (const cf of contractFindings) {
+    findings.push(cf);
+    for (const c of cf.consumers ?? []) {
+      const node = newer.get(c.id) ?? older.get(c.id);
+      if (node) {
+        recordServiceFromNode(node, newer.has(c.id) ? afterGraph : beforeGraph);
+        if (!affectedNodesMap.has(node.id) && affectedNodesMap.size < MAX_AFFECTED_NODES) {
+          affectedNodesMap.set(node.id, { ...summarizeNodeBrief(node, afterGraph), hops: 1, crossService: true, confidence: 'confirmed' });
+        }
+      }
+    }
+  }
+
+  // Shared multi-service modification severity check
+  const affectedServices = [...affectedServicesSet]
+    .map((s) => JSON.parse(s))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  if (affectedServices.length >= 2 && !findings.some((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH')) {
+    const sharedMod = symbolChanges.find((c) => c.status === 'modified');
+    if (sharedMod) {
+      findings.push({
+        id: `cross-service:modified:${sharedMod.nodeId}`,
+        category: 'cross-service-change',
+        severity: 'MEDIUM',
+        confidence: 'inferred',
+        title: `Modified "${sharedMod.name}" impacts ${affectedServices.length} services`,
+        explanation: `Changes to \`${sharedMod.name}\` propagate across ${affectedServices.map((s) => s.name).join(', ')}.`,
+        file: sharedMod.file,
+        line: sharedMod.line,
+        before: null,
+        after: null,
+        nodeIds: [sharedMod.nodeId, ...affectedNodesMap.keys()].slice(0, 20),
+        consumers: [],
+      });
+    }
+  }
+
+  // Ensure every non-formatting behavioral change still emits at least a LOW/INFO informational finding if no higher finding exists for it
+  if (!findings.length && symbolChanges.length) {
+    const top = symbolChanges[0];
+    findings.push({
+      id: `change:localized:${top.nodeId}`,
+      category: top.status === 'added' ? 'symbol-added' : 'localized-change',
+      severity: top.status === 'added' ? 'INFO' : 'LOW',
+      confidence: 'confirmed',
+      title: `${top.status[0].toUpperCase()}${top.status.slice(1)} ${top.type} "${top.name}"`,
+      explanation: affectedNodesMap.size
+        ? `Localized change with ${affectedNodesMap.size} downstream node(s) and no detected breaking contracts.`
+        : `Localized change with no identified downstream incompatibilities.`,
+      file: top.file,
+      line: top.line,
+      before: null,
+      after: null,
+      nodeIds: [top.nodeId],
+      consumers: [],
+    });
+  }
+
+  findings.sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9) || a.id.localeCompare(b.id));
+
+  // Select affected tests
+  const affectedTests = selectAffectedTests({
+    beforeGraph,
+    afterGraph,
+    changedNodeIds: [...new Set([...changedSymbolIds, ...affectedNodesMap.keys()])],
+    changedFiles: [...changedFileSet],
+    files: Object.keys(cleanAfter).length ? cleanAfter : cleanBefore,
+  });
+
+  const normalizedFindings = findings.map((f) => {
+    const rawConsumers = f.affectedConsumers ?? f.consumers ?? [];
+    return {
+      ...f,
+      location: f.location ? { ...f.location } : (f.file ? { file: f.file, line: f.line ?? null } : null),
+      affectedConsumers: rawConsumers.map((c) => ({ ...c })),
+      consumers: rawConsumers.map((c) => ({ ...c })),
+      suggestedRemediation: f.suggestedRemediation ?? f.remediation ?? null,
+      paths: Array.isArray(f.paths) ? f.paths.map((p) => (Array.isArray(p) ? [...p] : p)) : [],
+    };
+  });
+
+  const breakingChanges = normalizedFindings.filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH').length;
+  const potentialBreakages = normalizedFindings.filter((f) => f.severity === 'MEDIUM').length;
+  const affectedNodes = [...affectedNodesMap.values()];
+
+  return {
+    version: 1,
+    base,
+    target,
+    summary: {
+      filesChanged: fileChanges.length,
+      filesAdded: fileChanges.filter((c) => c.status === 'added').length,
+      filesRemoved: fileChanges.filter((c) => c.status === 'removed').length,
+      filesModified: fileChanges.filter((c) => c.status === 'modified').length,
+      filesRenamed: fileChanges.filter((c) => c.status === 'renamed').length,
+      symbolsChanged: symbolChanges.length,
+      symbolsAdded: symbolChanges.filter((c) => c.status === 'added').length,
+      symbolsRemoved: symbolChanges.filter((c) => c.status === 'removed').length,
+      symbolsModified: symbolChanges.filter((c) => c.status === 'modified').length,
+      symbolsRenamed: symbolChanges.filter((c) => c.status === 'renamed').length,
+      affectedNodes: affectedNodes.length,
+      affectedServices: affectedServices.length,
+      breakingChanges,
+      potentialBreakages,
+      affectedTests: affectedTests.totalFiles,
+    },
+    fileChanges,
+    changes: symbolChanges,
+    contractDiffs,
+    findings: normalizedFindings,
+    affectedNodes,
+    affectedServices,
+    affectedTests,
+    paths: collectedPaths,
+    graphDiff: {
+      addedNodeIds: diff.addedNodes.map((n) => n.id),
+      removedNodeIds: diff.removedNodes.map((n) => n.id),
+      modifiedNodeIds: symbolChanges.filter((c) => c.status === 'modified').map((c) => c.nodeId),
+      renamedNodes: diff.renamedNodes,
+      removedNodes: diff.removedNodes.slice(0, 60).map((n) => summarizeNodeBrief(n, beforeGraph)),
+    },
+    diagnostics,
+  };
+}
+
+/**
+ * Load & analyze two repository states (`HEAD -> WORKTREE`, `HEAD -> INDEX`, or `COMMIT A -> COMMIT B`)
+ * without modifying `.weavex`'s `WORKTREE` row or the user's working directory.
+ */
+export async function analyzeChangeReport({
+  root,
+  store = null,
+  base = 'HEAD',
+  target = 'WORKTREE',
+  analysisMode = undefined,
+  pythonBin = undefined,
+} = {}) {
+  const absRoot = path.resolve(root);
+  const resolvedHead = headRevision(absRoot);
+  const actualBase = base === 'HEAD' ? (resolvedHead === 'UNBORN' ? null : resolvedHead) : base;
+
+  const loadSnapshot = async (rev) => {
+    if (!rev) {
+      return {
+        graph: { nodes: [], edges: [], files: {}, unresolved: [], diagnostics: [] },
+        files: Object.create(null),
+        diagnostics: [],
+      };
+    }
+    if (rev === 'WORKTREE') {
+      // Read-only WORKTREE snapshot resolution: reuse store cache only if compatible and never mutate WORKTREE row or watcher cache.
+      const files = readEligibleWorktreeFiles(absRoot);
+      const head = headRevision(absRoot);
+      const key = fingerprintTree(head, files);
+      const saved = store?.load('WORKTREE') ?? null;
+      const cap = computeAnalysisCapability(files, {
+        analysisMode: analysisMode ?? analyze.analysisMode,
+        pythonBin: pythonBin ?? analyze.pythonBin,
+        pipelineVersion: analyze.pipelineVersion,
+        bypassCache: true,
+      });
+      const compatible = Boolean(
+        saved &&
+        saved.worktreeKey === key &&
+        saved.pipelineVersion === analyze.pipelineVersion &&
+        (!analyze.supportsAnalysisCapability || (
+          saved.analysis?.mode === cap.mode &&
+          saved.analysis?.capabilityKey === cap.capabilityKey
+        )),
+      );
+      const graph = compatible
+        ? saved
+        : await analyze(files, saved, null, {
+            analysisMode: cap.mode,
+            ...(pythonBin !== undefined ? { pythonBin } : {}),
+          });
+      if (!graph.worktreeKey) graph.worktreeKey = key;
+      return { graph, files, diagnostics: [] };
+    }
+    if (rev === 'INDEX') {
+      // Never write INDEX into `store` WORKTREE slot!
+      const staged = readStagedFiles(absRoot);
+      const diagnostics = [];
+      if (staged.unmerged.length) {
+        diagnostics.push({ kind: 'unmerged-index', files: staged.unmerged, message: `${staged.unmerged.length} unmerged index path(s)` });
+      }
+      const graph = await analyze(staged.files, null, null, { analysisMode, pythonBin });
+      return { graph, files: staged.files, diagnostics, renames: staged.renames };
+    }
+    // Git commit SHA or ref
+    const files = treeFiles(absRoot, rev);
+    const saved = store?.load(rev);
+    let graph;
+    if (saved && saved.pipelineVersion === analyze.pipelineVersion && (!analysisMode || saved.analysis?.mode === analysisMode)) {
+      graph = saved;
+    } else {
+      graph = await analyze(files, null, null, { analysisMode, pythonBin });
+      if (store && /^[0-9a-f]{40}$/i.test(rev)) {
+        try { store.save(rev, graph); } catch {}
+      }
+    }
+    return { graph, files, diagnostics: [] };
+  };
+
+  const beforeState = await loadSnapshot(actualBase);
+  const afterState = await loadSnapshot(target);
+  const renames = afterState.renames ?? (actualBase ? detectGitRenames(absRoot, actualBase, target) : []);
+
+  return buildChangeReport({
+    beforeGraph: beforeState.graph,
+    afterGraph: afterState.graph,
+    beforeFiles: beforeState.files,
+    afterFiles: afterState.files,
+    base: base === 'HEAD' ? (resolvedHead === 'UNBORN' ? 'EMPTY' : 'HEAD') : base,
+    target,
+    renames,
+    diagnostics: [...(beforeState.diagnostics ?? []), ...(afterState.diagnostics ?? [])],
+  });
+}
+
+/**
+ * Format ChangeReport into readable terminal output for `weavex check`.
+ */
+export function formatChangeReportText(report, { explain = false } = {}) {
+  const s = report.summary;
+  const lines = [];
+  lines.push('◆ WEAVEX CHECK');
+  lines.push('');
+  lines.push(`Comparing ${report.base} → ${report.target}`);
+  lines.push(`${s.filesChanged} file${s.filesChanged === 1 ? '' : 's'} changed · ${s.symbolsChanged} symbol${s.symbolsChanged === 1 ? '' : 's'} changed · ${s.affectedServices} service${s.affectedServices === 1 ? '' : 's'} affected`);
+  lines.push('');
+
+  const actionable = report.findings.filter((f) => f.severity !== 'INFO');
+  if (!actionable.length && s.breakingChanges === 0) {
+    lines.push('No breaking changes detected.');
+  }
+
+  for (const f of report.findings.slice(0, explain ? 25 : 8)) {
+    if (!explain && f.severity === 'INFO' && actionable.length) continue;
+    const tag = f.severity === 'CRITICAL' ? 'CRITICAL RISK'
+      : f.severity === 'HIGH' ? 'HIGH RISK'
+      : f.severity === 'MEDIUM' ? 'MEDIUM RISK'
+      : f.severity;
+    lines.push(tag);
+    lines.push(f.title);
+    if (explain && f.explanation) lines.push(`  ${f.explanation}`);
+    if (f.consumers?.length) {
+      lines.push('  Affected consumers');
+      f.consumers.slice(0, 10).forEach((c, idx, arr) => {
+        const branch = idx === arr.length - 1 ? '└──' : '├──';
+        lines.push(`    ${branch} ${c.file ?? c.name}${c.line ? ':' + c.line : ''}${c.field ? ` (reads ${c.field})` : ''}`);
+      });
+    }
+    if (explain && f.remediation) lines.push(`  Remediation: ${f.remediation}`);
+    lines.push('');
+  }
+
+  if (report.affectedTests?.tests?.length) {
+    lines.push('Suggested tests');
+    for (const t of report.affectedTests.tests.slice(0, 8)) {
+      lines.push(`  ✓ ${t.file}`);
+    }
+    if (report.affectedTests.commands?.length) {
+      lines.push(`  Run: ${report.affectedTests.commands.map((c) => c.command).join(' && ')}`);
+    }
+    lines.push('');
+  } else {
+    lines.push('Suggested tests: No statically linked tests identified.');
+  }
+
+  if (!explain && report.findings.length) {
+    lines.push('Run weavex check --explain for details.');
+  }
+  return lines.join('\n').trimEnd();
+}

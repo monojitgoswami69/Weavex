@@ -218,7 +218,7 @@ test('Test G & H: CLI --analysis flag, doctor, status, cache separation, summary
       /Invalid analysis mode/,
     );
 
-    // Seed an AI summary in WORKTREE, then switch mode to `auto`: cache separation must re-run auto AND preserve valid summary!
+    // Seed legacy enrichment metadata in WORKTREE, then switch mode to `auto`: cache separation must re-run auto AND strip legacy fields!
     store = openStore(repoDir);
     const savedStruct = store.load('WORKTREE');
     assert.equal(savedStruct.analysis.mode, 'structural');
@@ -235,7 +235,8 @@ test('Test G & H: CLI --analysis flag, doctor, status, cache separation, summary
     const savedAuto = store.load('WORKTREE');
     assert.equal(savedAuto.analysis.mode, 'auto');
     const calcAfter = savedAuto.nodes.find((n) => n.id === 'function:app/lib.py:calc');
-    assert.equal(calcAfter.summary, 'Returns baseline constant.');
+    assert.ok(calcAfter);
+    assert.equal(calcAfter.summary, undefined);
 
     server = await startServer({ root: repoDir, store, port: 0, openBrowser: false, enableWatch: false });
     const healthRes = await fetch(`${server.url}/api/health`);

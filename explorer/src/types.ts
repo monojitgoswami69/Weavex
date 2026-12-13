@@ -27,8 +27,10 @@ export interface WeavexNode {
   className?: string;
   method?: string;
   path?: string;
-  summary?: string;
-  summaryDigest?: string;
+  signature?: string;
+  params?: string[];
+  returnType?: string;
+  docstring?: string;
   tags?: string[];
   metadata?: Record<string, unknown>;
 }
@@ -96,6 +98,11 @@ export interface GraphDeltaPayload {
 
 export interface RevisionMeta {
   revision: string;
+  sha?: string;
+  shortSha?: string;
+  message?: string;
+  author?: string;
+  timestamp?: string;
   createdAt?: string;
   updatedAt?: string;
   nodeCount?: number | null;
@@ -103,6 +110,102 @@ export interface RevisionMeta {
   fileCount?: number | null;
   unresolvedCount?: number | null;
   schemaVersion?: number;
+}
+
+export interface ChangeFinding {
+  id: string;
+  category: string;
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO';
+  confidence: string;
+  title: string;
+  explanation: string;
+  location?: { file?: string | null; line?: number | null } | null;
+  nodeIds?: string[];
+  affectedConsumers?: Array<{
+    nodeId?: string;
+    name?: string;
+    file?: string | null;
+    line?: number | null;
+    relation?: string;
+    crossService?: boolean;
+    application?: string | null;
+    staleFields?: string[];
+  }>;
+  paths?: string[][];
+  suggestedRemediation?: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface ContractDiff {
+  endpointId?: string;
+  method?: string;
+  path?: string;
+  status: string;
+  breaking: boolean;
+  removedFields?: string[];
+  addedFields?: string[];
+  renamedHints?: Array<{ from: string; to: string }>;
+  consumers?: Array<{
+    consumerId?: string;
+    consumerName?: string;
+    file?: string | null;
+    line?: number | null;
+    readsFields?: string[];
+    staleFields?: string[];
+    safe?: boolean;
+  }>;
+}
+
+export interface AffectedTestItem {
+  file: string;
+  runner: string;
+  reasons: string[];
+  nodeIds?: string[];
+  direct?: boolean;
+  command?: string;
+}
+
+export interface ChangeReport {
+  version: number;
+  base: string;
+  target: string;
+  summary: {
+    filesChanged: number;
+    filesAdded?: number;
+    filesRemoved?: number;
+    filesModified?: number;
+    filesRenamed?: number;
+    symbolsChanged: number;
+    symbolsAdded?: number;
+    symbolsRemoved?: number;
+    symbolsModified?: number;
+    symbolsRenamed?: number;
+    affectedNodes: number;
+    affectedServices: number;
+    breakingChanges: number;
+    potentialBreakages?: number;
+    affectedTests: number;
+  };
+  fileChanges?: Array<{ status: string; file: string; previousFile?: string; formattingOnly?: boolean }>;
+  changes?: Array<{ status: string; nodeId?: string; name?: string; type?: string; file?: string; line?: number | null }>;
+  contractDiffs?: ContractDiff[];
+  findings: ChangeFinding[];
+  affectedNodes?: Array<{ id: string; name: string; type: string; file?: string | null; line?: number | null }>;
+  affectedServices?: Array<{ id: string; name: string }>;
+  affectedTests?: {
+    totalFiles: number;
+    tests: AffectedTestItem[];
+    commands: Array<string | { runner: string; command: string; files?: string[] }>;
+    summary?: string;
+  };
+  paths?: string[][];
+  graphDiff?: {
+    addedNodeIds?: string[];
+    removedNodeIds?: string[];
+    modifiedNodeIds?: string[];
+    removedNodes?: Array<{ id: string; name: string; type: string; file?: string | null; line?: number | null }>;
+  };
 }
 
 export interface ImpactResult {
@@ -155,24 +258,12 @@ export interface AssistantResponse {
   configured: boolean;
   mode: string;
   answer: string;
+  providerError?: string;
   nodes?: Array<{ id: string; name: string; type: string; file?: string | null; line?: number | null }>;
   highlightIds?: string[];
   highlightPath?: string[];
   focusNodeId?: string | null;
   toolCalls?: Array<{ name: string; args: Record<string, unknown>; resultCount?: number | null; error?: string }>;
-}
-
-export interface EnrichmentStatus {
-  configured: boolean;
-  enabled: boolean;
-  mode: 'metadata' | 'source';
-  status: 'idle' | 'running' | 'completed' | 'failed';
-  completed: number;
-  failed: number;
-  cached: number;
-  total: number;
-  pending: number;
-  message?: string;
 }
 
 export type ThemeMode = 'dark' | 'light';

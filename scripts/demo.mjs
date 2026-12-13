@@ -9,26 +9,6 @@ import { sync } from '../src/sync.mjs';
 import { createWorktreeAnalyzer } from '../src/worktree.mjs';
 
 const flags = process.argv.slice(2);
-if (!flags.includes('--local') && !flags.includes('--enrich')) {
-  // A plain demo must be offline even when the user's shell has a cloud key.
-  delete process.env.WEAVEX_AI_URL;
-}
-if (flags.includes('--local')) {
-  Object.assign(process.env, {
-    WEAVEX_AI_URL: 'http://127.0.0.1:11434/v1/chat/completions',
-    WEAVEX_AI_MODEL: process.env.WEAVEX_DEMO_MODEL || 'qwen3.5:9b',
-    WEAVEX_AI_MODE: 'source', WEAVEX_AI_REASONING_EFFORT: 'none',
-    WEAVEX_AI_CONCURRENCY: '1', WEAVEX_AI_REQUEST_TIMEOUT_MS: '45000',
-    WEAVEX_AI_TOTAL_TIMEOUT_MS: '180000', WEAVEX_AI_TIMEOUT_MS: '45000',
-  });
-  delete process.env.WEAVEX_AI_KEY;
-}
-const useAI = flags.includes('--enrich') || flags.includes('--local');
-if (useAI && (!process.env.WEAVEX_AI_MODEL || !process.env.WEAVEX_AI_URL)) {
-  throw new Error('Set WEAVEX_AI_URL and WEAVEX_AI_MODEL or run npm run demo -- --local with Ollama.');
-}
-// Keep the walkthrough focused on the four nodes in the request chain.
-if (useAI) process.env.WEAVEX_AI_MAX_REQUESTS ??= '4';
 const root = mkdtempSync(join(tmpdir(), 'weavex-orders-'));
 const git = (...args) => execFileSync('git', args, { cwd: root });
 const write = (file, data) => writeFileSync(join(root, file), typeof data === 'string' ? data : JSON.stringify(data));
@@ -63,9 +43,9 @@ git('-c', 'user.name=Weavex Demo', '-c', 'user.email=demo@example.invalid', '-c'
 initStore(root);
 const store = openStore(root);
 await sync(root, store, createWorktreeAnalyzer({ store }));
-const server = await startServer({ root, store, enableEnrich: useAI, openBrowser: !flags.includes('--no-open') });
+const server = await startServer({ root, store, openBrowser: !flags.includes('--no-open') });
 console.log('Search for loadOrders. Press Enter here to switch the filter from paid to shipped.');
-console.log('Then ask the Graph Assistant “What did I just change and what could break?”');
+console.log('Then ask Weavex Assistant “What did I just change and what could break?”');
 console.log('Press Enter again to restore the original filter. Type q to quit.');
 const input = createInterface({ input: process.stdin, output: process.stdout });
 let changed = false;

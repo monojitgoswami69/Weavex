@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef } from 'react';
 import type {
+  ChangeReport,
   ColorMode,
   DiffResponse,
   ImpactResult,
@@ -87,6 +88,7 @@ interface GraphViewProps {
   hiddenServices: string[];
   impactResults: ImpactResult[] | null;
   diff: DiffResponse | null;
+  changeReport?: ChangeReport | null;
   highlightIds: string[];
   highlightPath: string[];
   expandedClusters: string[];
@@ -394,6 +396,44 @@ export default function GraphView(props: GraphViewProps) {
     };
   }, [diff]);
 
+  const radarSets = useMemo(() => {
+    const rep = props.changeReport;
+    if (!rep) return null;
+    const added = new Set(rep.graphDiff?.addedNodeIds ?? []);
+    const modified = new Set(rep.graphDiff?.modifiedNodeIds ?? []);
+    const breaking = new Set<string>();
+    const affected = new Set<string>();
+    for (const f of rep.findings ?? []) {
+      const isHigh = f.severity === 'CRITICAL' || f.severity === 'HIGH';
+      for (const nid of f.nodeIds ?? []) {
+        if (isHigh) breaking.add(nid);
+        else if (f.severity === 'MEDIUM') affected.add(nid);
+      }
+      for (const c of f.affectedConsumers ?? []) {
+        if (!c?.nodeId) continue;
+        if (isHigh || (c.staleFields && c.staleFields.length > 0)) breaking.add(c.nodeId);
+        else affected.add(c.nodeId);
+      }
+    }
+    for (const cd of rep.contractDiffs ?? []) {
+      if (!cd.breaking) continue;
+      if (cd.endpointId) breaking.add(cd.endpointId);
+      for (const c of cd.consumers ?? []) {
+        if (c.consumerId && !c.safe) breaking.add(c.consumerId);
+      }
+    }
+    for (const an of rep.affectedNodes ?? []) {
+      if (!breaking.has(an.id)) affected.add(an.id);
+    }
+    const removedNodes = rep.graphDiff?.removedNodes ?? [];
+    if (!added.size && !modified.size && !breaking.size && !affected.size && !removedNodes.length) {
+      return null;
+    }
+    return { added, modified, breaking, affected, removedNodes };
+  }, [props.changeReport]);
+
+  const lastKnownPosRef = useRef<Map<string, { x: number; y: number }>>(new Map());
+
   const highlightSet = useMemo(() => new Set(highlightIds), [highlightIds]);
 
   const pathEdgeSet = useMemo(() => {
@@ -416,6 +456,7 @@ export default function GraphView(props: GraphViewProps) {
     focusMode,
     impactMap,
     diffSets,
+    radarSets,
     highlightSet,
     pathEdgeSet,
     hasImpact: Boolean(impactResults),
@@ -431,6 +472,7 @@ export default function GraphView(props: GraphViewProps) {
     focusMode,
     impactMap,
     diffSets,
+    radarSets,
     highlightSet,
     pathEdgeSet,
     hasImpact: Boolean(impactResults),
@@ -528,6 +570,9 @@ export default function GraphView(props: GraphViewProps) {
         pos[i * 2] = ov.x;
         pos[i * 2 + 1] = ov.y;
       }
+      if (Number.isFinite(pos[i * 2]) && Number.isFinite(pos[i * 2 + 1])) {
+        lastKnownPosRef.current.set(id, { x: pos[i * 2], y: pos[i * 2 + 1] });
+      }
     }
 
     const activeId = st.selectedId ?? (hoveredIdxRef.current >= 0 && hoveredIdxRef.current < V ? view.nodes.ids[hoveredIdxRef.current] : null);
@@ -580,7 +625,7 @@ export default function GraphView(props: GraphViewProps) {
       else baseW = 3.2;
       baseW += Math.min(3.5, Math.sqrt(deg) * 0.35);
 
-      nodeSizes[i * 2] = baseW;
+      nodeSizes[i * 2] = baseW * (V <= 900 ? 1.18 : 1);
       nodeSizes[i * 2 + 1] = 1;
 
       nodeShapes[i] = isHub ? SHAPE_INDEX.hexagon : (SHAPE_INDEX[typeName === 'application' || typeName === 'service' ? 'hexagon' : (GROUP_COLORS[grp] ? (grp === 'frontend' ? 'diamond' : grp === 'backend' ? 'hexagon' : grp === 'data' ? 'octagon' : grp === 'async' ? 'triangle' : grp === 'infra' ? 'pentagon' : grp === 'testing' ? 'ring' : grp === 'structure' ? 'square' : 'circle') : 'circle')] ?? 0);
@@ -612,7 +657,11 @@ export default function GraphView(props: GraphViewProps) {
         }
       } else if (st.highlightSet.size > 0) {
         if (st.highlightSet.has(id)) {
-          hex = '#38bdf8'; ring = 3; nodeSizes[i * 2 + 1] *= 1.3;
+          hex = st.radarSets?.breaking.has(id) ? '#ef4444' : '#38bdf8';
+          ring = 3;
+          nodeSizes[i * 2 + 1] *= 1.32;
+        } else if (st.radarSets?.breaking.has(id)) {
+          hex = '#ef4444'; ring = 2; alpha = 0.6;
         } else {
           alpha = 0.25;
         }
@@ -639,6 +688,16 @@ export default function GraphView(props: GraphViewProps) {
         } else {
           alpha = 0.22;
           ring = 0;
+        }
+      } else if (st.radarSets) {
+        if (st.radarSets.breaking.has(id)) {
+          hex = '#ef4444'; ring = 3; nodeSizes[i * 2 + 1] *= 1.32;
+        } else if (st.radarSets.added.has(id)) {
+          hex = '#10b981'; ring = 2; nodeSizes[i * 2 + 1] *= 1.24;
+        } else if (st.radarSets.modified.has(id)) {
+          hex = '#f59e0b'; ring = 2; nodeSizes[i * 2 + 1] *= 1.22;
+        } else if (st.radarSets.affected.has(id)) {
+          hex = '#fb923c'; ring = 2; nodeSizes[i * 2 + 1] *= 1.16;
         }
       }
 
@@ -697,7 +756,7 @@ export default function GraphView(props: GraphViewProps) {
 
       let hex = edgeColor(primaryLbl, st.theme, E);
       let width = isAgg ? Math.min(3.2, 1.1 + Math.log2(cnt + 1) * 0.42) : (isStruct ? 0.85 : 1.15);
-      let alpha = E > 4000 ? (isStruct ? 0.28 : 0.48) : (isAgg ? 0.78 : 0.68);
+      let alpha = E > 4000 ? (isStruct ? 0.28 : 0.48) : (isAgg ? 0.68 : isStruct ? 0.31 : 0.54);
 
       const sId = view.nodes.ids[s];
       const tId = view.nodes.ids[t];
@@ -838,7 +897,7 @@ export default function GraphView(props: GraphViewProps) {
 
             // DevAtlas-style soft washes make sparse overview hubs read as a service.
             // At finer levels retain the worker's actual subsystem contours.
-            if (st.lod === 'overview' || st.lod === 'architecture') {
+            if (reg.kind === 'service' || st.lod === 'overview' || st.lod === 'architecture') {
               const tint = [r, g, b].join(',');
               zctx.save();
               zctx.translate((reg.minX + reg.maxX) / 2, (reg.minY + reg.maxY) / 2);
@@ -971,7 +1030,7 @@ export default function GraphView(props: GraphViewProps) {
         const mutedCol = isDark ? '#94a3b8' : '#64748b';
 
         const drawPill = (sx: number, sy: number, text: string, accent: string | null, subtext?: string | null, force = false): void => {
-          lctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+          lctx.font = 'bold 12px ui-monospace, Menlo, monospace';
           const tw = lctx.measureText(text).width;
           let sw = 0;
           if (subtext) {
@@ -1000,7 +1059,7 @@ export default function GraphView(props: GraphViewProps) {
             lctx.arc(bx + 9, subtext ? by + 11 : by + bh * 0.5, 3.2, 0, Math.PI * 2);
             lctx.fill();
           }
-          lctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+          lctx.font = 'bold 12px ui-monospace, Menlo, monospace';
           lctx.fillStyle = textCol;
           lctx.textAlign = 'left';
           lctx.textBaseline = 'middle';
@@ -1025,6 +1084,32 @@ export default function GraphView(props: GraphViewProps) {
             const sx = (rd.nodePositions[sIdx * 2] - cam.x) * cam.scale + w * 0.5;
             const sy = (rd.nodePositions[sIdx * 2 + 1] - cam.y) * cam.scale + h * 0.5 - 18;
             drawPill(sx, sy, view.nodes.names[sIdx], '#ef4444', view.types[view.nodes.type[sIdx]], true);
+          }
+        }
+
+        // Priority 1b: Ghost markers for recently removed nodes using last known coordinates
+        if (st.radarSets && st.radarSets.removedNodes.length > 0 && !st.hasImpact && !st.focusMode) {
+          let drawnGhosts = 0;
+          for (const rn of st.radarSets.removedNodes) {
+            if (drawnGhosts >= 10) break;
+            if (rd.nodeIndexById.has(rn.id)) continue;
+            const known = lastKnownPosRef.current.get(rn.id);
+            if (!known) continue;
+            const sx = (known.x - cam.x) * cam.scale + w * 0.5;
+            const sy = (known.y - cam.y) * cam.scale + h * 0.5;
+            if (sx < 16 || sx > w - 16 || sy < 56 || sy > h - 48) continue;
+            drawnGhosts++;
+            lctx.save();
+            lctx.setLineDash([4, 3]);
+            lctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+            lctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+            lctx.lineWidth = 1.6;
+            lctx.beginPath();
+            lctx.arc(sx, sy, 8, 0, Math.PI * 2);
+            lctx.fill();
+            lctx.stroke();
+            lctx.restore();
+            drawPill(sx, sy - 16, `− ${rn.name}`, '#ef4444', `${rn.type} · removed`, false);
           }
         }
 
@@ -1071,7 +1156,7 @@ export default function GraphView(props: GraphViewProps) {
         labelCands.sort((a, b) => b.score - a.score);
 
         let drawnLabels = 0;
-        lctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
+        lctx.font = '600 11px ui-monospace, Menlo, monospace';
         lctx.textAlign = 'center';
         lctx.textBaseline = 'top';
         for (const cand of labelCands) {
@@ -1080,13 +1165,14 @@ export default function GraphView(props: GraphViewProps) {
           const text = view.nodes.names[idx];
           if (!text) continue;
           const sx = (rd.nodePositions[idx * 2] - cam.x) * cam.scale + w * 0.5;
-          const sy = (rd.nodePositions[idx * 2 + 1] - cam.y) * cam.scale + h * 0.5 + 8;
-          const tw = Math.min(180, lctx.measureText(text).width) + 8;
+          const sy = (rd.nodePositions[idx * 2 + 1] - cam.y) * cam.scale + h * 0.5 + 11;
+          const caption = text.length > 28 ? text.slice(0, 26) + '…' : text;
+          const tw = lctx.measureText(caption).width + 8;
           if (!canPlace(sx - tw * 0.5, sy, tw, 16)) continue;
           lctx.fillStyle = isDark ? 'rgba(11, 15, 23, 0.72)' : 'rgba(244, 246, 250, 0.78)';
           lctx.fillRect(sx - tw * 0.5, sy - 1, tw, 15);
           lctx.fillStyle = isDark ? '#cbd5e1' : '#1e293b';
-          lctx.fillText(text.length > 28 ? `${text.slice(0, 26)}…` : text, sx, sy);
+          lctx.fillText(caption, sx, sy);
           drawnLabels++;
         }
       }
@@ -1107,9 +1193,15 @@ export default function GraphView(props: GraphViewProps) {
     const stage = stageRef.current;
     if (!stage) return;
     const rect = stage.getBoundingClientRect();
-    const leftPad = rect.width > 960 ? 290 : 48;
-    const rightPad = rect.width > 960 ? 356 : 48;
-    const topPad = 76;
+    // Measure only when fitting. Closed drawers should not reserve graph space.
+    const shell = stage.parentElement;
+    const leftBound = Math.max(0, ...Array.from(shell?.querySelectorAll('.drawer-left, .radar-panel') ?? [],
+      el => el.getBoundingClientRect().right - rect.left));
+    const rightWidth = shell?.querySelector('.drawer-right')?.getBoundingClientRect().width ?? 0;
+    const useInsets = rect.width - leftBound - rightWidth > 360;
+    const leftPad = useInsets && leftBound ? leftBound + 18 : 36;
+    const rightPad = useInsets && rightWidth ? rightWidth + 36 : 36;
+    const topPad = rect.width < 720 ? 158 : 100;
     const bottomPad = 68;
     const bw = Math.max(40, b.maxX - b.minX);
     const bh = Math.max(40, b.maxY - b.minY);
@@ -1185,6 +1277,7 @@ export default function GraphView(props: GraphViewProps) {
       force: selectedId ? [selectedId] : [],
       selected: selectedId,
       impact: impactPayload,
+      landscape: (stageRef.current?.clientWidth ?? 0) > (stageRef.current?.clientHeight ?? 0),
       resetLayout,
     });
     publishBenchmarkTelemetry();
@@ -1642,7 +1735,7 @@ export default function GraphView(props: GraphViewProps) {
   // Fast visual attribute re-bake ONLY (zero worker round-trip!) when theme/color/filters/selection change
   useEffect(() => {
     rebuildGpuAttributes();
-  }, [theme, colorMode, enabledGroups, enabledEdgeLabels, selectedId, selectedEdge, focusMode, diff, highlightIds, highlightPath]);
+  }, [theme, colorMode, enabledGroups, enabledEdgeLabels, selectedId, selectedEdge, focusMode, diff, highlightIds, highlightPath, props.changeReport]);
 
   return (
     <div ref={stageRef} className="graph-stage" style={{ cursor: 'grab' }}>

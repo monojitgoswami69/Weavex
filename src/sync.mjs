@@ -1,5 +1,6 @@
 import { watch as watchFs } from 'node:fs';
 import path from 'node:path';
+import { analyze as analyzeRepo } from './analyze.mjs';
 import { computeAnalysisCapability, resolveAnalysisMode } from './analysis-mode.mjs';
 import {
   MAX_EXTRA_BYTES,
@@ -52,13 +53,13 @@ function loadPrevious(store, revision) {
 
 /**
  * Analyze the current tracked and non-ignored untracked worktree.
- * Preserves persisted snapshots across process restarts when the worktree fingerprint
- * and pipeline version already match, preventing accidental enrichment loss.
+ * Reuses persisted snapshots across restarts when worktree fingerprint, pipeline version,
+ * analysis mode, and runtime capabilities remain compatible.
  */
 export async function sync(root, store, analyze, onStructure, options = {}) {
   const absRoot = path.resolve(root);
   const forceRefresh = options.forceRefresh ?? (analyze.forceRefresh === true);
-  // A source edit can land while an expensive analysis/enrichment is running. Re-read
+  // A source edit can land while an analysis pass is running. Re-read
   // the full source snapshot before committing and retry against the newer snapshot.
   for (;;) {
     const head = headRevision(absRoot);
@@ -91,6 +92,7 @@ export async function sync(root, store, analyze, onStructure, options = {}) {
       return prior.graph;
     }
     if (!forceRefresh && persistedMatches) {
+      recordHeadTransition(store, absRoot, head);
       cached.set(absRoot, { key, graph: persisted, store, stamp });
       return persisted;
     }
@@ -106,8 +108,40 @@ export async function sync(root, store, analyze, onStructure, options = {}) {
     // A writer may have committed even after the filesystem check. Compare
     // under SQLite's write lock and retry against the newer snapshot on conflict.
     if (store.save('WORKTREE', graph, stamp) === false) continue;
+    recordHeadTransition(store, absRoot, head);
     cached.set(absRoot, { key, graph, store, stamp: store.changeStamp?.() });
     return graph;
+  }
+}
+
+function recordHeadTransition(store, absRoot, currentHead) {
+  if (!currentHead || currentHead === 'UNBORN' || typeof store?.getMeta !== 'function' || typeof store?.setMeta !== 'function') {
+    return;
+  }
+  try {
+    const prevState = store.getMeta('head_state');
+    if (prevState?.head === currentHead) return;
+    if (prevState?.head && prevState.head !== 'UNBORN' && prevState.head !== currentHead) {
+      let prevReachable = false;
+      let currReachable = true;
+      try {
+        runGit(absRoot, ['cat-file', '-e', `${prevState.head}^{commit}`], { encoding: 'utf8' });
+        prevReachable = true;
+      } catch {
+        prevReachable = Boolean(store.load(prevState.head));
+      }
+      store.setMeta('last_head_transition', {
+        kind: 'head-transition',
+        previousHead: prevState.head,
+        currentHead,
+        previousSnapshotAvailable: prevReachable,
+        currentSnapshotAvailable: currReachable,
+        timestamp: new Date().toISOString(),
+      });
+    }
+    store.setMeta('head_state', { head: currentHead, updatedAt: new Date().toISOString() });
+  } catch {
+    // Non-fatal metadata persistence
   }
 }
 
@@ -151,6 +185,40 @@ export function treeFiles(root, revision) {
   return files;
 }
 
+function publishedSnapshotIdentity(graph) {
+  if (!graph || typeof graph !== 'object') return '';
+  return [
+    graph.worktreeKey ?? '',
+    graph.pipelineVersion ?? '',
+    graph.phase ?? 'complete',
+    graph.analysis?.mode ?? '',
+    graph.analysis?.capabilityKey ?? '',
+  ].join('|');
+}
+
+/** Lazily analyze and cache the current Git HEAD structural baseline for change reporting. */
+export function createHeadReader(root, store) {
+  let revision;
+  let pending;
+  const readHead = async () => {
+    const head = headRevision(root);
+    if (head === 'UNBORN') return null;
+    if (revision !== head) {
+      revision = head;
+      pending = (async () => {
+        const files = treeFiles(root, head);
+        const saved = store?.load(head);
+        return saved?.pipelineVersion === analyzeRepo.pipelineVersion ? saved : await analyzeRepo(files);
+      })().catch(() => {
+        if (revision === head) revision = undefined;
+        return null;
+      });
+    }
+    return await pending;
+  };
+  return readHead;
+}
+
 /** Watch the worktree and HEAD. Changes are debounced and idle snapshots are skipped. */
 export async function watch(root, store, analyze, onUpdate) {
   const absRoot = path.resolve(root);
@@ -158,8 +226,15 @@ export async function watch(root, store, analyze, onUpdate) {
   let running;
   let pending = false;
   let timer;
+  let lastPublishedGraph = null;
+  let lastPublishedIdentity = '';
   const notify = (graph) => {
-    if (!closed) onUpdate(graph);
+    if (closed || !graph) return;
+    if (graph.phase !== 'structural') {
+      lastPublishedGraph = graph;
+      lastPublishedIdentity = publishedSnapshotIdentity(graph);
+    }
+    onUpdate(graph);
   };
   const refresh = () => {
     if (closed) return;
@@ -167,10 +242,13 @@ export async function watch(root, store, analyze, onUpdate) {
       pending = true;
       return;
     }
-    const before = cached.get(absRoot)?.graph;
     running = sync(absRoot, store, analyze, notify, { forceRefresh: false })
       .then(graph => {
-        if (graph !== before) notify(graph);
+        if (!graph) return;
+        const nextIdentity = publishedSnapshotIdentity(graph);
+        if (graph !== lastPublishedGraph || nextIdentity !== lastPublishedIdentity) {
+          notify(graph);
+        }
       })
       .catch(error => console.error('weavex: refresh failed:', error.message))
       .finally(() => {
@@ -219,7 +297,7 @@ export async function watch(root, store, analyze, onUpdate) {
   };
 }
 
-/** Save analyzed snapshots for the newest commits without AI enrichment. */
+/** Save analyzed snapshots for the newest commits cleanly offline. */
 export async function history(root, store, analyze, limit = 20) {
   const absRoot = path.resolve(root);
   const count = Math.max(0, Math.floor(Number(limit) || 0));

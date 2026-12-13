@@ -9,6 +9,33 @@
 
 export const SANITIZER_VERSION = 2;
 
+const LEGACY_ENRICHMENT_GRAPH_KEYS = [
+  'enrichment', 'enrichmentStatus', 'enrichmentQueue', 'enrichmentCache', 'pendingEnrichment',
+];
+
+const LEGACY_ENRICHMENT_NODE_KEYS = [
+  'summary', 'summaryDigest', 'aiSummary', 'aiPurpose', 'aiDescription', 'aiInsights',
+  'enrichmentStatus', 'enrichedAt', 'enrichmentVersion', 'enrichmentError',
+  'enrichmentProvider', 'enrichmentHash', 'pendingEnrichment',
+];
+
+/** Strip obsolete background-enrichment fields from legacy graphs while preserving structural fields. */
+export function stripLegacyEnrichment(graph) {
+  if (!graph || typeof graph !== 'object') return graph;
+  for (const key of LEGACY_ENRICHMENT_GRAPH_KEYS) {
+    if (key in graph) delete graph[key];
+  }
+  if (Array.isArray(graph.nodes)) {
+    for (const node of graph.nodes) {
+      if (!node || typeof node !== 'object') continue;
+      for (const key of LEGACY_ENRICHMENT_NODE_KEYS) {
+        if (key in node) delete node[key];
+      }
+    }
+  }
+  return graph;
+}
+
 const SENSITIVE_KEY_RE = /^(?:key|api[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|secret|client[_-]?secret|password|passwd|pwd|pass|session|session[_-]?id|sid|jwt|sig|signature|x-api-key|credential|credentials|private[_-]?key|code|verifier|state|cookie|set-cookie|sas|x-amz-signature|x-amz-credential|x-amz-security-token)$/i;
 
 const SENSITIVE_CONTAINER_KEYS = new Set([
@@ -138,6 +165,7 @@ export function sanitizeValue(value, keyName = '', depth = 0, seen = new WeakSet
 /** Sanitize an entire Weavex graph object before persistence, API response, or export. */
 export function sanitizeGraph(graph) {
   if (!graph || typeof graph !== 'object') return graph;
+  stripLegacyEnrichment(graph);
 
   // Some graph identifiers encode route paths. Sanitize those opaque IDs only
   // when needed, and rewrite edge endpoints through the same mapping. Keep all
@@ -174,7 +202,6 @@ export function sanitizeGraph(graph) {
         if (typeof node[key] === 'string') node[key] = sanitizeString(node[key]);
       }
       if (node.metadata) node.metadata = sanitizeValue(node.metadata, 'metadata');
-      if (typeof node.summary === 'string') node.summary = sanitizeString(node.summary);
     }
   }
 

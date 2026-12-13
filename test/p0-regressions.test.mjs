@@ -6,12 +6,12 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { initStore, openStore } from '../src/store.mjs';
 import { analyze } from '../src/analyze.mjs';
-import { enrich, retainSummaries } from '../src/enrich.mjs';
 import { sync, history } from '../src/sync.mjs';
 import { startServer } from '../src/server.mjs';
 import { createWorktreeAnalyzer } from '../src/worktree.mjs';
 import { impact } from '../src/impact.mjs';
 import { isEligibleFile } from '../src/intake.mjs';
+import { executeMcpTool } from '../src/mcp.mjs';
 
 function makeGitRepo(t) {
   const root = mkdtempSync(join(tmpdir(), 'weavex-p0-'));
@@ -20,7 +20,7 @@ function makeGitRepo(t) {
   return root;
 }
 
-test('P0-1: valid AI enrichment survives serve, sync, unrelated edits, and failed AI requests', async (t) => {
+test('P0-1: zero automatic inference with configured AI endpoint & legacy enrichment stripping compatibility', async (t) => {
   const root = makeGitRepo(t);
   writeFileSync(join(root, 'foo.js'), 'function bar() { return 1; }\nfunction foo() { return bar(); }\n');
   writeFileSync(join(root, 'unrelated.js'), 'function baz() { return 2; }\n');
@@ -33,6 +33,7 @@ test('P0-1: valid AI enrichment survives serve, sync, unrelated edits, and faile
   const prevFetch = globalThis.fetch;
   const prevUrl = process.env.WEAVEX_AI_URL;
   const prevModel = process.env.WEAVEX_AI_MODEL;
+  let aiCalls = 0;
   t.after(() => {
     globalThis.fetch = prevFetch;
     if (prevUrl === undefined) delete process.env.WEAVEX_AI_URL; else process.env.WEAVEX_AI_URL = prevUrl;
@@ -42,56 +43,56 @@ test('P0-1: valid AI enrichment survives serve, sync, unrelated edits, and faile
   process.env.WEAVEX_AI_MODEL = 'stub';
   process.env.WEAVEX_AI_URL = 'http://127.0.0.1:9999/v1/chat/completions';
   globalThis.fetch = async (url, init) => {
-    // Allow local server HTTP checks through if needed; mock only AI endpoint
     if (String(url).includes('chat/completions')) {
-      return Response.json({ choices: [{ message: { content: 'Mock summary for symbol' } }] });
+      aiCalls++;
+      return Response.json({ choices: [{ message: { content: 'Unexpected AI call' } }] });
     }
     return prevFetch(url, init);
   };
 
-  // Enrich initial snapshot via worktree analyzer
-  const enrichAnalyzer = createWorktreeAnalyzer({ store, enableEnrich: true });
-  await sync(root, store, enrichAnalyzer);
-  const countBefore = store.load('WORKTREE').nodes.filter(n => n.summary).length;
-  assert.ok(countBefore >= 2, `expected >= 2 enriched summaries, got ${countBefore}`);
+  // 1. Sync & incremental edits make zero AI calls
+  const analyzer = createWorktreeAnalyzer({ store });
+  await sync(root, store, analyzer);
+  assert.equal(aiCalls, 0);
 
-  // 1. Start weavex serve with watch enabled (must NOT wipe summaries!)
-  const srv = await startServer({ root, store, port: 0, openBrowser: false, enableWatch: true });
-  const countDuringServe = store.load('WORKTREE').nodes.filter(n => n.summary).length;
-  assert.equal(countDuringServe, countBefore, 'serve must preserve all valid summaries');
-  await srv.close();
-
-  // 2. Sync without changes in fresh analyzer (no AI flag)
-  const plainAnalyzer = createWorktreeAnalyzer({ store, enableEnrich: false });
-  await sync(root, store, plainAnalyzer);
-  assert.equal(store.load('WORKTREE').nodes.filter(n => n.summary).length, countBefore);
-
-  // 3. Unrelated file modification preserves foo/bar summaries
   writeFileSync(join(root, 'unrelated.js'), 'function baz() { return 999; }\n');
-  await sync(root, store, plainAnalyzer);
-  const afterUnrelated = store.load('WORKTREE');
-  assert.ok(afterUnrelated.nodes.find(n => n.name === 'foo')?.summary, 'foo summary preserved after unrelated edit');
-  assert.ok(afterUnrelated.nodes.find(n => n.name === 'bar')?.summary, 'bar summary preserved after unrelated edit');
+  await sync(root, store, analyzer);
+  assert.equal(aiCalls, 0);
 
-  // 4. Dependency modification invalidates caller summary (foo) while keeping untouched keep()
-  writeFileSync(join(root, 'foo.js'), 'function bar() { return 42; }\nfunction foo() { return bar(); }\n');
-  await sync(root, store, plainAnalyzer);
-  const afterDepEdit = store.load('WORKTREE');
-  assert.equal(afterDepEdit.nodes.find(n => n.name === 'foo')?.summary, undefined, 'foo summary invalidated when bar changed');
-  assert.ok(afterDepEdit.nodes.find(n => n.name === 'keep')?.summary, 'untouched keep summary stays valid');
+  // 2. Serve with watch enabled, node inspect, MCP tools, and /api/enrichment removal
+  const srv = await startServer({ root, store, port: 0, openBrowser: false, enableWatch: true });
+  t.after(() => srv.close());
+  assert.equal((await fetch(`${srv.url}/api/enrichment`)).status, 404);
+  const nodeRes = await fetch(`${srv.url}/api/node?id=${encodeURIComponent('function:foo.js:foo')}`);
+  assert.equal(nodeRes.status, 200);
+  const nodeJson = await nodeRes.json();
+  assert.equal(nodeJson.node.summary, undefined);
+  assert.equal(aiCalls, 0);
 
-  // 5. Failed AI endpoint must NOT destroy existing valid summaries
-  globalThis.fetch = async (url, init) => {
-    if (String(url).includes('chat/completions')) throw new Error('Network down');
-    return prevFetch(url, init);
+  const mcpSearch = await executeMcpTool(root, 'search_symbols', { query: 'foo' });
+  assert.ok(mcpSearch.results.some((n) => n.name === 'foo'));
+  assert.equal(aiCalls, 0);
+
+  // 3. Legacy snapshot with obsolete enrichment fields loads cleanly & strips them on re-save
+  const current = store.load('WORKTREE');
+  const legacySnapshot = {
+    ...current,
+    schemaVersion: 4,
+    enrichment: { completed: 2 },
+    nodes: current.nodes.map((n) => (n.name === 'foo'
+      ? { ...n, summary: 'Old cached AI summary', summaryDigest: 'v1:legacy', aiPurpose: 'Legacy', enrichmentStatus: 'completed' }
+      : n)),
   };
-  await sync(root, store, createWorktreeAnalyzer({ store, enableEnrich: true }));
-  assert.ok(store.load('WORKTREE').nodes.find(n => n.name === 'keep')?.summary, 'keep summary survives AI endpoint failure');
-
-  // 6. Structural preview cannot overwrite a complete enriched snapshot
-  const preview = { ...store.load('WORKTREE'), phase: 'structural', nodes: store.load('WORKTREE').nodes.map(({ summary, summaryDigest, ...rest }) => rest) };
-  store.save('WORKTREE', preview);
-  assert.ok(store.load('WORKTREE').nodes.some(n => n.summary), 'structural preview must not clobber complete enriched WORKTREE');
+  store.save('WORKTREE', legacySnapshot);
+  const reloaded = store.load('WORKTREE');
+  const reloadedFoo = reloaded.nodes.find((n) => n.name === 'foo');
+  assert.ok(reloadedFoo, 'structural node preserved');
+  assert.equal(reloadedFoo.summary, undefined);
+  assert.equal(reloadedFoo.summaryDigest, undefined);
+  assert.equal(reloadedFoo.aiPurpose, undefined);
+  assert.equal(reloadedFoo.enrichmentStatus, undefined);
+  assert.equal(reloaded.enrichment, undefined);
+  assert.equal(aiCalls, 0);
 });
 
 test('P0-2: sensitive URL tokens and secret files are never persisted or exposed', async (t) => {
@@ -114,7 +115,7 @@ export async function callExternal() {
   const store = openStore(root);
   t.after(() => store.close());
 
-  const analyzer = createWorktreeAnalyzer({ store, enableEnrich: false });
+  const analyzer = createWorktreeAnalyzer({ store });
   const graph = await sync(root, store, analyzer);
 
   const persistedRaw = JSON.stringify(store.load('WORKTREE'));
