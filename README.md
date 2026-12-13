@@ -1,10 +1,10 @@
 # Weavex
 
-Weavex is a local-first code intelligence engine that continuously maps your software architecture, detects potentially breaking changes, and gives developers and AI coding agents the context to make safer changes.
+Weavex is a local-first code intelligence CLI that maps your repository’s services, routes, and dependencies into a local graph so you can check blast radius and API contract changes before committing.
 
 Website: [weavex.mgbuilds.in](https://weavex.mgbuilds.in/) · [GitHub](https://github.com/monojitgoswami69/Weavex) · [npm](https://www.npmjs.com/package/@monojitgoswami69/weavex)
 
-It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, MongoDB, Qdrant, Redis, Docker, Compose, Kubernetes, GitHub Actions, Terraform, manifests, and project documentation directly inside a local Git repository using Tree-sitter WASM and optional compiler-backed semantic analysis — with zero background AI enrichment, zero mandatory API keys, and zero external model servers required.
+It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, MongoDB, Qdrant, Redis, Docker, Compose, Kubernetes, GitHub Actions, Terraform, manifests, and project documentation inside a local Git repository using Tree-sitter WASM and optional compiler-backed semantic analysis. Indexing needs no background AI enrichment, no API keys, and no external model servers.
 
 ## Requirements & Platforms
 
@@ -15,10 +15,11 @@ It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, Mongo
 
 ## Quick Start
 
-1. **Install Weavex** from GitHub or a local checkout:
+1. **Install Weavex** globally from npm (or run without installing via `npx`):
    ```sh
-   npm install --global git+https://github.com/monojitgoswami69/Weavex.git
+   npm install -g @monojitgoswami69/weavex
    weavex --help
+   weavex doctor
    ```
    Or build and link from source:
    ```sh
@@ -269,7 +270,7 @@ npm run verify:flagship  # End-to-end Playwright + CLI flagship demo acceptance 
 - Dynamic runtime dispatch, computed URLs without static base/route bindings, unresolvable `app.state` lookups inside inline lambdas, and metaprogramming remain reported in `unresolved` rather than guessed.
 - Lockfiles are excluded to prevent transitive dependency graph explosion.
 - Headless software-rendered WebGL (SwiftShader) frame times on 25k–50k+ node full-detail views are slower than hardware-accelerated GPU sessions.
-- API response-field contract tracing focuses on Express, Next.js `NextResponse`/`Response`, FastAPI handlers, `fetch()`, Axios, and 1-hop API wrappers with static/literal object properties or Pydantic return models up to depth 2; extracting `NextResponse.json(...)` into separate helper functions or dynamic spreads/runtime payloads is not inlined and is reported conservatively.
+- API response-field contract tracing covers Express (including same-file response helpers up to depth 3), Next.js `NextResponse`/`Response`, FastAPI handlers, `fetch()`, Axios, and 1-hop API wrappers with static/literal object properties or Pydantic return models up to depth 2. Imported helpers, computed calls, and dynamic spreads remain marked dynamic and are reported conservatively.
 - Git pre-commit hooks require an initialized or readable Git index (`HEAD` unborn commits are supported) and never execute repository test suites automatically.
 - If `weavex serve` reports `Weavex is not initialized`, run `weavex init` inside that Git repository first.
 - If Python semantic resolution falls back to AST-only mode, verify `python3` or `python` is available on `PATH`.

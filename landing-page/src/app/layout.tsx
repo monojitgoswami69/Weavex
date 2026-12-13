@@ -30,13 +30,13 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   metadataBase: new URL('https://weavex.mgbuilds.in'),
   title: {
-    default: 'Weavex — Understand your codebase. See what a change can break.',
+    default: 'Weavex: Understand your codebase. See what a change can break.',
     template: '%s',
   },
   description: SITE.description,
   alternates: { canonical: '/' },
   openGraph: {
-    title: 'Weavex — Understand your codebase. See what a change can break.',
+    title: 'Weavex: Understand your codebase. See what a change can break.',
     description: SITE.description,
     url: SITE.websiteUrl,
     siteName: 'Weavex',

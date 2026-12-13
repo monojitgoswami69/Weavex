@@ -28,7 +28,7 @@ export default function HomePage() {
                 <span className="hl-mark">See what breaks</span> before you commit.
               </h1>
               <p className="hero-lede">
-                Weavex builds a deterministic architecture graph inside your Git repository, traces cross-service API contracts and blast radius, and surfaces tests worth running—with zero mandatory API keys or background model calls.
+                Weavex builds an architecture graph inside your Git repository, traces API contracts and downstream consumers across services, and suggests tests worth running without API keys or background model calls.
               </p>
 
               <div className="hero-actions">
@@ -42,7 +42,7 @@ export default function HomePage() {
                   href={SITE.githubUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="btn btn-dark"
+                  className="btn btn-charcoal"
                 >
                   <Github size={16} strokeWidth={2.4} aria-hidden="true" />
                   <span>GitHub</span>
@@ -69,11 +69,11 @@ export default function HomePage() {
             <div className="section-head">
               <span className="kicker">
                 <Terminal size={14} strokeWidth={2.5} aria-hidden="true" />
-                <span>Labeled demo workflow</span>
+                <span>Demo workflow</span>
               </span>
               <h2 id="demo-title">From a fresh graph to a blocked breaking commit</h2>
               <p className="section-lede">
-                Synthetic demo output shaped after the real CLI. Jump between steps, inspect the full plain-text transcript, or pause playback anytime.
+                Synthetic demo output modeled on the real CLI. Jump between steps, inspect the plain-text transcript, or pause playback at any point.
               </p>
             </div>
             <DemoTerminal />
@@ -88,7 +88,7 @@ export default function HomePage() {
               <span className="kicker">Why a structural graph</span>
               <h2 id="compare-title">Text search finds strings. Weavex follows architecture.</h2>
               <p className="section-lede">
-                A rename in one backend handler can affect routes, UI components, workers, schemas, and tests. Weavex resolves the static relationships it can prove and marks uncertain paths as unresolved.
+                Renaming a field in one backend handler can affect routes, UI components, workers, schemas, and tests. Weavex resolves the static links it can prove and flags everything uncertain as unresolved.
               </p>
             </div>
             <ComparisonTable />
@@ -103,7 +103,7 @@ export default function HomePage() {
               <span className="kicker">Workflow</span>
               <h2 id="workflow-title">Initialize, inspect, check, and guard</h2>
               <p className="section-lede">
-                Every stage stays local under <code>.weavex/</code>, works from the terminal or WebGL Explorer, and integrates with coding agents only when you opt in.
+                Everything runs locally under <code>.weavex/</code>, works from the terminal or WebGL Explorer, and connects to coding agents only when you ask.
               </p>
             </div>
             <WorkflowSection />
@@ -118,7 +118,7 @@ export default function HomePage() {
               <span className="kicker">Capabilities</span>
               <h2 id="features-title">One local graph, deterministic checks, optional agent tools</h2>
               <p className="section-lede">
-                Built honestly for real polyglot repos. Dynamic runtime dispatch and generated clients remain explicitly reported in <code>unresolved</code>.
+                Built for real polyglot repositories. Dynamic runtime dispatch and generated clients stay reported in <code>unresolved</code> instead of guessed edges.
               </p>
             </div>
             <FeatureBento />
@@ -156,11 +156,11 @@ export default function HomePage() {
       <section className="cta-band" aria-labelledby="cta-title">
         <div className="container">
           <h2 id="cta-title">Start on the repository you already have.</h2>
-          <p style={{ color: 'var(--ink)', fontWeight: 600, maxWidth: '42rem', fontSize: '1.08rem' }}>
+          <p style={{ color: 'var(--ink)', fontWeight: 600, maxWidth: '42rem', fontSize: '1.06rem' }}>
             Requires Node.js 22.13+ and Git on PATH. Python 3.8+ is optional.
           </p>
           <div className="hero-actions" style={{ marginBottom: 0 }}>
-            <Link href="/docs/getting-started" className="btn btn-dark">
+            <Link href="/docs/getting-started" className="btn btn-charcoal">
               Getting started
             </Link>
             <Link href="/docs/installation" className="btn">

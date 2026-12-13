@@ -17,7 +17,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
   'getting-started': {
     slug: 'getting-started',
     title: 'Getting started',
-    metaTitle: 'Getting started — Weavex Docs',
+    metaTitle: 'Getting started | Weavex Docs',
     description: 'Requirements, npm/npx and source install options, first commands, and the change-check loop.',
     prev: { href: '/docs', label: 'Overview' },
     next: { href: '/docs/installation', label: 'Installation' },
@@ -26,21 +26,21 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <p className="crumbs"><Link href="/docs">Docs</Link> / Getting started</p>
         <h1>Getting started</h1>
         <p>
-          Weavex maps one Git repository at a time. The graph is stored locally in <code>.weavex/project.weavex</code>. Analysis runs Tree-sitter WASM first, while bundled TypeScript Compiler API and optional Python AST/Pyright upgrades run when available.
+          Weavex maps one Git repository at a time and stores the graph locally in <code>.weavex/project.weavex</code>. Structural analysis runs through Tree-sitter WASM first, while the bundled TypeScript Compiler API and optional Python AST/Pyright upgrades run when available.
         </p>
 
         <h2>Requirements</h2>
         <ul>
-          <li><strong>Node.js &gt;= 22.13.0</strong> — required for built-in <code>node:sqlite</code> (<code>engines.node</code> in <code>package.json</code>).</li>
-          <li><strong>Git on PATH</strong> — used for revision history, diffs, Git guards, and <code>HEAD</code> comparisons.</li>
-          <li><strong>Python 3.8+ (optional)</strong> — enables Python AST, <code>symtable</code>, and bundled Pyright semantic upgrades. When absent, JS, TS, JSX, TSX, and Python still receive structural Tree-sitter analysis. Run <code>weavex doctor</code> to inspect detected engines.</li>
+          <li><strong>Node.js &gt;= 22.13.0</strong>: required for built-in <code>node:sqlite</code> (<code>engines.node</code> in <code>package.json</code>).</li>
+          <li><strong>Git on PATH</strong>: used for revision history, diffs, Git guards, and <code>HEAD</code> comparisons.</li>
+          <li><strong>Python 3.8+ (optional)</strong>: enables Python AST, <code>symtable</code>, and bundled Pyright semantic upgrades. When absent, JS, TS, JSX, TSX, and Python still receive structural Tree-sitter analysis. Run <code>weavex doctor</code> to inspect detected engines.</li>
         </ul>
         <p>
           macOS, Linux, and Windows can run the CLI. Hook installers refuse certain custom hook managers; see <Link href="/docs/architecture#guards">Git guards</Link>.
         </p>
 
         <h2>Shortest setup</h2>
-        <p>Install the published CLI globally from npm or run it via <code>npx</code>:</p>
+        <p>Install the published CLI globally from npm or run it with <code>npx</code>:</p>
         <CodeBlock
           label="npm global install"
           code={`npm install -g ${SITE.packageName}\nweavex --help\nweavex doctor`}
@@ -59,7 +59,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         />
         <ul>
           <li><code>weavex init</code> creates <code>.weavex/project.weavex</code> and indexes the working tree, printing <code>Initialized Weavex in &lt;path&gt;</code>. There is no <code>weavex analyze</code> command.</li>
-          <li><code>weavex status</code> prints revision count, Git HEAD, node/edge counts, unresolved references, service names, freshness, guard status, chat provider state, and engines.</li>
+          <li><code>weavex status</code> prints revision count, Git HEAD, node/edge counts, unresolved references, service names, freshness, guard status, chat provider state, and active engines.</li>
           <li><code>weavex serve</code> serves the prebuilt Explorer on <code>127.0.0.1</code> using ephemeral port <code>0</code> by default until <code>Ctrl+C</code>.</li>
         </ul>
 
@@ -78,7 +78,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
   installation: {
     slug: 'installation',
     title: 'Installation',
-    metaTitle: 'Installation — Weavex Docs',
+    metaTitle: 'Installation | Weavex Docs',
     description: 'Install @monojitgoswami69/weavex via npm/npx or build and link from GitHub source.',
     prev: { href: '/docs/getting-started', label: 'Getting started' },
     next: { href: '/docs/configuration', label: 'Configuration' },
@@ -87,7 +87,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <p className="crumbs"><Link href="/docs">Docs</Link> / Installation</p>
         <h1>Installation</h1>
         <p>
-          The published npm package is <code>{SITE.packageName}</code> (current release <code>{SITE.packageVersion}</code>) with executable entry <code>bin/weavex.js</code> exposing the <code>weavex</code> command. You can install from npm or build directly from the GitHub source repository.
+          The published npm package is <code>{SITE.packageName}</code> (release <code>{SITE.packageVersion}</code>) with executable entry <code>bin/weavex.js</code> exposing the <code>weavex</code> command. You can install from npm or build from the GitHub source repository.
         </p>
 
         <div className="callout pink">
@@ -100,7 +100,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
           code={`# Global install (exposes \`weavex\` on PATH)\nnpm install -g ${SITE.packageName}\nweavex --help\n\n# Or run without global installation (outside the Weavex repo)\nnpx ${SITE.packageName} --help`}
         />
         <p style={{ marginTop: '0.8rem' }}>
-          The npm package bundles prebuilt <code>explorer/dist</code> assets, Tree-sitter WASMs, TypeScript, and Pyright.
+          The npm package includes prebuilt <code>explorer/dist</code> assets, Tree-sitter WASMs, TypeScript, and Pyright.
         </p>
 
         <h2>Clone and build from source</h2>
@@ -136,7 +136,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
           code={`weavex --help\nweavex doctor\n\n# Remove global package or npm link\nnpm uninstall -g ${SITE.packageName}`}
         />
         <p>
-          Uninstalling removes the CLI binary only; delete <code>.weavex/</code> directories in analyzed repositories yourself if you want graph snapshots removed, and run <code>weavex guard uninstall</code> to remove Weavex Git hooks cleanly.
+          Uninstalling removes the CLI binary only. Delete <code>.weavex/</code> directories in analyzed repositories yourself if you want graph snapshots removed, and run <code>weavex guard uninstall</code> to remove Weavex Git hooks cleanly.
         </p>
       </>
     ),
@@ -145,7 +145,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
   configuration: {
     slug: 'configuration',
     title: 'Configuration',
-    metaTitle: 'Configuration — Weavex Docs',
+    metaTitle: 'Configuration | Weavex Docs',
     description: 'Analysis modes, environment variables, local files, and loopback server configuration.',
     prev: { href: '/docs/installation', label: 'Installation' },
     next: { href: '/docs/commands', label: 'Commands' },
@@ -160,17 +160,17 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <h2>Directory positional rules</h2>
         <p>Most commands accept an optional directory and default to the current working directory. Exceptions in <code>src/cli.mjs</code>:</p>
         <ul>
-          <li><code>weavex history [limit] [directory]</code> — first positional must be a non-negative integer limit.</li>
-          <li><code>weavex guard &lt;install|status|uninstall&gt; [directory]</code> — directory follows the action.</li>
-          <li><code>weavex diff &lt;revA&gt; &lt;revB&gt; [directory]</code> — directory follows both Git revisions.</li>
-          <li><code>weavex integrations</code> and <code>weavex skills</code> — directory follows the subcommand when provided.</li>
+          <li><code>weavex history [limit] [directory]</code>: first positional must be a non-negative integer limit.</li>
+          <li><code>weavex guard &lt;install|status|uninstall&gt; [directory]</code>: directory follows the action.</li>
+          <li><code>weavex diff &lt;revA&gt; &lt;revB&gt; [directory]</code>: directory follows both Git revisions.</li>
+          <li><code>weavex integrations</code> and <code>weavex skills</code>: directory follows the subcommand when provided.</li>
           <li><code>weavex impact</code> and <code>weavex ask</code> always operate on the current working directory.</li>
         </ul>
 
         <h2>Local files</h2>
         <ul>
-          <li><code>.weavex/project.weavex</code> — unencrypted SQLite database with WAL mode.</li>
-          <li><code>.weavexignore</code> — optional ignore patterns read from the repository root during intake.</li>
+          <li><code>.weavex/project.weavex</code>: unencrypted SQLite database with WAL mode.</li>
+          <li><code>.weavexignore</code>: optional ignore patterns read from the repository root during intake.</li>
           <li>Git hooks under the resolved hooks directory after <code>weavex guard install</code>.</li>
           <li>Agent MCP and <code>SKILL.md</code> files only after explicit setup commands.</li>
         </ul>
@@ -192,7 +192,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
           </table>
         </div>
         <p>
-          “Semantic” refers to compiler/AST passes—never background LLM enrichment. Commands accepting <code>--analysis</code>: <code>init</code>, <code>sync</code>, <code>watch</code>, <code>check</code>, and <code>serve</code>.
+          &ldquo;Semantic&rdquo; refers to compiler/AST passes, never background LLM enrichment. Commands accepting <code>--analysis</code>: <code>init</code>, <code>sync</code>, <code>watch</code>, <code>check</code>, and <code>serve</code>.
         </p>
 
         <h2>Environment variables</h2>
@@ -208,7 +208,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
               <tr><td><code>WEAVEX_AI_URL</code></td><td>Optional OpenAI-compatible chat completions URL (validated via <code>URL.canParse</code>). Used only on explicit chat requests.</td></tr>
               <tr><td><code>WEAVEX_AI_MODEL</code></td><td>Model identifier sent with optional chat requests. Both URL and model must be set to leave local-search mode.</td></tr>
               <tr><td><code>WEAVEX_AI_KEY</code></td><td>Optional bearer token attached only to explicit chat requests.</td></tr>
-              <tr><td><code>WEAVEX_AI_TIMEOUT_MS</code></td><td>Chat timeout in ms (clamped <code>100</code>–<code>60000</code>, default <code>12000</code>).</td></tr>
+              <tr><td><code>WEAVEX_AI_TIMEOUT_MS</code></td><td>Chat timeout in ms (clamped <code>100</code> to <code>60000</code>, default <code>12000</code>).</td></tr>
               <tr><td><code>WEAVEX_AI_REASONING_EFFORT</code></td><td>Optional string forwarded to compatible endpoints.</td></tr>
               <tr><td><code>WEAVEX_GUARD_RUNNING</code></td><td>Internal guard recursion marker set by generated Git hooks.</td></tr>
             </tbody>
@@ -217,7 +217,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
 
         <h2 id="serve">Explorer loopback address</h2>
         <p>
-          <code>weavex serve</code> binds strictly to <code>127.0.0.1</code>. Use <code>--port N</code> (0–65535) or omit for ephemeral port <code>0</code>. Pass <code>--no-open</code> to skip opening a browser. There is no public-bind flag.
+          <code>weavex serve</code> binds strictly to <code>127.0.0.1</code>. Use <code>--port N</code> (0 to 65535) or omit for ephemeral port <code>0</code>. Pass <code>--no-open</code> to skip opening a browser. There is no public-bind flag.
         </p>
       </>
     ),
@@ -226,7 +226,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
   commands: {
     slug: 'commands',
     title: 'Commands',
-    metaTitle: 'Commands — Weavex Docs',
+    metaTitle: 'Commands | Weavex Docs',
     description: 'Complete CLI command reference verified against src/cli.mjs.',
     prev: { href: '/docs/configuration', label: 'Configuration' },
     next: { href: '/docs/architecture', label: 'Architecture' },
@@ -235,7 +235,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <p className="crumbs"><Link href="/docs">Docs</Link> / Commands</p>
         <h1>Command reference</h1>
         <p>
-          Verified against <code>node bin/weavex.js --help</code> and <code>src/cli.mjs</code>. There is no <code>weavex analyze</code> command—use <code>init</code> and <code>sync</code>. Invalid options print <code>weavex: …</code> and exit <code>1</code>, except <code>check</code>, which exits <code>2</code> on usage or analysis errors.
+          Verified against <code>node bin/weavex.js --help</code> and <code>src/cli.mjs</code>. There is no <code>weavex analyze</code> command; use <code>init</code> and <code>sync</code>. Invalid options print <code>weavex: ...</code> and exit <code>1</code>, except <code>check</code>, which exits <code>2</code> on usage or analysis errors.
         </p>
         <p>
           Value flags: <code>--revision</code>, <code>--depth</code>, <code>--edges</code>, <code>--port</code>, <code>--analysis</code>, <code>--base</code>, <code>--target</code>, <code>--client</code>, and <code>--scope</code>.
@@ -304,7 +304,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
             syn: 'weavex check [directory] [--staged] [--incoming] [--pre-push] [--explain] [--json] [--strict] [--base REV] [--target REV] [--analysis auto|structural|full]',
             body: (
               <ul>
-                <li>Compares <code>HEAD → WORKTREE</code> by default, or <code>--staged</code> (<code>HEAD → INDEX</code>), <code>--incoming</code>, <code>--pre-push</code>, or explicit <code>--base</code> / <code>--target</code>.</li>
+                <li>Compares <code>HEAD -&gt; WORKTREE</code> by default, or <code>--staged</code> (<code>HEAD -&gt; INDEX</code>), <code>--incoming</code>, <code>--pre-push</code>, or explicit <code>--base</code> / <code>--target</code>.</li>
                 <li><code>--explain</code> adds consumer locations and remediation steps; <code>--json</code> emits v1 JSON report.</li>
                 <li><code>--strict</code> exits <code>1</code> when CRITICAL or HIGH breaking findings exist (advisory mode exits <code>0</code>).</li>
               </ul>
@@ -396,7 +396,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
   architecture: {
     slug: 'architecture',
     title: 'Architecture',
-    metaTitle: 'Architecture — Weavex Docs',
+    metaTitle: 'Architecture | Weavex Docs',
     description: 'Indexing pipeline, schema node groups, edge direction, change intelligence, Git guards, and Explorer.',
     prev: { href: '/docs/commands', label: 'Commands' },
     next: { href: '/docs/mcp-integrations', label: 'MCP & integrations' },
@@ -405,7 +405,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <p className="crumbs"><Link href="/docs">Docs</Link> / Architecture</p>
         <h1>Architecture and the graph</h1>
         <p>
-          Weavex turns a Git working tree into a versioned SQLite graph consumed by the CLI, the loopback Explorer, and the stdio MCP server. Semantic passes use deterministic compiler and AST engines—not LLMs.
+          Weavex turns a Git working tree into a versioned SQLite graph consumed by the CLI, the loopback Explorer, and the stdio MCP server. Semantic passes rely on compiler and AST engines, not language models.
         </p>
 
         <h2>Indexing pipeline</h2>
@@ -451,7 +451,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
   'mcp-integrations': {
     slug: 'mcp-integrations',
     title: 'MCP & integrations',
-    metaTitle: 'MCP & integrations — Weavex Docs',
+    metaTitle: 'MCP & integrations | Weavex Docs',
     description: 'Stdio MCP tools, pre-init behavior, and safe client configuration setup.',
     prev: { href: '/docs/architecture', label: 'Architecture' },
     next: { href: '/docs/skills', label: 'Skills' },
@@ -461,7 +461,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <h1>MCP and coding-agent integrations</h1>
         <ul>
           <li><code>weavex mcp</code> runs the stdio JSON-RPC 2.0 server (never edits config files).</li>
-          <li><code>weavex integrations</code> detects installed clients and writes MCP configs only after preview + confirmation (or <code>--yes</code>).</li>
+          <li><code>weavex integrations</code> detects installed clients and writes MCP configs only after preview and confirmation (or <code>--yes</code>).</li>
           <li><code>weavex skills</code> manages <code>SKILL.md</code> guidance separately (see <Link href="/docs/skills">Skills</Link>).</li>
         </ul>
 
@@ -485,12 +485,12 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
               <tr><td><code>get_dependencies</code></td><td><code>id</code>, optional <code>label</code>, <code>limit</code></td><td>Outgoing edges.</td></tr>
               <tr><td><code>get_dependents</code></td><td><code>id</code>, optional <code>label</code>, <code>limit</code></td><td>Incoming consumers.</td></tr>
               <tr><td><code>get_blast_radius</code></td><td><code>symbol</code>, optional <code>depth</code>, <code>scope</code>, <code>tests</code></td><td>Downstream impact paths.</td></tr>
-              <tr><td><code>get_worktree_changes</code></td><td>optional <code>staged</code>, <code>base</code>, <code>target</code></td><td>Change-intelligence report.</td></tr>
-              <tr><td><code>get_breaking_changes</code></td><td>optional <code>staged</code>, <code>base</code>, <code>target</code></td><td>CRITICAL, HIGH, and MEDIUM findings.</td></tr>
+              <tr><td><code>get_worktree_changes</code></td><td>optional <code>staged</code>, <code>incoming</code>, <code>base</code>, <code>target</code></td><td>Change-intelligence report.</td></tr>
+              <tr><td><code>get_breaking_changes</code></td><td>optional <code>staged</code>, <code>incoming</code>, <code>base</code>, <code>target</code></td><td>CRITICAL, HIGH, and MEDIUM findings.</td></tr>
               <tr><td><code>get_affected_tests</code></td><td>optional <code>staged</code></td><td>Statically linked test files and suggested commands.</td></tr>
               <tr><td><code>compare_revisions</code></td><td><code>from</code>, <code>to</code></td><td>Compare two saved or Git revisions.</td></tr>
               <tr><td><code>get_service_map</code></td><td>none</td><td>Applications, services, workers, and cross-service edges.</td></tr>
-              <tr><td><code>trace_request</code></td><td><code>routeOrSymbol</code></td><td>Callers, route handlers, and downstream storage nodes.</td></tr>
+              <tr><td><code>trace_request</code></td><td><code>routeOrSymbol</code></td><td>Callers, route handlers, and downstream services or storage nodes.</td></tr>
             </tbody>
           </table>
         </div>
@@ -523,7 +523,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
   skills: {
     slug: 'skills',
     title: 'Skills',
-    metaTitle: 'Skills — Weavex Docs',
+    metaTitle: 'Skills | Weavex Docs',
     description: 'Install, print, or remove Weavex SKILL.md workflow files across supported coding agents.',
     prev: { href: '/docs/mcp-integrations', label: 'MCP & integrations' },
     next: { href: '/docs/privacy', label: 'Privacy & limits' },
@@ -566,7 +566,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
   privacy: {
     slug: 'privacy',
     title: 'Privacy & limits',
-    metaTitle: 'Privacy & limits — Weavex Docs',
+    metaTitle: 'Privacy & limits | Weavex Docs',
     description: 'Local-first storage, secret intake exclusion, sanitization, opt-in chat, and static analysis boundaries.',
     prev: { href: '/docs/skills', label: 'Skills' },
     next: { href: '/docs/troubleshooting', label: 'Troubleshooting' },
@@ -600,8 +600,9 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
         <h2>Static analysis boundaries</h2>
         <ul>
           <li>Unresolved dynamic calls, reflection, and runtime-constructed URLs stay listed in <code>unresolved</code> rather than guessed.</li>
+          <li>Same-file Express/Next response helpers are traced up to depth 3; imported helpers, computed calls, and dynamic spreads remain marked dynamic.</li>
           <li><code>weavex test</code> surfaces candidate test files without running your suite or claiming full behavioral coverage.</li>
-          <li><code>weavex check --strict</code> blocks CRITICAL and HIGH findings only—it complements rather than replaces tests and code review.</li>
+          <li><code>weavex check --strict</code> blocks CRITICAL and HIGH findings only. It complements rather than replaces tests and code review.</li>
         </ul>
       </>
     ),
@@ -610,7 +611,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
   troubleshooting: {
     slug: 'troubleshooting',
     title: 'Troubleshooting',
-    metaTitle: 'Troubleshooting — Weavex Docs',
+    metaTitle: 'Troubleshooting | Weavex Docs',
     description: 'Resolve PATH issues, missing Git, stale snapshots, Python/Pyright probes, MCP reloads, and hook refusals.',
     prev: { href: '/docs/privacy', label: 'Privacy & limits' },
     next: { href: '/docs', label: 'Docs overview' },

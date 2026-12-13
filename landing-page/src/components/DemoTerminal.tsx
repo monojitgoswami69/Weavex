@@ -270,7 +270,7 @@ export function DemoTerminal() {
             </button>
             <button
               type="button"
-              className="btn btn-dark btn-sm"
+              className="btn btn-charcoal btn-sm"
               disabled={reducedMotion}
               onClick={handleRestart}
             >
@@ -354,7 +354,15 @@ export function DemoTerminal() {
 
       <details className="transcript-box" open={reducedMotion}>
         <summary>Read full plain-text demo transcript</summary>
-        <pre className="code-pre" style={{ marginTop: '0.75rem', background: 'var(--dark)', borderRadius: '6px' }}>
+        <pre
+          className="code-pre"
+          style={{
+            marginTop: '0.75rem',
+            background: 'var(--code-bg)',
+            border: '1.5px solid var(--ink)',
+            borderRadius: '6px',
+          }}
+        >
           <code>{transcript}</code>
         </pre>
       </details>

@@ -13,19 +13,19 @@ const FAQS: FaqEntry[] = [
     q: 'Does Weavex need an API key?',
     a: (
       <>
-        No. Core indexing, contract checks, Explorer, Git guards, and MCP run locally with zero keys. An API key (<code>WEAVEX_AI_KEY</code>) is only used if you configure optional remote chat via <code>WEAVEX_AI_URL</code> and <code>WEAVEX_AI_MODEL</code>.
+        No. Indexing, contract checks, Explorer, Git guards, and MCP run locally with no keys. An API key (<code>WEAVEX_AI_KEY</code>) is only used if you configure optional remote chat via <code>WEAVEX_AI_URL</code> and <code>WEAVEX_AI_MODEL</code>.
       </>
     ),
   },
   {
     q: 'Can Weavex run without Python installed?',
-    a: 'Yes. Tree-sitter WASM analyzes JavaScript, TypeScript, JSX, TSX, and Python structurally. Python AST, symtable, and Pyright upgrades are skipped cleanly when Python is absent.',
+    a: 'Yes. Tree-sitter WASM analyzes JavaScript, TypeScript, JSX, TSX, and Python structurally. Python AST, symtable, and Pyright passes are skipped cleanly when Python is missing.',
   },
   {
     q: 'How do I install the Weavex CLI?',
     a: (
       <>
-        Install globally from npm with <code>npm install -g @monojitgoswami69/weavex</code> (or run <code>npx @monojitgoswami69/weavex --help</code>), or clone from GitHub, build the Explorer, and run <code>npm link</code>. See <Link href="/docs/installation">Installation</Link>.
+        Install globally with <code>npm install -g @monojitgoswami69/weavex</code> (or run <code>npx @monojitgoswami69/weavex --help</code>), or clone from GitHub, build the Explorer, and run <code>npm link</code>. Details are in <Link href="/docs/installation">Installation</Link>.
       </>
     ),
   },
@@ -33,7 +33,7 @@ const FAQS: FaqEntry[] = [
     q: 'What do auto, structural, and full mean?',
     a: (
       <>
-        <code>auto</code> runs Tree-sitter plus available TypeScript and Python semantic upgrades. <code>structural</code> restricts the run to Tree-sitter WASM only. <code>full</code> attempts all supplementary engines and reports availability diagnostics.
+        <code>auto</code> runs Tree-sitter plus any available TypeScript and Python semantic upgrades. <code>structural</code> sticks to Tree-sitter WASM only. <code>full</code> attempts all supplementary engines and reports availability diagnostics.
       </>
     ),
   },
@@ -41,7 +41,7 @@ const FAQS: FaqEntry[] = [
     q: 'Does weavex mcp work before initialization?',
     a: (
       <>
-        Yes. The stdio MCP server starts in an empty or uninitialized directory without indexing on connect. <code>get_weavex_status</code>, <code>initialize_weavex</code>, and <code>analyze_repository</code> handle setup explicitly while graph tools wait for a saved snapshot.
+        Yes. The stdio MCP server starts in an empty or uninitialized directory without indexing on connect. <code>get_weavex_status</code>, <code>initialize_weavex</code>, and <code>analyze_repository</code> handle setup explicitly, while graph query tools wait for a saved snapshot.
       </>
     ),
   },
@@ -49,7 +49,7 @@ const FAQS: FaqEntry[] = [
     q: 'Which coding agents are supported for integrations and skills?',
     a: (
       <>
-        Codex, Claude Code, OpenCode, Cursor, Antigravity, and GitHub Copilot. Setup never writes silently—it previews changes and asks for confirmation (or requires <code>--yes</code>). See <Link href="/docs/mcp-integrations">MCP &amp; integrations</Link> and <Link href="/docs/skills">Skills</Link>.
+        Codex, Claude Code, OpenCode, Cursor, Antigravity, and GitHub Copilot. Setup never writes silently: it previews every planned change and waits for confirmation (or <code>--yes</code>). See <Link href="/docs/mcp-integrations">MCP &amp; integrations</Link> and <Link href="/docs/skills">Skills</Link>.
       </>
     ),
   },
@@ -57,7 +57,7 @@ const FAQS: FaqEntry[] = [
     q: 'Does Weavex modify project source files?',
     a: (
       <>
-        Graph and check commands never edit source files. Git guards only install shell hook wrappers under <code>.git/hooks</code> (preserving existing shell hooks), and integration/skill setup only edits approved client configuration files with <code>.bak</code> backups.
+        Graph and check commands never edit source files. Git guards only install shell hook wrappers under <code>.git/hooks</code> (preserving existing shell hooks), and integration/skill setup only updates approved client configs with <code>.bak</code> backups.
       </>
     ),
   },

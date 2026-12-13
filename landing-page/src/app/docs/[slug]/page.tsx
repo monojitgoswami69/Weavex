@@ -14,7 +14,7 @@ export function generateStaticParams() {
 export async function generateMetadata({ params }: DocPageProps): Promise<Metadata> {
   const { slug } = await params;
   const page = DOC_PAGES[slug];
-  if (!page) return { title: 'Not found — Weavex Docs' };
+  if (!page) return { title: 'Not found | Weavex Docs' };
   return {
     title: page.metaTitle,
     description: page.description,

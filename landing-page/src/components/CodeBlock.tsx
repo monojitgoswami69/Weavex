@@ -21,7 +21,7 @@ export function CodeBlock({ code, label = 'shell', flat = false }: CodeBlockProp
       showToast('Copied to clipboard');
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
-      showToast('Copy failed — select text manually');
+      showToast('Copy failed. Select the text manually.');
     }
   }
 

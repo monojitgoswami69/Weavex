@@ -38,7 +38,7 @@ export function Navbar() {
 
   return (
     <header className="site-header">
-      <div className="container nav-bar">
+      <div className="nav-bar">
         <Link href="/" className="brand" aria-label="Weavex Home">
           <span className="brand-mark">
             <Image
@@ -51,7 +51,6 @@ export function Navbar() {
             />
           </span>
           <span>Weavex</span>
-          <span className="brand-badge">v{SITE.packageVersion}</span>
         </Link>
 
         <nav className="nav-links" aria-label="Primary">
@@ -68,14 +67,6 @@ export function Navbar() {
               </Link>
             );
           })}
-          <a
-            href={SITE.githubUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="nav-link"
-          >
-            GitHub
-          </a>
         </nav>
 
         <div className="nav-actions">
@@ -129,7 +120,7 @@ export function Navbar() {
             rel="noopener noreferrer"
             onClick={() => setMenuOpen(false)}
           >
-            GitHub repository
+            Source (GitHub)
           </a>
           <Link
             href="/docs/getting-started"

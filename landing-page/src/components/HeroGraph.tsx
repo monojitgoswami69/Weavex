@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { AlertTriangle, GitBranch, Layers } from 'lucide-react';
+import { AlertTriangle, ArrowDown, GitBranch, Layers } from 'lucide-react';
 
 interface ConsumerNode {
   id: 'profile' | 'card' | 'worker';
@@ -18,24 +18,24 @@ const CONSUMERS: ConsumerNode[] = [
     kind: 'React Page',
     name: 'ProfilePage',
     file: 'apps/frontend/src/ProfilePage.tsx:5',
-    detail: 'Reads `username` from GET /api/users/:id response without fallback.',
-    pathD: 'M 0 85 C 32 85, 36 28, 78 28',
+    detail: 'Reads `username` from GET /api/users/:id without a fallback.',
+    pathD: 'M 0 85 C 32 85, 36 28, 74 28',
   },
   {
     id: 'card',
     kind: 'Component',
     name: 'UserCard',
     file: 'apps/frontend/src/UserCard.tsx:6',
-    detail: 'Destructures `username` directly inside JSX card header.',
-    pathD: 'M 0 85 L 78 85',
+    detail: 'Destructures `username` directly inside the card header.',
+    pathD: 'M 0 85 L 74 85',
   },
   {
     id: 'worker',
     kind: 'Worker',
     name: 'notify-worker',
     file: 'apps/worker/src/notifications.ts:4',
-    detail: 'Cross-service fetch consumes `username` for notification templates.',
-    pathD: 'M 0 85 C 32 85, 36 142, 78 142',
+    detail: 'Calls GET /api/users/:id from Python and indexes `username`.',
+    pathD: 'M 0 85 C 32 85, 36 142, 74 142',
   },
 ];
 
@@ -68,7 +68,7 @@ export function HeroGraph() {
           </div>
 
           <div className="graph-edges" aria-hidden="true">
-            <svg className="graph-svg" viewBox="0 0 78 170">
+            <svg className="graph-svg" viewBox="0 0 74 170">
               {CONSUMERS.map((node) => (
                 <path
                   key={node.id}
@@ -77,6 +77,11 @@ export function HeroGraph() {
                 />
               ))}
             </svg>
+          </div>
+
+          <div className="graph-mobile-connector" aria-hidden="true">
+            <ArrowDown size={14} strokeWidth={2.5} />
+            <span>consumers reading username</span>
           </div>
 
           <div className="graph-col" role="group" aria-label="Affected consumers">
@@ -104,14 +109,14 @@ export function HeroGraph() {
             <span className="graph-detail-label">CRITICAL</span>
             <span>{selected.file}</span>
           </div>
-          <div style={{ color: '#d4d4d4', marginTop: '0.2rem' }}>{selected.detail}</div>
+          <div style={{ marginTop: '0.25rem' }}>{selected.detail}</div>
         </div>
       </div>
 
       <figcaption className="graph-foot">
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
           <Layers size={14} strokeWidth={2.4} aria-hidden="true" />
-          Interactive illustration of a contract finding (click a consumer node)
+          Example contract finding (click a consumer node to inspect)
         </span>
       </figcaption>
     </figure>

@@ -5,11 +5,11 @@ const FEATURES = [
     span: 'col-8',
     strip: 'strip-cyan',
     label: '01 · Local Graph Store',
-    badge: 'SQLITE · .weavex/',
+    badge: 'SQLITE',
     title: 'Local structural repository graph',
     body: (
       <>
-        Analysis and the SQLite graph live inside <code>.weavex/project.weavex</code>. Building the graph needs zero API keys, zero background LLM enrichment, and zero external model servers.
+        Analysis and the SQLite graph live inside <code>.weavex/project.weavex</code>. Building the graph needs no API keys, no background LLM enrichment, and no external model servers.
       </>
     ),
   },
@@ -28,20 +28,20 @@ const FEATURES = [
   {
     span: 'col-4',
     strip: 'strip-yellow',
-    label: '03 · Semantic Upgrades',
-    badge: 'auto | structural | full',
+    label: '03 · Semantic Modes',
+    badge: '3 MODES',
     title: 'Optional compiler assistance',
     body: (
       <>
-        <code>auto</code> layers bundled TypeScript Compiler API and available Python AST / Pyright passes on top of Tree-sitter without inventing results when engines are absent.
+        <code>auto</code> layers bundled TypeScript Compiler API and available Python AST / Pyright passes on top of Tree-sitter; <code>structural</code> stays Tree-sitter only, and <code>full</code> reports engine availability.
       </>
     ),
   },
   {
     span: 'col-4',
     strip: 'strip-purple',
-    label: '04 · Polyglot Detectors',
-    badge: 'SERVICES & DATA',
+    label: '04 · Polyglot Stack',
+    badge: 'DETECTORS',
     title: 'Applications, routes, and storage',
     body: (
       <>
@@ -53,11 +53,11 @@ const FEATURES = [
     span: 'col-4',
     strip: 'strip-pink',
     label: '05 · Contract Checks',
-    badge: 'CHECK & IMPACT',
-    title: 'Blast radius & breaking fields',
+    badge: 'IMPACT',
+    title: 'Blast radius and breaking fields',
     body: (
       <>
-        Traces removed response fields, required parameter changes, and removed exports to surviving frontend and cross-service consumers.
+        Traces removed response fields (including same-file Express/Next helper returns), required parameter changes, and removed exports to surviving frontend and cross-service consumers.
       </>
     ),
   },
@@ -65,7 +65,7 @@ const FEATURES = [
     span: 'col-6',
     strip: 'strip-orange',
     label: '06 · Git Guards & History',
-    badge: 'PRE-COMMIT & PRE-PUSH',
+    badge: 'GIT HOOKS',
     title: 'Commit guards and revision diffs',
     body: (
       <>
@@ -88,9 +88,9 @@ const FEATURES = [
   {
     span: 'col-12',
     strip: 'strip-green',
-    label: '08 · Coding Agents & On-Demand Chat',
-    badge: 'MCP · SKILLS · LOCAL SEARCH',
-    title: 'Pre-init stdio MCP + deterministic local Q&A',
+    label: '08 · Agents & Chat',
+    badge: 'MCP + SKILLS',
+    title: 'Pre-init stdio MCP and local Q&A',
     body: (
       <>
         <code>weavex mcp</code> starts cleanly in an empty repo without analyzing on connect and exposes 14 repository-scoped tools. <code>weavex ask</code> and <code>weavex chat</code> answer via deterministic local graph search unless you explicitly set <code>WEAVEX_AI_URL</code> and <code>WEAVEX_AI_MODEL</code>.
