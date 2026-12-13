@@ -262,7 +262,7 @@ export function DemoTerminal() {
               type="button"
               className="btn btn-sm"
               disabled={reducedMotion || isDone}
-              aria-pressed={!playing && !isDone}
+              aria-label={playing ? 'Pause demo playback' : 'Resume demo playback'}
               onClick={() => setPlaying((p) => !p)}
             >
               {playing ? <Pause size={14} strokeWidth={2.5} aria-hidden="true" /> : <Play size={14} strokeWidth={2.5} aria-hidden="true" />}

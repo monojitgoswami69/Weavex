@@ -1,6 +1,6 @@
 {
   "name": "@monojitgoswami69/weavex",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Local-first architecture intelligence engine and graph explorer",
   "homepage": "https://weavex.mgbuilds.in/",
   "type": "module",

@@ -76,7 +76,7 @@ export function DocsSidebar() {
         ) : (
           filteredGroups.map((group) => (
             <div key={group.group}>
-              <h2 className="docs-group-title">{group.group}</h2>
+              <p className="docs-group-title">{group.group}</p>
               {group.items.map((item) => {
                 const isCurrent = pathname === item.href;
                 return (

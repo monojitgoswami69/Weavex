@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { constants as fsConstants, existsSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -79,6 +79,7 @@ export function resolveWeavexExecutable({
       const candidate = P.join(dir, exe);
       try {
         if (existsSync(candidate) && statSync(candidate).isFile()) {
+          if (platform !== 'win32') accessSync(candidate, fsConstants.X_OK);
           return {
             portable: true,
             command: 'weavex',
@@ -508,6 +509,7 @@ export async function validateMcpLaunch({
 
     const req1 = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', clientInfo: { name: 'weavex-setup-check', version: '0.1.0' } } });
     const req2 = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    child.stdin?.on?.('error', () => {});
     child.stdin.write(`${req1}\n${req2}\n`);
   });
 }
@@ -715,6 +717,9 @@ export function planIntegrationRemoval({
   });
   if (!targets.length) throw new Error('Select at least one client.');
 
+  if (!['user', 'project', 'all'].includes(scope)) {
+    throw new Error(`Invalid scope "${scope}". Expected "user", "project", or "all".`);
+  }
   const scopes = scope === 'all' ? ['user', 'project'] : [scope];
   const operations = [];
 

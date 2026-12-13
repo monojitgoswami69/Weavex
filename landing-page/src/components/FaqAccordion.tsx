@@ -70,12 +70,16 @@ export function FaqAccordion() {
     <div className="faq-list">
       {FAQS.map((item, idx) => {
         const isOpen = openIndex === idx;
+        const triggerId = `faq-trigger-${idx}`;
+        const panelId = `faq-panel-${idx}`;
         return (
           <div key={item.q} className="faq-item">
             <button
+              id={triggerId}
               type="button"
               className="faq-trigger"
               aria-expanded={isOpen}
+              aria-controls={panelId}
               onClick={() => setOpenIndex(isOpen ? null : idx)}
             >
               <span>{item.q}</span>
@@ -84,7 +88,7 @@ export function FaqAccordion() {
               </span>
             </button>
             {isOpen ? (
-              <div className="faq-panel">
+              <div id={panelId} role="region" aria-labelledby={triggerId} className="faq-panel">
                 <p>{item.a}</p>
               </div>
             ) : null}

@@ -166,6 +166,173 @@ export async function List() {
   assert.equal(res.findings.filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH').length, 0);
 });
 
+test('traces same-file response helpers and handler-local arguments for contract changes', async () => {
+  const beforeFiles = {
+    ...basePackages,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+function makeProfile(input) {
+  const body = { id: input.id, username: input.username };
+  return body;
+}
+app.get('/api/helper-profile', (req, res) => {
+  const profile = { id: '1', username: 'ada' };
+  return res.json(makeProfile(profile));
+});
+app.listen(3014);
+`,
+    'apps/frontend/src/Profile.tsx': `export async function Profile() {
+  const response = await fetch('http://localhost:3014/api/helper-profile');
+  const profile = await response.json();
+  return profile.username;
+}
+`,
+  };
+  const afterFiles = {
+    ...beforeFiles,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+function makeProfile(input) {
+  const body = { id: input.id, displayName: input.username };
+  return body;
+}
+app.get('/api/helper-profile', (req, res) => {
+  const profile = { id: '1', username: 'ada' };
+  return res.json(makeProfile(profile));
+});
+app.listen(3014);
+`,
+  };
+
+  const beforeGraph = await analyze(beforeFiles);
+  const beforeContracts = extractBackendContracts(beforeGraph, beforeFiles);
+  const beforeContract = [...beforeContracts.values()][0];
+  assert.ok(beforeContract.possibleFields.has('username'));
+  assert.equal(beforeContract.dynamic, false);
+
+  const afterGraph = await analyze(afterFiles);
+  const result = diffApiContracts({ beforeGraph, beforeFiles, afterGraph, afterFiles });
+  const breaking = result.findings.find((finding) => finding.category === 'api-contract-breaking');
+  assert.ok(breaking, 'expected helper-return field rename to flag the unchanged frontend read');
+  assert.equal(breaking.severity, 'CRITICAL');
+  assert.equal(breaking.after.suggestedRename, 'displayName');
+});
+
+test('unresolved helper branches stay dynamic and cannot make known fields appear certain', async () => {
+  const files = {
+    ...basePackages,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+function makeBody(flag) {
+  if (flag) return { username: 'ada' };
+  return loadFromRuntime();
+}
+app.get('/api/conditional-profile', (req, res) => res.json(makeBody(req.query.flag)));
+app.listen(3015);
+`,
+  };
+  const graph = await analyze(files);
+  const contract = [...extractBackendContracts(graph, files).values()][0];
+  assert.ok(contract.possibleFields.has('username'));
+  assert.ok(contract.dynamic, 'unknown helper return branch must be reported as dynamic');
+  assert.ok(!contract.certainFields.has('username'), 'a dynamic branch cannot establish field certainty');
+  assert.ok(contract.conditional, 'multiple helper return branches must be marked conditional');
+});
+
+test('shadowed helper names remain dynamic and do not leak top-level helper fields', async () => {
+  const files = {
+    ...basePackages,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+function makeProfile() {
+  return { id: '1', username: 'top-level-secret' };
+}
+function formatData() {
+  return { id: '2', email: 'top@example.com' };
+}
+function buildNested() {
+  return { id: '3', handle: 'ada' };
+}
+app.get('/api/shadow-param', (req, res, makeProfile) => res.json(makeProfile()));
+app.get('/api/shadow-destructured-param', ({ makeProfile }: any, res) => res.json(makeProfile()));
+app.get('/api/shadow-destructured', (req, res) => {
+  const { makeProfile } = req.body as any;
+  return res.json(makeProfile());
+});
+app.get('/api/shadow-let', (req, res) => {
+  let formatData;
+  formatData = (req as any).formatter;
+  return res.json(formatData());
+});
+app.get('/api/shadow-branch', (req, res) => {
+  if (req.query.override) {
+    const buildNested = (req as any).customBuilder;
+    return res.json(buildNested());
+  }
+  return res.json(buildNested());
+});
+app.listen(3016);
+`,
+  };
+  const graph = await analyze(files);
+  const contracts = [...extractBackendContracts(graph, files).values()];
+  const byPath = Object.fromEntries(contracts.map((c) => [c.routeNode.path, c]));
+
+  for (const routePath of ['/api/shadow-param', '/api/shadow-destructured-param', '/api/shadow-destructured', '/api/shadow-let', '/api/shadow-branch']) {
+    assert.ok(byPath[routePath], `missing contract for ${routePath}`);
+    assert.equal(byPath[routePath].dynamic, true, `${routePath} must stay dynamic when helper is shadowed`);
+    assert.equal(byPath[routePath].possibleFields.size, 0, `${routePath} must not invent top-level helper fields`);
+  }
+});
+
+test('mixed conditional/dynamic helper removal downgrades breaking confidence rather than claiming certainty', async () => {
+  const beforeFiles = {
+    ...basePackages,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+const makeProfile = (u) => ({ id: u.id, username: u.username });
+app.get('/api/mixed-helper', (req, res) => {
+  const user = { id: '1', username: 'ada' };
+  return res.json(makeProfile(user));
+});
+app.listen(3017);
+`,
+    'apps/frontend/src/View.tsx': `export async function View() {
+  const r = await fetch('http://localhost:3017/api/mixed-helper');
+  const d = await r.json();
+  return d.username;
+}
+`,
+  };
+  const afterFiles = {
+    ...beforeFiles,
+    'apps/backend/src/server.ts': `import express from 'express';
+const app = express();
+function makeProfile(u) {
+  if (u?.id) return { id: u.id, displayName: u.username };
+  return buildFallback(u);
+}
+app.get('/api/mixed-helper', (req, res) => {
+  const user = { id: '1', username: 'ada' };
+  return res.json(makeProfile(user));
+});
+app.listen(3017);
+`,
+  };
+
+  const beforeGraph = await analyze(beforeFiles);
+  const afterGraph = await analyze(afterFiles);
+  const afterC = [...extractBackendContracts(afterGraph, afterFiles).values()][0];
+  assert.equal(afterC.dynamic, true);
+  assert.ok(!afterC.certainFields.has('displayName'));
+
+  const diff = diffApiContracts({ beforeGraph, beforeFiles, afterGraph, afterFiles });
+  const breaking = diff.findings.find((f) => f.category === 'api-contract-breaking');
+  assert.ok(breaking);
+  assert.notEqual(breaking.severity, 'CRITICAL', 'dynamic branch must prevent CRITICAL certainty');
+  assert.equal(breaking.confidence, 'inferred');
+});
+
 test('detects removed FastAPI endpoint with surviving consumers as breaking and preserves Pydantic field schema', async () => {
   const beforeFiles = {
     'services/api/pyproject.toml': `[project]\nname = "py-api"\nversion = "0.1.0"\ndependencies = ["fastapi", "pydantic", "uvicorn"]\n`,

@@ -362,3 +362,44 @@ test('interactive confirmation decline leaves configuration and skill files unto
   assert.equal(existsSync(join(repo, '.cursor', 'skills', 'weavex', 'SKILL.md')), false);
   assert.equal(promptAsked, 2);
 });
+
+test('TOML preserves [[array]] sections and detects enabled=false, JSONC keeps inline trailing comments', () => {
+  const tomlIn = `[mcp_servers.weavex]
+command = "weavex"
+args = ["mcp", "."]
+enabled = false
+
+[[projects]]
+path = "/work/app"
+`;
+  const updated = computeTomlMcpEdit({
+    currentText: tomlIn,
+    serverName: 'weavex',
+    entry: { command: 'weavex', args: ['mcp', '.'], enabled: true },
+  });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.changed, true);
+  assert.match(updated.nextText, /\[\[projects\]\]/);
+  assert.match(updated.nextText, /enabled = true/);
+
+  const removed = computeTomlMcpEdit({ currentText: tomlIn, serverName: 'weavex', entry: null });
+  assert.equal(removed.ok, true);
+  assert.match(removed.nextText, /\[\[projects\]\]/);
+  assert.ok(!removed.nextText.includes('mcp_servers.weavex'));
+
+  const jsoncIn = `{
+  "mcpServers": {
+    "other": { "command": "x", "args": [] } // keep comment on other
+  }
+}
+`;
+  const jsoncOut = computeJsonConfigEdit({
+    currentText: jsoncIn,
+    containerPath: ['mcpServers'],
+    entryKey: 'weavex',
+    entryValue: { command: 'weavex', args: ['mcp', '.'] },
+    allowComments: true,
+  });
+  assert.equal(jsoncOut.ok, true);
+  assert.match(jsoncOut.nextText, /"other": \{ "command": "x", "args": \[\] \}, \/\/ keep comment on other\s+"weavex":/);
+});

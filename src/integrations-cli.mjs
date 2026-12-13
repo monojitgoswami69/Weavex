@@ -244,21 +244,20 @@ export async function runIntegrationsCommand({
 
   if (action === 'remove') {
     if (!clientIds.length) {
-      const detected = detectIntegrations({ projectRoot: root }).filter((c) => c.configured);
+      const detected = detectIntegrations({ projectRoot: root, platform, homeDir, env }).filter((c) => c.configured);
       if (!detected.length) {
         console.log('No Weavex MCP entries are currently configured.');
         return;
       }
-      if (!process.stdin.isTTY || !process.stdout.isTTY) {
-        throw new Error('--client is required in non-interactive mode for remove.');
-      }
-      clientIds = await promptSelectClients(detected);
+      if (selectClientsFn) clientIds = await selectClientsFn(detected);
+      else if (isTTY) clientIds = await promptSelectClients(detected);
+      else throw new Error('--client is required in non-interactive mode for remove.');
     }
     const scope = (rawScope ?? 'all').toLowerCase();
     if (!['user', 'project', 'all'].includes(scope)) {
       throw new Error('Invalid --scope for remove. Expected user, project, or all.');
     }
-    const plan = planIntegrationRemoval({ clientIds, scope, projectRoot: root });
+    const plan = planIntegrationRemoval({ clientIds, scope, projectRoot: root, platform, homeDir, env });
     const hasRemovals = plan.operations.some((op) => op.ok && op.changed);
     if (!dryRun && !jsonOut) {
       console.log('Planned Weavex MCP removal:');
@@ -267,13 +266,13 @@ export async function runIntegrationsCommand({
       }
     }
     if (!dryRun && hasRemovals && !yes) {
-      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      if (!isTTY) {
         throw new Error('Non-interactive remove requires --yes to modify files (or pass --dry-run to preview).');
       }
-      const ok = await confirmInteractive('Remove only the Weavex entry from these files?');
+      const ok = await (confirmFn ? confirmFn('Remove only the Weavex entry from these files?') : confirmInteractive('Remove only the Weavex entry from these files?'));
       if (!ok) {
         console.log('Aborted. No files were modified.');
-        return;
+        return { aborted: true, results: [] };
       }
     }
     const applied = applyRemovalPlan(plan, { dryRun });
@@ -300,6 +299,8 @@ export async function runSkillsCommand({
   env = process.env,
   isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY),
   confirmFn = null,
+  selectClientsFn = null,
+  selectScopeFn = null,
 } = {}) {
   const jsonOut = args.includes('--json');
   const dryRun = args.includes('--dry-run');
@@ -339,8 +340,14 @@ export async function runSkillsCommand({
 
   if (action === 'install') {
     const detected = detectIntegrations({ projectRoot: root, platform, homeDir, env });
-    if (!clientIds.length) clientIds = await promptSelectClients(detected);
-    const scope = rawScope ? rawScope.toLowerCase() : (args.includes('--client') ? 'project' : await promptScope('project'));
+    if (!clientIds.length) {
+      if (selectClientsFn) clientIds = await selectClientsFn(detected);
+      else if (isTTY) clientIds = await promptSelectClients(detected);
+      else throw new Error(`--client is required in non-interactive mode. Supported: ${SUPPORTED_CLIENT_IDS.join(', ')}`);
+    }
+    const scope = rawScope
+      ? rawScope.toLowerCase()
+      : (args.includes('--client') ? 'project' : (selectScopeFn ? await selectScopeFn('project') : (isTTY ? await promptScope('project') : 'project')));
     const plan = planSkillInstall({ clientIds, scope, projectRoot: root, platform, homeDir, env });
 
     if (!dryRun && !jsonOut) {
@@ -390,21 +397,20 @@ export async function runSkillsCommand({
 
   if (action === 'remove') {
     if (!clientIds.length) {
-      const detected = detectIntegrations({ projectRoot: root }).filter((c) => c.skills.userInstalled || c.skills.projectInstalled);
+      const detected = detectIntegrations({ projectRoot: root, platform, homeDir, env }).filter((c) => c.skills.userInstalled || c.skills.projectInstalled);
       if (!detected.length) {
         console.log('No Weavex skill files are currently installed.');
         return;
       }
-      if (!process.stdin.isTTY || !process.stdout.isTTY) {
-        throw new Error('--client is required in non-interactive mode to remove skill files.');
-      }
-      clientIds = await promptSelectClients(detected);
+      if (selectClientsFn) clientIds = await selectClientsFn(detected);
+      else if (isTTY) clientIds = await promptSelectClients(detected);
+      else throw new Error('--client is required in non-interactive mode to remove skill files.');
     }
     const scope = (rawScope ?? 'all').toLowerCase();
     if (!['user', 'project', 'all'].includes(scope)) {
       throw new Error('Invalid --scope for skills remove. Expected user, project, or all.');
     }
-    const preview = removeSkill({ clientIds, scope, projectRoot: root, dryRun: true });
+    const preview = removeSkill({ clientIds, scope, projectRoot: root, platform, homeDir, env, dryRun: true });
     const hasRemovable = preview.results.some((r) => r.status === 'dry-run');
     if (!dryRun && !jsonOut) {
       for (const r of preview.results) {
@@ -412,16 +418,16 @@ export async function runSkillsCommand({
       }
     }
     if (!dryRun && hasRemovable && !yes) {
-      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      if (!isTTY) {
         throw new Error('Non-interactive skill removal requires --yes (or pass --dry-run to preview).');
       }
-      const ok = await confirmInteractive('Remove Weavex skill file(s)?');
+      const ok = await (confirmFn ? confirmFn('Remove Weavex skill file(s)?') : confirmInteractive('Remove Weavex skill file(s)?'));
       if (!ok) {
         console.log('Aborted. No files were modified.');
-        return;
+        return { aborted: true, results: [] };
       }
     }
-    const applied = dryRun ? preview : removeSkill({ clientIds, scope, projectRoot: root, dryRun: false });
+    const applied = dryRun ? preview : removeSkill({ clientIds, scope, projectRoot: root, platform, homeDir, env, dryRun: false });
     if (jsonOut) {
       console.log(JSON.stringify(applied, null, 2));
     } else if (dryRun) {
@@ -429,7 +435,10 @@ export async function runSkillsCommand({
     } else {
       for (const r of applied.results) {
         if (r.removed) console.log(`✔ Removed ${r.targetPath}`);
-        else if (r.status === 'error' || r.status === 'skipped-unmanaged') console.log(`! ${r.clientName} [${r.scope}]: ${r.error}`);
+        else if (r.status === 'error' || r.status === 'skipped-unmanaged') {
+          console.log(`! ${r.clientName} [${r.scope}]: ${r.error}`);
+          if (r.status === 'error') process.exitCode = 1;
+        }
         else console.log(`• ${r.clientName} [${r.scope}]: ${r.status}`);
       }
     }

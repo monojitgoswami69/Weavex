@@ -207,6 +207,9 @@ export function removeSkill({
   });
   if (!targets.length) throw new Error('Select at least one client.');
 
+  if (!['user', 'project', 'all'].includes(scope)) {
+    throw new Error(`Invalid scope "${scope}". Expected "user", "project", or "all".`);
+  }
   const scopes = scope === 'all' ? ['user', 'project'] : [scope];
   const results = [];
 

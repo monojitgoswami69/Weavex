@@ -119,6 +119,7 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         staged: { type: 'boolean', description: 'Compare HEAD -> INDEX instead of HEAD -> WORKTREE.' },
+        incoming: { type: 'boolean', description: 'Compare the previous indexed HEAD against the current HEAD.' },
         base: { type: 'string' },
         target: { type: 'string' },
       },
@@ -131,6 +132,7 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         staged: { type: 'boolean' },
+        incoming: { type: 'boolean' },
         base: { type: 'string' },
         target: { type: 'string' },
       },
@@ -450,24 +452,28 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
     if (name === 'get_blast_radius') {
       const { graph, err } = requireGraph('WORKTREE');
       if (err) return err;
-      const opts = normalizeImpactOptions({
-        depth: args.depth ?? 5,
-        scope: args.scope ?? 'all',
-        tests: args.tests ?? false,
-      });
-      const hits = impact(graph, String(args.symbol), opts);
-      return sanitizeValue({
-        symbol: String(args.symbol),
-        total: hits.length,
-        results: hits.slice(0, MAX_ITEMS).map((h) => ({
-          node: briefNode(h.node),
-          hops: h.hops,
-          crossService: h.crossService,
-          confidence: h.confidence,
-          context: h.context,
-          path: h.path,
-        })),
-      });
+      try {
+        const opts = normalizeImpactOptions({
+          depth: args.depth ?? 5,
+          scope: args.scope ?? 'all',
+          tests: args.tests ?? false,
+        });
+        const hits = impact(graph, String(args.symbol), opts);
+        return sanitizeValue({
+          symbol: String(args.symbol),
+          total: hits.length,
+          results: hits.slice(0, MAX_ITEMS).map((h) => ({
+            node: briefNode(h.node),
+            hops: h.hops,
+            crossService: h.crossService,
+            confidence: h.confidence,
+            context: h.context,
+            path: h.path,
+          })),
+        });
+      } catch (impactErr) {
+        return { error: impactErr.message };
+      }
     }
 
     if (name === 'get_worktree_changes' || name === 'get_breaking_changes' || name === 'compare_revisions' || name === 'get_affected_tests') {
@@ -530,16 +536,36 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
       );
       if (!routes.length) return { error: `No route matching "${args.routeOrSymbol}" found` };
       const byId = new Map((graph.nodes ?? []).map((n) => [n.id, n]));
+      const downstreamLabels = new Set([
+        'calls', 'reads_from', 'writes_to', 'fetches', 'requests',
+        'publishes', 'enqueues', 'invokes_llm', 'generates_embedding', 'calls_service',
+      ]);
       const traces = routes.slice(0, 5).map((r) => {
         const callers = (graph.edges ?? [])
           .filter((e) => e.target === r.id && ['fetches', 'submits_to', 'requests'].includes(canonicalLabel(e.label)))
-          .map((e) => ({ ...briefNode(byId.get(e.source)), line: e.line ?? byId.get(e.source)?.line ?? null }))
+          .map((e) => {
+            const src = byId.get(e.source);
+            return src ? { ...briefNode(src), line: e.line ?? src.line ?? null } : null;
+          })
           .filter(Boolean);
         const handlers = (graph.edges ?? [])
           .filter((e) => e.source === r.id && canonicalLabel(e.label) === 'handles')
           .map((e) => briefNode(byId.get(e.target)))
           .filter(Boolean);
-        return { route: briefNode(r), callers, handlers };
+        const handlerIds = new Set(handlers.map((h) => h.id));
+        const seenDownstream = new Set();
+        const downstream = [];
+        for (const e of graph.edges ?? []) {
+          if (!handlerIds.has(e.source)) continue;
+          const lbl = canonicalLabel(e.label);
+          if (!downstreamLabels.has(lbl)) continue;
+          const tgt = byId.get(e.target);
+          if (!tgt || seenDownstream.has(tgt.id)) continue;
+          seenDownstream.add(tgt.id);
+          downstream.push({ ...briefNode(tgt), via: lbl });
+          if (downstream.length >= MAX_ITEMS) break;
+        }
+        return { route: briefNode(r), callers, handlers, downstream };
       });
       return sanitizeValue({ count: traces.length, traces });
     }
@@ -569,6 +595,10 @@ export async function startMcpServer(root = process.cwd()) {
       req = JSON.parse(line);
     } catch (err) {
       send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${err.message}` } });
+      continue;
+    }
+    if (!req || typeof req !== 'object' || Array.isArray(req)) {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: expected JSON-RPC object' } });
       continue;
     }
 

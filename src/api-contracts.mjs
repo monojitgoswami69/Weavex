@@ -228,29 +228,254 @@ function getHttpStatusFromInit(initNode) {
   return null;
 }
 
+function collectBindingNames(pattern, outSet) {
+  if (!pattern) return;
+  if (ts.isIdentifier(pattern)) {
+    outSet.add(pattern.text);
+    return;
+  }
+  if (ts.isObjectBindingPattern(pattern) || ts.isArrayBindingPattern(pattern)) {
+    for (const el of pattern.elements) {
+      if (ts.isBindingElement(el)) collectBindingNames(el.name, outSet);
+    }
+  }
+}
+
+function resolveScopeValue(expr, scope, seen = new Set()) {
+  let cur = unwrapTs(expr);
+  while (cur && ts.isIdentifier(cur) && scope.has(cur.text) && !seen.has(cur.text)) {
+    seen.add(cur.text);
+    cur = unwrapTs(scope.get(cur.text));
+  }
+  return cur;
+}
+
+function isTrackableLocalValue(init) {
+  return Boolean(init && (ts.isObjectLiteralExpression(init) || ts.isIdentifier(init) || ts.isCallExpression(init)));
+}
+
 function analyzeJsHandlerResponses(fnAst, sf, sfCache, files) {
   if (!fnAst) return null;
   const localObjects = new Map();
-  const branches = []; // Array<{ fields: Map<string, { rhs, line }>, dynamic: boolean }>
+  const moduleObjects = new Map();
+  const topLevelFunctions = new Map();
+  const topLevelFunctionNodes = new Set();
+  const moduleShadowed = new Set();
+  const localFunctions = new Map();
+  const shadowedFunctions = new Set();
+  const nonFunctionShadowed = new Set();
+  const branches = []; // Array<{ fields: Map<string, { rhs, line }>, dynamic: boolean, emptyDynamic: boolean }>
 
-  const collectLocalDecls = (node) => {
-    if (!node) return;
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-      const init = unwrapTs(node.initializer);
-      if (init && (ts.isObjectLiteralExpression(init) || ts.isIdentifier(init))) {
-        localObjects.set(node.name.text, init);
+  for (const param of fnAst.parameters ?? []) {
+    collectBindingNames(param.name, shadowedFunctions);
+    collectBindingNames(param.name, nonFunctionShadowed);
+  }
+
+  const registerFunction = (map, name, fn, nodeSet = null) => {
+    if (name && fn && (ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn) || ts.isArrowFunction(fn))) {
+      map.set(name, fn);
+      if (nodeSet) nodeSet.add(fn);
+      return true;
+    }
+    return false;
+  };
+
+  // Index only directly declared file-local helpers. Imported and computed calls remain dynamic.
+  for (const statement of sf?.statements ?? []) {
+    if (ts.isFunctionDeclaration(statement) && statement.name) {
+      if (registerFunction(topLevelFunctions, statement.name.text, statement, topLevelFunctionNodes)) {
+        registerFunction(localFunctions, statement.name.text, statement);
+      }
+    } else if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        const init = declaration.initializer ? unwrapTs(declaration.initializer) : null;
+        if (ts.isIdentifier(declaration.name)) {
+          const name = declaration.name.text;
+          if (registerFunction(topLevelFunctions, name, init, topLevelFunctionNodes)) {
+            registerFunction(localFunctions, name, init);
+          } else {
+            moduleShadowed.add(name);
+            if (isTrackableLocalValue(init)) moduleObjects.set(name, init);
+          }
+        } else {
+          collectBindingNames(declaration.name, moduleShadowed);
+        }
       }
     }
-    if (node === fnAst || (!ts.isFunctionLike(node))) {
-      ts.forEachChild(node, collectLocalDecls);
+  }
+  for (const [k, v] of moduleObjects) localObjects.set(k, v);
+
+  const shadowNestedBindings = (node, shadowedSet, objectMap, fnMap = null) => {
+    if (!node) return;
+    if (ts.isVariableDeclaration(node)) {
+      const bound = new Set();
+      collectBindingNames(node.name, bound);
+      for (const name of bound) {
+        shadowedSet.add(name);
+        nonFunctionShadowed.add(name);
+        objectMap.delete(name);
+        if (fnMap) fnMap.delete(name);
+      }
+    } else if (ts.isFunctionDeclaration(node) && node.name) {
+      shadowedSet.add(node.name.text);
+      nonFunctionShadowed.add(node.name.text);
+      objectMap.delete(node.name.text);
+      if (fnMap) fnMap.delete(node.name.text);
+    } else if (ts.isCatchClause(node) && node.variableDeclaration) {
+      const bound = new Set();
+      collectBindingNames(node.variableDeclaration.name, bound);
+      for (const name of bound) {
+        shadowedSet.add(name);
+        nonFunctionShadowed.add(name);
+        objectMap.delete(name);
+        if (fnMap) fnMap.delete(name);
+      }
+    }
+    if (!ts.isFunctionLike(node)) {
+      ts.forEachChild(node, (child) => shadowNestedBindings(child, shadowedSet, objectMap, fnMap));
     }
   };
-  collectLocalDecls(fnAst.body ?? fnAst);
 
-  const inspectPayload = (payloadNode) => {
+  if (fnAst.body && ts.isBlock(fnAst.body)) {
+    for (const statement of fnAst.body.statements) {
+      if (ts.isFunctionDeclaration(statement) && statement.name) {
+        const name = statement.name.text;
+        if (!nonFunctionShadowed.has(name)) {
+          registerFunction(localFunctions, name, statement);
+          shadowedFunctions.delete(name);
+        }
+      } else if (ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          const init = declaration.initializer ? unwrapTs(declaration.initializer) : null;
+          if (ts.isIdentifier(declaration.name)) {
+            const name = declaration.name.text;
+            if (isTrackableLocalValue(init)) localObjects.set(name, init);
+            else localObjects.delete(name);
+            if (!nonFunctionShadowed.has(name) && registerFunction(localFunctions, name, init)) {
+              shadowedFunctions.delete(name);
+            } else {
+              shadowedFunctions.add(name);
+              nonFunctionShadowed.add(name);
+              localFunctions.delete(name);
+            }
+          } else {
+            const bound = new Set();
+            collectBindingNames(declaration.name, bound);
+            for (const name of bound) {
+              shadowedFunctions.add(name);
+              nonFunctionShadowed.add(name);
+              localObjects.delete(name);
+              localFunctions.delete(name);
+            }
+          }
+        }
+      } else {
+        shadowNestedBindings(statement, shadowedFunctions, localObjects, localFunctions);
+      }
+    }
+  }
+
+  const inspectPayload = (payloadNode, scope = localObjects, helperStack = [], shadowed = shadowedFunctions, fnMap = localFunctions) => {
+    const expression = resolveScopeValue(payloadNode, scope);
+
+    if (expression && ts.isCallExpression(expression) && ts.isIdentifier(unwrapTs(expression.expression))) {
+      const helperName = unwrapTs(expression.expression).text;
+      const helper = shadowed.has(helperName) ? null : fnMap.get(helperName);
+      if (helper) {
+        if (helperStack.length >= 3 || helperStack.includes(helper)) {
+          branches.push({ fields: new Map(), dynamic: true, emptyDynamic: true });
+          return;
+        }
+
+        // Top-level helpers must not inherit handler-local variables except via explicit arguments.
+        const isTopLevel = topLevelFunctionNodes.has(helper);
+        const helperScope = isTopLevel ? new Map(moduleObjects) : new Map(scope);
+        const helperShadowed = isTopLevel ? new Set(moduleShadowed) : new Set(shadowed);
+        const helperFns = isTopLevel ? new Map(topLevelFunctions) : new Map(fnMap);
+
+        for (let index = 0; index < helper.parameters.length; index++) {
+          const parameter = helper.parameters[index];
+          const boundNames = new Set();
+          collectBindingNames(parameter.name, boundNames);
+          for (const name of boundNames) {
+            helperShadowed.add(name);
+            helperScope.delete(name);
+            helperFns.delete(name);
+          }
+          if (ts.isIdentifier(parameter.name) && expression.arguments[index]) {
+            const argExpr = resolveScopeValue(expression.arguments[index], scope);
+            if (argExpr) helperScope.set(parameter.name.text, argExpr);
+          }
+        }
+
+        const returns = [];
+        const collectReturns = (part) => {
+          if (!part) return;
+          if (part !== helper && ts.isFunctionLike(part)) return;
+          if (ts.isReturnStatement(part)) {
+            returns.push(part.expression ?? null);
+            return;
+          }
+          ts.forEachChild(part, collectReturns);
+        };
+        if (helper.body && ts.isBlock(helper.body)) collectReturns(helper.body);
+        else if (helper.body) returns.push(helper.body);
+
+        // Resolve only helper-body top-level aliases; nested-block declarations shadow safely.
+        if (helper.body && ts.isBlock(helper.body)) {
+          for (const statement of helper.body.statements) {
+            if (ts.isFunctionDeclaration(statement) && statement.name) {
+              registerFunction(helperFns, statement.name.text, statement);
+              helperShadowed.delete(statement.name.text);
+            } else if (ts.isVariableStatement(statement)) {
+              for (const declaration of statement.declarationList.declarations) {
+                const init = declaration.initializer ? unwrapTs(declaration.initializer) : null;
+                if (ts.isIdentifier(declaration.name)) {
+                  const name = declaration.name.text;
+                  if (registerFunction(helperFns, name, init)) {
+                    helperShadowed.delete(name);
+                    helperScope.delete(name);
+                  } else {
+                    if (isTrackableLocalValue(init)) {
+                      const resolvedInit = ts.isIdentifier(init) ? resolveScopeValue(init, helperScope) : init;
+                      helperScope.set(name, resolvedInit ?? init);
+                    } else {
+                      helperScope.delete(name);
+                    }
+                    helperShadowed.add(name);
+                    helperFns.delete(name);
+                  }
+                } else {
+                  const bound = new Set();
+                  collectBindingNames(declaration.name, bound);
+                  for (const name of bound) {
+                    helperShadowed.add(name);
+                    helperScope.delete(name);
+                    helperFns.delete(name);
+                  }
+                }
+              }
+            } else {
+              shadowNestedBindings(statement, helperShadowed, helperScope, helperFns);
+            }
+          }
+        }
+
+        if (!returns.length) {
+          branches.push({ fields: new Map(), dynamic: true, emptyDynamic: true });
+          return;
+        }
+        for (const result of returns) {
+          if (result) inspectPayload(result, helperScope, [...helperStack, helper], helperShadowed, helperFns);
+          else branches.push({ fields: new Map(), dynamic: true, emptyDynamic: true });
+        }
+        return;
+      }
+    }
+
     const fields = new Map();
-    const res = extractObjectLiteralFields(payloadNode, sf, localObjects, null, sfCache, files, '', 0, fields);
-    branches.push({ fields, dynamic: res.dynamic && fields.size === 0 });
+    const res = extractObjectLiteralFields(payloadNode, sf, scope, null, sfCache, files, '', 0, fields);
+    branches.push({ fields, dynamic: Boolean(res.dynamic), emptyDynamic: Boolean(res.dynamic && fields.size === 0) });
   };
 
   const visit = (node) => {
@@ -305,8 +530,8 @@ function analyzeJsHandlerResponses(fnAst, sf, sfCache, files) {
 
   if (!branches.length) return null;
 
-  const nonEmptyBranches = branches.filter((b) => !b.dynamic || b.fields.size > 0);
-  const allDynamic = branches.every((b) => b.dynamic && b.fields.size === 0);
+  const nonEmptyBranches = branches.filter((b) => !b.emptyDynamic);
+  const allDynamic = branches.every((b) => b.emptyDynamic);
   if (allDynamic) {
     return {
       dynamic: true,
@@ -325,12 +550,13 @@ function analyzeJsHandlerResponses(fnAst, sf, sfCache, files) {
       if (!fieldDetails.has(f)) fieldDetails.set(f, info);
     }
   }
+  // An unresolved branch is not evidence that a field is always present.
   const certainFields = new Set(
-    [...possibleFields].filter((f) => nonEmptyBranches.every((b) => b.fields.has(f))),
+    [...possibleFields].filter((f) => branches.every((b) => b.fields.has(f))),
   );
 
   return {
-    dynamic: branches.some((b) => b.dynamic && b.fields.size === 0),
+    dynamic: branches.some((b) => b.dynamic),
     conditional: branches.length > 1,
     certainFields,
     possibleFields,

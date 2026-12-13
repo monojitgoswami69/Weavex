@@ -348,7 +348,10 @@ function upsertPropertyInObjectText(text, openBraceIdx, targetKey, entryValue) {
   const childIndent = outerIndent + '  ';
   const entryText = `${childIndent}${JSON.stringify(targetKey)}: ${formatIndentedBlock(entryValue, childIndent)}`;
   if (!props.length) {
-    return `${text.slice(0, openBraceIdx + 1)}\n${entryText}\n${outerIndent}${text.slice(closeBraceIdx)}`;
+    const inner = text.slice(openBraceIdx + 1, closeBraceIdx);
+    const trimmedInner = inner.replace(/\s+$/, '');
+    const beforeClose = trimmedInner ? `${trimmedInner}\n` : '\n';
+    return `${text.slice(0, openBraceIdx + 1)}${beforeClose}${entryText}\n${outerIndent}${text.slice(closeBraceIdx)}`;
   }
   const last = props.at(-1);
   // Check whether last property already has a trailing comma
@@ -370,10 +373,17 @@ function upsertPropertyInObjectText(text, openBraceIdx, targetKey, entryValue) {
     if (!/\s/.test(ch)) break;
     scan++;
   }
-  const prefix = hasComma
-    ? text.slice(0, scan + 1)
-    : `${text.slice(0, last.valEnd)},`;
-  const mid = hasComma ? text.slice(scan + 1, closeBraceIdx) : text.slice(last.valEnd, closeBraceIdx);
+  let insertAt = hasComma ? scan + 1 : last.valEnd;
+  let prefix = hasComma ? text.slice(0, insertAt) : `${text.slice(0, insertAt)},`;
+  // Keep any same-line trailing comment attached to the previous property before inserting the new entry.
+  const restBeforeClose = text.slice(insertAt, closeBraceIdx);
+  const sameLineMatch = /^[ \t]*(?:\/\/[^\r\n]*|\/\*[\s\S]*?\*\/)[ \t]*(?:\r?\n)?/.exec(restBeforeClose);
+  let consumed = 0;
+  if (sameLineMatch) {
+    prefix += sameLineMatch[0];
+    consumed = sameLineMatch[0].length;
+  }
+  const mid = restBeforeClose.slice(consumed);
   const needsNewlineBefore = !prefix.endsWith('\n') && !mid.startsWith('\n') && !mid.startsWith('\r\n');
   const tail = mid.trim().length ? mid : '';
   return `${prefix}${needsNewlineBefore ? '\n' : ''}${entryText}\n${outerIndent}${tail}${text.slice(closeBraceIdx)}`;
@@ -508,12 +518,24 @@ export function validateTomlSyntax(rawText) {
       if (ch === '#' && bracketDepth === 0) break;
       if (ch === '#' && bracketDepth > 0) break;
       if (ch === '\'' && line.slice(i, i + 3) === '\'\'\'') {
+        const closeSameLine = line.indexOf('\'\'\'', i + 3);
+        if (closeSameLine >= 0) {
+          trimmed += line.slice(i, closeSameLine + 3);
+          i = closeSameLine + 2;
+          continue;
+        }
         inMultiline = '\'\'\'';
         i += 2;
         trimmed += '\'\'\'';
         continue;
       }
       if (ch === '"' && line.slice(i, i + 3) === '"""') {
+        const closeSameLine = line.indexOf('"""', i + 3);
+        if (closeSameLine >= 0) {
+          trimmed += line.slice(i, closeSameLine + 3);
+          i = closeSameLine + 2;
+          continue;
+        }
         inMultiline = '"""';
         i += 2;
         trimmed += '"""';
@@ -561,7 +583,7 @@ export function validateTomlSyntax(rawText) {
 
 function parseTomlHeaderName(line) {
   const stripped = line.replace(/#.*$/, '').trim();
-  const match = /^\[\s*([^\[\]]+?)\s*\]$/.exec(stripped);
+  const match = /^\[{1,2}\s*([^\[\]]+?)\s*\]{1,2}$/.exec(stripped);
   if (!match) return null;
   return match[1].replace(/\s+/g, '');
 }
@@ -575,7 +597,6 @@ export function parseTomlMcpSection(rawText, serverName = 'weavex') {
 
   const lines = String(rawText ?? '').split(/\r?\n/);
   const exactHeader = `mcp_servers.${serverName}`;
-  const subPrefix = `${exactHeader}.`;
   let foundStart = -1;
   let foundEnd = -1;
   const captured = [];
@@ -584,12 +605,13 @@ export function parseTomlMcpSection(rawText, serverName = 'weavex') {
   for (let i = 0; i < lines.length; i++) {
     const header = parseTomlHeaderName(lines[i]);
     if (header) {
-      if (header === exactHeader || header.startsWith(subPrefix)) {
+      if (header === exactHeader) {
         if (foundStart < 0) foundStart = i;
         activeMatch = true;
       } else if (activeMatch) {
         foundEnd = i;
         activeMatch = false;
+        break;
       }
     }
     if (activeMatch) {
@@ -606,6 +628,8 @@ export function parseTomlMcpSection(rawText, serverName = 'weavex') {
     if (argsM) {
       try { entry.args = JSON.parse(argsM[1]); } catch {}
     }
+    const enM = /^\s*enabled\s*=\s*(true|false)\b/.exec(line);
+    if (enM) entry.enabled = enM[1] === 'true';
   }
 
   return {
@@ -678,9 +702,11 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
   }
 
   // Replace existing section in-place (preserving surrounding comments & tables)
+  const desiredEnabled = entry.enabled ?? true;
   if (
     parsed.entry?.command === entry.command &&
-    JSON.stringify(parsed.entry?.args ?? []) === JSON.stringify(entry.args)
+    JSON.stringify(parsed.entry?.args ?? []) === JSON.stringify(entry.args) &&
+    (parsed.entry?.enabled ?? true) === desiredEnabled
   ) {
     return { ok: true, changed: false, nextText: text };
   }

@@ -263,3 +263,32 @@ test('MCP works before weavex init: connects without indexing/inference and supp
     repo.cleanup();
   }
 });
+
+test('MCP handles primitive JSON input without crashing and returns tool error for missing blast radius symbol', async () => {
+  const repo = makeRepo();
+  try {
+    repo.write('index.js', 'export function knownFn() { return 1; }\n');
+    repo.commit('init');
+    initStore(repo.dir);
+    const store = openStore(repo.dir);
+    try {
+      await sync(repo.dir, store, createWorktreeAnalyzer({ store }));
+    } finally {
+      store.close();
+    }
+
+    const blastMissing = await executeMcpTool(repo.dir, 'get_blast_radius', { symbol: 'doesNotExist' });
+    assert.match(String(blastMissing.error), /was not found/i);
+
+    const out = execFileSync(process.execPath, [CLI_PATH, 'mcp', repo.dir], {
+      input: 'null\n123\n{"jsonrpc":"2.0","id":1,"method":"ping"}\n',
+      encoding: 'utf8',
+    });
+    const msgs = out.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(msgs[0].error.code, -32600);
+    assert.equal(msgs[1].error.code, -32600);
+    assert.deepEqual(msgs[2].result, {});
+  } finally {
+    repo.cleanup();
+  }
+});
