@@ -455,6 +455,24 @@ export default function App() {
     return Object.entries(graph.stats.edgesByLabel).sort((a, b) => b[1] - a[1]);
   }, [graph]);
 
+  // Reconcile the explicit edge-label filter when a live sync introduces new
+  // labels: newly-seen labels default to enabled instead of being silently
+  // hidden by a stale Set. Labels the user toggled off stay off.
+  const prevEdgeLabelsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const current = new Set(availableEdgeLabels.map(([l]) => l));
+    const prev = prevEdgeLabelsRef.current;
+    const added = [...current].filter(l => !prev.has(l));
+    prevEdgeLabelsRef.current = current;
+    if (!added.length) return;
+    setEnabledEdgeLabels(prevSet => {
+      if (prevSet === null) return null;
+      const next = new Set(prevSet);
+      for (const l of added) next.add(l);
+      return next.size === current.size ? null : next;
+    });
+  }, [availableEdgeLabels]);
+
   const toggleGroup = (g: string) => {
     setEnabledGroups(prev => {
       const next = new Set(prev);
@@ -600,11 +618,15 @@ export default function App() {
   const selectedUnresolved = useMemo(() => {
     if (!nodeDetail || !graph?.unresolved?.length) return [];
     const n = nodeDetail.node;
+    const isFileNode = n.type === 'file' || (typeof n.id === 'string' && n.id.startsWith('file:'));
     return graph.unresolved.filter((u) => {
       const src = typeof u.source === 'string' ? u.source : '';
-      const f = typeof u.file === 'string' ? u.file : '';
-      const sym = typeof u.symbol === 'string' ? u.symbol : '';
-      return src === n.id || (n.file && f === n.file) || (n.name && sym === n.name);
+      // Match the exact source node; only file nodes additionally surface
+      // unresolved references scoped to that file. The previous name/file-only
+      // fallbacks attached unrelated references to the selected symbol.
+      if (src && src === n.id) return true;
+      if (isFileNode && n.file && typeof u.file === 'string' && u.file === n.file) return true;
+      return false;
     });
   }, [nodeDetail, graph]);
 
