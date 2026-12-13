@@ -105,3 +105,34 @@ test('control: serve --port=0 equals-form parses (value present)', (t) => {
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /--port must be an integer/);
 });
+
+// CW-03: status supports a pure machine-readable --json mode.
+test('CW-03: status --json emits pure JSON when initialized', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const res = spawnCli(root, 'status', root, '--json');
+  assert.equal(res.status, 0, res.stderr);
+  const j = JSON.parse(res.stdout);
+  assert.equal(j.initialized, true);
+  assert.match(j.repository, /weavex-cliparse/);
+  assert.ok(j.nodeCount > 0);
+  assert.ok(Array.isArray(j.services));
+  assert.ok(!/Weavex is initialized/.test(res.stdout), 'human text leaked into JSON');
+});
+
+test('CW-03: status --json reports initialized:false (exit 1) before init', (t) => {
+  const root = makeRepo(t);
+  const res = spawnCli(root, 'status', root, '--json');
+  assert.equal(res.status, 1);
+  const j = JSON.parse(res.stdout);
+  assert.equal(j.initialized, false);
+  assert.equal(j.graphAvailable, false);
+});
+
+test('CW-03 control: status without --json keeps human output', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const res = spawnCli(root, 'status', root);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /Weavex is initialized/);
+});

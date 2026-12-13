@@ -239,10 +239,14 @@ try {
   } else if (command === 'status') {
     const verbose = args.includes('--verbose') || args.includes('-v');
     if (!existsSync(databasePath(root))) {
-      fmt.print([
-        `${fmt.warn(`${fmt.sym.warn} Weavex is not initialized in ${root}`)}`,
-        `  ${fmt.dim('Run')} ${fmt.cmd('weavex init')} ${fmt.dim('to build the local graph.')}`,
-      ]);
+      if (args.includes('--json')) {
+        console.log(JSON.stringify({ initialized: false, repository: root, graphAvailable: false }, null, 2));
+      } else {
+        fmt.print([
+          `${fmt.warn(`${fmt.sym.warn} Weavex is not initialized in ${root}`)}`,
+          `  ${fmt.dim('Run')} ${fmt.cmd('weavex init')} ${fmt.dim('to build the local graph.')}`,
+        ]);
+      }
       process.exitCode = 1;
     } else {
       store = openStore(root);
@@ -251,8 +255,37 @@ try {
         const { headRevision } = await import('./sync.mjs');
         const head = headRevision(root);
         const graph = store.load();
-        const lines = [`${fmt.heading(`${fmt.sym.diamond} Weavex is initialized`)}`];
-        if (graph) {
+        const jsonMode = args.includes('--json');
+        if (jsonMode) {
+          const apps = graph ? graph.nodes.filter((n) => n.type === 'application') : [];
+          let freshness = 'unknown';
+          let guardHooks = [];
+          try {
+            const { readEligibleWorktreeFiles, fingerprintTree } = await import('./intake.mjs');
+            const { guardStatus } = await import('./git-guard.mjs');
+            const currentKey = fingerprintTree(head, readEligibleWorktreeFiles(root));
+            freshness = graph && graph.worktreeKey === currentKey ? 'up-to-date' : 'pending';
+            guardHooks = (guardStatus(root).hooks ?? []).filter((h) => h.installed).map((h) => ({ hook: h.hook, strict: !!h.strict }));
+          } catch {}
+          console.log(JSON.stringify({
+            initialized: true,
+            repository: root,
+            head: head ?? null,
+            revisionCount: revisions.length,
+            graphAvailable: !!graph,
+            nodeCount: graph?.nodes?.length ?? 0,
+            edgeCount: graph?.edges?.length ?? 0,
+            fileCount: graph ? Object.keys(graph.files ?? {}).length : 0,
+            unresolvedCount: graph?.unresolved?.length ?? 0,
+            services: apps.map((a) => ({ id: a.id, name: a.name })),
+            analysisMode: graph?.analysis?.mode ?? null,
+            engines: graph?.analysis?.engines ?? {},
+            freshness,
+            guard: guardHooks,
+          }, null, 2));
+        }
+        const lines = jsonMode ? [] : [`${fmt.heading(`${fmt.sym.diamond} Weavex is initialized`)}`];
+        if (graph && !jsonMode) {
           lines.push('');
           const apps = graph.nodes.filter(n => n.type === 'application');
           const fileCount = Object.keys(graph.files ?? {}).length;
@@ -355,7 +388,7 @@ try {
             }
           }
         }
-        fmt.print(lines);
+        if (!jsonMode) fmt.print(lines);
       } finally { store.close(); store = undefined; }
     }
   } else if (command === 'doctor') {
