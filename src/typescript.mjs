@@ -1,15 +1,59 @@
 import path from 'node:path';
 import ts from 'typescript';
-import { makeEvidence } from './schema.mjs';
+import { makeEvidence, mergeEdge } from './schema.mjs';
 import { computeContexts, contextsOf, entryReach, runtimeCompatible } from './contexts.mjs';
 
 // Keep compiler objects out of serialized graph snapshots.
 const programs = new WeakMap();
+const syntaxPrograms = new WeakMap();
+const AST_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']);
+const scriptKindFor = (file) => {
+  const lower = file.toLowerCase();
+  if (lower.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (lower.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+};
+
 export function programFor(graph) {
   return programs.get(graph);
 }
 export function attachProgram(graph, program) {
   if (graph && program) programs.set(graph, program);
+}
+
+/**
+ * Return the full TypeScript Program if semantic analysis attached one, or
+ * lazily build a lightweight syntax-only SourceFile facade (`ts.createSourceFile`,
+ * NO `ts.createProgram`, NO `TypeChecker`) so structural detectors operate
+ * cleanly without requiring semantic compilation.
+ */
+export function syntaxProgramFor(files, graph) {
+  const full = programFor(graph);
+  if (full) return full;
+  if (!graph || !files) return null;
+  let cached = syntaxPrograms.get(graph);
+  if (cached) return cached;
+  const cwd = process.cwd();
+  const byAbsPath = new Map();
+  for (const [rawPath, source] of Object.entries(files)) {
+    const rel = clean(rawPath);
+    const ext = path.posix.extname(rel).toLowerCase();
+    if (!AST_EXTS.has(ext) || rel.toLowerCase().endsWith('.d.ts')) continue;
+    const abs = path.resolve(cwd, rel);
+    const sf = ts.createSourceFile(abs, String(source ?? ''), ts.ScriptTarget.Latest, true, scriptKindFor(rel));
+    byAbsPath.set(abs, sf);
+  }
+  if (!byAbsPath.size) return null;
+  cached = {
+    isSyntaxOnly: true,
+    getSourceFile: (fileName) => byAbsPath.get(path.resolve(cwd, fileName)) ?? null,
+    getSourceFiles: () => [...byAbsPath.values()],
+    getTypeChecker: () => null,
+    getCompilerOptions: () => ({}),
+  };
+  syntaxPrograms.set(graph, cached);
+  return cached;
 }
 
 const OVERRIDE_DETECTOR = 'typescript';
@@ -502,13 +546,35 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     };
     walk(sf);
   }
-  const nonCalls = graph.edges.filter((edge) => edge.label !== 'calls');
-  const unique = new Map([...nonCalls, ...resolvedEdges].map((edge) => [JSON.stringify(edge), edge]));
-  graph.edges = [...unique.values()];
+  const overrideTargetIds = new Set(overrideRecords.keys());
+  const jsFileForNode = new Map();
+  for (const node of graph.nodes) {
+    if (node.file && Object.hasOwn(input, clean(node.file))) jsFileForNode.set(node.id, clean(node.file));
+  }
+  const edgeMap = new Map();
+  const putEdge = (edge) => {
+    const key = `${edge.source}\0${edge.target}\0${edge.label}`;
+    const existing = edgeMap.get(key);
+    edgeMap.set(key, existing ? mergeEdge(existing, edge) : edge);
+  };
+  for (const edge of graph.edges) {
+    if (edge.label === 'calls' && jsFileForNode.has(edge.source)) {
+      if (overrideTargetIds.has(edge.target)) continue;
+      // Suppress structural calls at sites that hit a non-production test override
+      const callerFile = jsFileForNode.get(edge.source);
+      const suppressedAtSite = unresolved.some((u) => u.kind === OVERRIDE_KIND && u.source === edge.source && u.file === callerFile && (!edge.line || u.line === edge.line));
+      if (suppressedAtSite) continue;
+    }
+    putEdge(edge);
+  }
+  for (const edge of resolvedEdges) putEdge(edge);
+  graph.edges = [...edgeMap.values()];
+  // Preserve non-JS unresolved records (e.g. Python import scope/ambiguity) while updating JS entries.
+  const nonJsUnresolved = (graph.unresolved ?? []).filter((entry) => !entry.file || !Object.hasOwn(input, clean(entry.file)));
   // The replacement records lead the list so that clients showing the first entries see them.
   graph.unresolved = [...overrideRecords.values()].map((record) => ({
     kind: OVERRIDE_KIND, source: record.id, file: record.file, line: record.line, callee: record.name, form: record.form,
-  })).concat(unresolved);
+  })).concat(unresolved, nonJsUnresolved);
   linkTestOverrides(graph, input);
   return graph;
 }

@@ -3,11 +3,13 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
 import { Language, Parser } from 'web-tree-sitter';
+import { extractPythonStructural } from './structural-python.mjs';
+import { extractJsStructural } from './structural-js.mjs';
 
 const require = createRequire(import.meta.url);
 const WASM_ROOT = path.dirname(require.resolve('tree-sitter-wasms/package.json'));
 const EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'];
-const VERSION = 3;
+const VERSION = 4;
 const TREE_CACHE_LIMIT = 48;
 const disposeTrees = new FinalizationRegistry(tree => tree.delete());
 const hash = (source) => createHash('sha256').update(source).digest('hex');
@@ -183,7 +185,10 @@ export async function structural(files, previous) {
     const tree = parser.parse(source, oldTree);
     oldTree?.delete?.();
     const parsed = extract(file, source, tree.rootNode, language);
-    facts[file] = { ...parsed.facts, errors: parsed.errors };
+    const richFacts = language === 'python'
+      ? { py: extractPythonStructural(file, source, tree.rootNode) }
+      : { js: extractJsStructural(file, source, tree.rootNode, language) };
+    facts[file] = { ...parsed.facts, ...richFacts, errors: parsed.errors };
     // Free uncached WASM trees immediately, even on very large snapshots.
     if (cachePaths.has(file)) {
       retained[file] = { language, source, tree };

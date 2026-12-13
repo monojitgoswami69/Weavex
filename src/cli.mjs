@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { initStore, openStore, databasePath } from './store.mjs';
 import { analyze } from './analyze.mjs';
+import { detectRuntimeCapabilities, resolveAnalysisMode } from './analysis-mode.mjs';
 import { history, sync, watch } from './sync.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
 
@@ -16,7 +17,7 @@ function flagValue(name) {
 
 function getPositionalArgs() {
   const result = [];
-  const takesValue = new Set(['--revision', '--depth', '--edges', '--port']);
+  const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--symbol', '--analysis']);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (takesValue.has(arg)) { i++; continue; }
@@ -28,33 +29,60 @@ function getPositionalArgs() {
 
 const positional = getPositionalArgs();
 const historyLimit = command === 'history' ? positional[0] : undefined;
-const root = resolve((command === 'history' ? positional[1] : command === 'impact' ? undefined : positional[0]) ?? process.cwd());
+const root = resolve((command === 'history' ? positional[1] : ['impact', 'ask'].includes(command) ? undefined : positional[0]) ?? process.cwd());
+const hasAnalysisFlag = args.includes('--analysis');
+const rawAnalysisFlag = flagValue('--analysis');
 
 function usage() {
   console.log(`Weavex — local-first architecture intelligence & graph explorer
 
 Usage:
-  weavex init [directory] [--enrich]
+  weavex init [directory] [--analysis auto|structural|full] [--enrich]
   weavex status [directory]
-  weavex sync [directory] [--enrich]
-  weavex watch [directory] [--enrich]
+  weavex doctor [directory]
+  weavex sync [directory] [--analysis auto|structural|full] [--enrich]
+  weavex watch [directory] [--analysis auto|structural|full] [--enrich]
   weavex history [limit] [directory]
   weavex impact <symbol> [--revision SHA] [--depth N] [--edges a,b] [--tests] [--scope all|production] [--json]
-  weavex serve [directory] [--port N] [--no-open]`);
+  weavex enrich [directory] [--symbol ID_OR_NAME]
+  weavex ask "What did I just change and what could break?"
+  weavex chat [directory]
+  weavex serve [directory] [--port N] [--no-open] [--analysis auto|structural|full] [--enrich]`);
 }
 
 function analyzeWorkingTree() {
+  let lastProgress;
   return createWorktreeAnalyzer({
     store,
-    enableEnrich: args.includes('--enrich'),
+    root,
+    symbol: flagValue('--symbol'),
+    analysisMode,
+    enableEnrich: command === 'enrich' || args.includes('--enrich'),
+    onProgress: progress => {
+      const processed = progress.completed + progress.failed + progress.cached;
+      if (progress.pending === 0 || (processed % 10 === 0 && processed !== lastProgress)) {
+        lastProgress = processed;
+        console.log(`AI: ${progress.completed} completed, ${progress.cached} cached, ${progress.failed} failed, ${progress.pending} pending`);
+      }
+    },
     onEnrichSummary: (count) => console.log(`AI summaries available for ${count} symbols`),
   });
 }
 
 let store;
+let analysisMode = 'auto';
 try {
-  if (args.includes('--enrich')) {
-    if (!['init', 'watch', 'sync'].includes(command)) throw new Error('--enrich requires init, watch or sync');
+  if (!['help', '--help', '-h', undefined].includes(command)) {
+    if (hasAnalysisFlag && (!rawAnalysisFlag || rawAnalysisFlag.startsWith('-'))) {
+      throw new Error('--analysis requires one of: auto, structural, full');
+    }
+    analysisMode = resolveAnalysisMode(rawAnalysisFlag);
+  }
+  if (args.includes('--symbol') && (command !== 'enrich' || !flagValue('--symbol') || flagValue('--symbol').startsWith('--'))) {
+    throw new Error('usage: weavex enrich --symbol ID_OR_NAME');
+  }
+  if (command === 'enrich' || args.includes('--enrich')) {
+    if (!['init', 'watch', 'sync', 'enrich', 'serve'].includes(command)) throw new Error('--enrich requires init, watch, sync or serve');
     const url = process.env.WEAVEX_AI_URL;
     if (!url || !process.env.WEAVEX_AI_MODEL || !URL.canParse(url) ||
         !['http:', 'https:'].includes(new URL(url).protocol) || !new URL(url).pathname.includes('/chat/completions')) {
@@ -83,6 +111,15 @@ try {
           console.log(`${graph.nodes.length} nodes, ${graph.edges.length} edges in WORKTREE`);
           console.log(`${graph.unresolved?.length ?? 0} unresolved references`);
           console.log(`${graph.nodes.filter(node => node.summary).length} AI summaries`);
+          if (graph.analysis) {
+            const eng = Object.entries(graph.analysis.engines ?? {})
+              .map(([k, v]) => `${k}=${v}`)
+              .join(', ');
+            console.log(`Analysis mode: ${graph.analysis.mode}${eng ? ` (${eng})` : ''}`);
+            for (const reason of graph.analysis.fallbackReasons ?? []) {
+              console.log(`  note: ${reason}`);
+            }
+          }
           if (graph.stats?.nodesByType) {
             const types = Object.entries(graph.stats.nodesByType)
               .sort((a, b) => b[1] - a[1])
@@ -97,7 +134,29 @@ try {
         }
       } finally { store.close(); store = undefined; }
     }
-  } else if (command === 'sync') {
+  } else if (command === 'doctor') {
+    const caps = detectRuntimeCapabilities({ bypassCache: true });
+    console.log(`Weavex diagnostics for ${root}`);
+    console.log(`Default analysis mode: ${analysisMode}`);
+    console.log(`Engines:`);
+    console.log(`  tree-sitter (WASM): available (primary structural analyzer)`);
+    console.log(`  typescript (Compiler API): available (bundled)`);
+    console.log(`  python (AST/symtable): ${caps.pythonAvailable ? `available (${caps.pythonVersion}, ${caps.pythonBin})` : `unavailable (${caps.pythonUnavailableReason}) — structural Python mode active`}`);
+    console.log(`  pyright (semantic LSP): ${caps.pyrightDisabled ? 'disabled (WEAVEX_DISABLE_PYRIGHT=1)' : caps.pyrightAvailable ? 'available (bundled)' : 'unavailable (skipped cleanly)'}`);
+    if (existsSync(databasePath(root))) {
+      store = openStore(root);
+      try {
+        const graph = store.load();
+        if (graph?.analysis) {
+          console.log(`Last WORKTREE analysis: mode=${graph.analysis.mode}`);
+        }
+      } finally { store.close(); store = undefined; }
+    }
+  } else if (command === 'ask' || command === 'chat') {
+    const { runChat } = await import('./terminal-chat.mjs');
+    store = openStore(root);
+    await runChat(root, store, command === 'ask' ? positional.join(' ') : undefined);
+  } else if (command === 'sync' || command === 'enrich') {
     store = openStore(root);
     const graph = await sync(root, store, analyzeWorkingTree());
     console.log(`Indexed ${graph.nodes.length} nodes and ${graph.edges.length} edges in ${root}`);
@@ -195,7 +254,7 @@ try {
     const noOpen = args.includes('--no-open');
     const { startServer } = await import('./server.mjs');
     store = openStore(root);
-    const server = await startServer({ root, store, port, openBrowser: !noOpen });
+    const server = await startServer({ root, store, port, enableEnrich: args.includes('--enrich'), openBrowser: !noOpen, analysisMode });
     let finish;
     const finished = new Promise(res => { finish = res; });
     process.once('SIGINT', finish);

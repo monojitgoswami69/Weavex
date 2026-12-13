@@ -65,7 +65,9 @@ test('semantic refresh drops stale targets and keeps the structural preview seri
   let preview;
   const first = await analyze(files, null, graph => { preview = graph; });
   assert.equal(preview.phase, 'structural');
-  assert.ok(preview.edges.every(edge => edge.provenance === 'EXTRACTED'));
+  assert.ok(preview.edges.some(edge => edge.provenance === 'EXTRACTED'));
+  assert.ok(preview.edges.every(edge => edge.provenance === 'EXTRACTED' || edge.provenance === 'INFERRED'));
+  assert.doesNotThrow(() => JSON.stringify(preview));
   assert.ok(first.edges.some(edge => edge.target === 'function:service.ts:Service.save' && edge.provenance === 'RESOLVED'));
   assert.ok(!JSON.stringify(first).includes('export class Service'));
   const next = await analyze({ ...files, 'service.ts': 'export class Service { send() {} }' }, first);

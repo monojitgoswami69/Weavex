@@ -1,7 +1,7 @@
 import path from 'node:path';
 import ts from 'typescript';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
-import { programFor } from '../typescript.mjs';
+import { syntaxProgramFor } from '../typescript.mjs';
 import { detectMongoStorage } from './storage-mongo.mjs';
 import { detectVectorStorage } from './storage-vector.mjs';
 import { detectRedisLuaStorage } from './storage-redis.mjs';
@@ -1022,7 +1022,7 @@ export function detectDatabase(files, graph, builder, options = {}) {
   // =========================================================================
   // 1B, 1C, 2, 3. JS/TS AST PASS via programFor(graph)
   // =========================================================================
-  const program = programFor(graph);
+  const program = syntaxProgramFor(input, graph);
   const cwd = process.cwd();
   const tsFiles = [];
   if (program) {

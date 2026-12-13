@@ -2,7 +2,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { applicationModel, ownerOf } from '../applications.mjs';
 import { parseComposeLaunch, parseJsonLenient } from '../app-manifests.mjs';
-import { programFor } from '../typescript.mjs';
+import { syntaxProgramFor } from '../typescript.mjs';
 import { normalizeRoutePath } from './backend.mjs';
 import { PROVENANCE } from '../schema.mjs';
 import { sanitizeUrl, extractQueryParamNames } from '../sanitize.mjs';
@@ -461,7 +461,7 @@ function isUrlPathParamName(name) {
 
 function createTsEvaluator(program, checker, cwd, inputFiles) {
   const resolveAlias = (sym) => {
-    if (!sym) return null;
+    if (!sym || !checker) return null;
     if (sym.flags & ts.SymbolFlags.Alias) {
       try {
         return checker.getAliasedSymbol(sym);
@@ -510,11 +510,11 @@ function createTsEvaluator(program, checker, cwd, inputFiles) {
   };
 
   const resolveCalleeFn = (callExpr) => {
-    const sigDecl = checker.getResolvedSignature(callExpr)?.declaration;
+    const sigDecl = checker?.getResolvedSignature?.(callExpr)?.declaration;
     const fromSig = getImplementationFn(sigDecl);
     if (fromSig) return fromSig;
 
-    const sym = resolveAlias(checker.getSymbolAtLocation(callExpr.expression));
+    const sym = checker ? resolveAlias(checker.getSymbolAtLocation(callExpr.expression)) : null;
     if (!sym) return null;
     for (const d of [sym.valueDeclaration, ...(sym.declarations ?? [])]) {
       const fn = getImplementationFn(d);
@@ -531,8 +531,8 @@ function createTsEvaluator(program, checker, cwd, inputFiles) {
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
         const left = unwrapExpr(node.left);
         if (ts.isIdentifier(left)) {
-          const lSym = resolveAlias(checker.getSymbolAtLocation(left));
-          if (lSym === sym) {
+          const lSym = checker ? resolveAlias(checker.getSymbolAtLocation(left)) : null;
+          if (lSym && lSym === sym) {
             assigns.push({
               kind: 'assign',
               expr: node.right,
@@ -544,8 +544,8 @@ function createTsEvaluator(program, checker, cwd, inputFiles) {
         } else if (ts.isPropertyAccessExpression(left)) {
           const recv = unwrapExpr(left.expression);
           if (ts.isIdentifier(recv)) {
-            const rSym = resolveAlias(checker.getSymbolAtLocation(recv));
-            if (rSym === sym) {
+            const rSym = checker ? resolveAlias(checker.getSymbolAtLocation(recv)) : null;
+            if (rSym && rSym === sym) {
               assigns.push({
                 kind: 'prop',
                 prop: left.name.text,
@@ -717,7 +717,7 @@ function createTsEvaluator(program, checker, cwd, inputFiles) {
     }
 
     if (ts.isPropertyAccessExpression(node)) {
-      const sym = resolveAlias(checker.getSymbolAtLocation(node));
+      const sym = checker ? resolveAlias(checker.getSymbolAtLocation(node)) : null;
       if (sym && !visited.has(sym)) {
         const decl = getProjectDecl(sym);
         if (decl) {
@@ -738,7 +738,7 @@ function createTsEvaluator(program, checker, cwd, inputFiles) {
     }
 
     if (ts.isIdentifier(node)) {
-      if (node.text === 'undefined') return null;
+      if (node.text === 'undefined' || !checker) return null;
       const sym = resolveAlias(checker.getSymbolAtLocation(node));
       if (!sym) return null;
       if (paramMap && paramMap.has(sym)) {
@@ -824,7 +824,7 @@ function createTsEvaluator(program, checker, cwd, inputFiles) {
           }
         } else if (ts.isShorthandPropertyAssignment(prop)) {
           if (prop.name.text === 'method') {
-            const valSym = resolveAlias(checker.getShorthandAssignmentValueSymbol(prop));
+            const valSym = checker ? resolveAlias(checker.getShorthandAssignmentValueSymbol(prop)) : null;
             if (valSym && paramMap?.has(valSym)) {
               result.methodParamIndex = paramMap.get(valSym).index;
               delete result.method;
@@ -842,7 +842,7 @@ function createTsEvaluator(program, checker, cwd, inputFiles) {
           }
         } else if (ts.isSpreadAssignment(prop)) {
           const spreadExpr = unwrapExpr(prop.expression);
-          if (ts.isIdentifier(spreadExpr) && paramMap) {
+          if (ts.isIdentifier(spreadExpr) && paramMap && checker) {
             const sSym = resolveAlias(checker.getSymbolAtLocation(spreadExpr));
             if (sSym && paramMap.has(sSym)) {
               result.spreadParamIndex = paramMap.get(sSym).index;
@@ -865,6 +865,7 @@ function createTsEvaluator(program, checker, cwd, inputFiles) {
     }
 
     if (ts.isIdentifier(node)) {
+      if (!checker) return {};
       const sym = resolveAlias(checker.getSymbolAtLocation(node));
       if (!sym) return {};
       if (paramMap && paramMap.has(sym)) {
@@ -1740,11 +1741,11 @@ export function detectHttpTraces(files, graph, builder) {
     }
   };
 
-  // 4. JS / TS analysis via shared TypeScript Program & TypeChecker
+  // 4. JS / TS analysis via shared TypeScript Program or lightweight syntax AST
   const cwd = process.cwd();
-  const program = programFor(graph);
+  const program = syntaxProgramFor(input, graph);
   if (program) {
-    const checker = program.getTypeChecker();
+    const checker = program.getTypeChecker?.() ?? null;
     const ev = createTsEvaluator(program, checker, cwd, input);
 
     const sourceFiles = [];
@@ -1816,7 +1817,7 @@ export function detectHttpTraces(files, graph, builder) {
             }
             const parent = node.parent;
             if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
-              const sym = ev.resolveAlias(checker.getSymbolAtLocation(parent.name));
+              const sym = checker ? ev.resolveAlias(checker.getSymbolAtLocation(parent.name)) : null;
               if (sym) axiosInstanceBySymbol.set(sym, { baseUrl });
             } else if (ts.isExportAssignment(parent)) {
               axiosInstanceByFileDefault.set(sf.fileName, { baseUrl });
@@ -1832,7 +1833,7 @@ export function detectHttpTraces(files, graph, builder) {
         if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
           const expr = unwrapExpr(stmt.expression);
           if (ts.isIdentifier(expr)) {
-            const sym = ev.resolveAlias(checker.getSymbolAtLocation(expr));
+            const sym = checker ? ev.resolveAlias(checker.getSymbolAtLocation(expr)) : null;
             const inst = sym ? axiosInstanceBySymbol.get(sym) : null;
             if (inst) axiosInstanceByFileDefault.set(sf.fileName, inst);
           }
@@ -1847,7 +1848,7 @@ export function detectHttpTraces(files, graph, builder) {
         if (clientNames?.get(u.text) === 'axios' || u.text === 'axios') {
           return { isAxios: true, baseUrl: '' };
         }
-        const sym = ev.resolveAlias(checker.getSymbolAtLocation(u));
+        const sym = checker ? ev.resolveAlias(checker.getSymbolAtLocation(u)) : null;
         if (sym && axiosInstanceBySymbol.has(sym)) {
           return { isAxios: true, baseUrl: axiosInstanceBySymbol.get(sym).baseUrl };
         }
@@ -1871,7 +1872,7 @@ export function detectHttpTraces(files, graph, builder) {
       // A. Direct fetch(url, init?)
       if (ts.isIdentifier(callee) && fetchNames?.has(callee.text) && callExpr.arguments.length >= 1) {
         // Ensure `fetch` isn't shadowed by an actual local lexical declaration (ignore globalThis.fetch monkey-patches!)
-        const sym = ev.resolveAlias(checker.getSymbolAtLocation(callee));
+        const sym = checker ? ev.resolveAlias(checker.getSymbolAtLocation(callee)) : null;
         const isLexicallyShadowed = sym && !sym.declarations?.some(d =>
           /lib\..*\.d\.ts$/.test(d.getSourceFile?.()?.fileName ?? '')) &&
           Boolean(ev.getProjectDecl(sym));
@@ -2036,7 +2037,7 @@ export function detectHttpTraces(files, graph, builder) {
     const buildParamMap = (fn) => {
       const map = new Map();
       fn.parameters.forEach((p, index) => {
-        if (ts.isIdentifier(p.name)) {
+        if (ts.isIdentifier(p.name) && checker) {
           const sym = ev.resolveAlias(checker.getSymbolAtLocation(p.name));
           if (sym) map.set(sym, { index, name: p.name.text });
         }

@@ -2,7 +2,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { applicationModel, ownerOf } from '../applications.mjs';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
-import { programFor } from '../typescript.mjs';
+import { syntaxProgramFor } from '../typescript.mjs';
 
 const DETECTOR = 'frontend';
 const FRONTEND_EXT = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']);
@@ -274,14 +274,14 @@ export function detectFrontend(files, graph, builder, options = {}) {
   };
 
   if (!graph || !builder) return counts;
-  const program = programFor(graph);
-  if (!program) return counts;
-  const checker = program.getTypeChecker();
-  const cwd = process.cwd();
-
   const input = Object.fromEntries(
     Object.entries(files ?? {}).map(([file, source]) => [cleanPath(file), String(source)])
   );
+  const program = syntaxProgramFor(input, graph);
+  if (!program) return counts;
+  const checker = program.getTypeChecker?.() ?? null;
+  const jsStruct = graph._jsStructural ?? null;
+  const cwd = process.cwd();
 
   // Index existing declaration nodes by (file, line, name) to avoid duplicates.
   const declByLoc = new Map();
@@ -340,7 +340,7 @@ export function detectFrontend(files, graph, builder, options = {}) {
   };
 
   const resolveSymbolDecl = (expr) => {
-    if (!expr) return null;
+    if (!expr || !checker) return null;
     let symbol = null;
     try {
       symbol = checker.getSymbolAtLocation(expr);
@@ -356,6 +356,27 @@ export function detectFrontend(files, graph, builder, options = {}) {
       }
     }
     return symbol.valueDeclaration ?? symbol.declarations?.[0] ?? null;
+  };
+
+  const resolveExprTargetNode = (expr, currentFile) => {
+    if (!expr) return null;
+    if (checker) {
+      const decl = resolveSymbolDecl(expr);
+      return decl ? nodeForDecl(decl) : null;
+    }
+    if (ts.isIdentifier(expr)) {
+      const viaStruct = jsStruct?.resolveImportedIdentifier?.(currentFile, expr.text);
+      if (viaStruct?.node) return viaStruct.node;
+      const local = declByFileAndName.get(`${cleanPath(currentFile)}\0${expr.text}`);
+      if (local?.length === 1) return local[0];
+    } else if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression)) {
+      const viaNs = jsStruct?.resolveImportedIdentifier?.(currentFile, expr.expression.text);
+      if (viaNs?.file) {
+        const expHit = jsStruct?.resolveExportedSymbol?.(viaNs.file, expr.name.text);
+        if (expHit?.node) return expHit.node;
+      }
+    }
+    return null;
   };
 
   const emitEdge = (source, target, label, provenance, file, line, method, detail, metadata) => {
@@ -908,10 +929,9 @@ export function detectFrontend(files, graph, builder, options = {}) {
           }
 
           // renders: component A renders JSX component B
-          const decl = resolveSymbolDecl(tag);
-          const targetNode = decl ? nodeForDecl(decl) : null;
+          const targetNode = resolveExprTargetNode(tag, file);
           if (targetNode && targetNode.id !== ownerId) {
-            emitEdge(ownerId, targetNode.id, 'renders', PROVENANCE.RESOLVED, file, line, 'jsx-render', `<${tag.text} />`);
+            emitEdge(ownerId, targetNode.id, 'renders', checker ? PROVENANCE.RESOLVED : PROVENANCE.EXTRACTED, file, line, 'jsx-render', `<${tag.text} />`);
           } else {
             // Check React 19 direct context provider <MyContext value={...}>
             const ctx = resolveContextId(tag);
@@ -983,14 +1003,14 @@ export function detectFrontend(files, graph, builder, options = {}) {
         }
 
         // Resolved custom hook / server action calls
-        const decl = resolveSymbolDecl(callee);
-        const targetNode = decl ? nodeForDecl(decl) : null;
+        const targetNode = resolveExprTargetNode(callee, file);
         if (targetNode && targetNode.id !== ownerId) {
+          const callProv = checker ? PROVENANCE.RESOLVED : PROVENANCE.EXTRACTED;
           if (hookNodes.has(targetNode.id)) {
-            emitEdge(ownerId, targetNode.id, 'uses_hook', PROVENANCE.RESOLVED, file, line, 'custom-hook-call', `${callee.getText(sf)}()`);
+            emitEdge(ownerId, targetNode.id, 'uses_hook', callProv, file, line, 'custom-hook-call', `${callee.getText(sf)}()`);
           }
           if (serverActionNodes.has(targetNode.id)) {
-            emitEdge(ownerId, targetNode.id, 'invokes_action', PROVENANCE.RESOLVED, file, line, 'server-action-call', `${callee.getText(sf)}()`);
+            emitEdge(ownerId, targetNode.id, 'invokes_action', callProv, file, line, 'server-action-call', `${callee.getText(sf)}()`);
           }
         }
       }

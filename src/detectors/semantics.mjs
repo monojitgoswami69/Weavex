@@ -1,7 +1,7 @@
 import path from 'node:path';
 import ts from 'typescript';
 import { PROVENANCE } from '../schema.mjs';
-import { programFor } from '../typescript.mjs';
+import { syntaxProgramFor } from '../typescript.mjs';
 
 const DETECTOR = 'semantics';
 const VALIDATE_METHODS = new Set([
@@ -229,7 +229,7 @@ export function detectSemantics(files, graph, builder, options = {}) {
     }
   }
 
-  const program = programFor(graph);
+  const program = syntaxProgramFor(input, graph);
   if (program) {
     analyzeTypeScript(program, input, builder, counts, emitEdge, {
       declIndex,
@@ -249,7 +249,7 @@ export function detectSemantics(files, graph, builder, options = {}) {
 
 function analyzeTypeScript(program, input, builder, counts, emitEdge, indexes) {
   const { declIndex, classByName, functionByName, classMethods } = indexes;
-  const checker = program.getTypeChecker();
+  const checker = program.getTypeChecker?.() ?? null;
   const cwd = process.cwd();
   const fileSet = new Set(Object.keys(input));
   const compilerOptions = program.getCompilerOptions();
@@ -340,6 +340,7 @@ function analyzeTypeScript(program, input, builder, counts, emitEdge, indexes) {
   };
 
   const resolveSymbol = (node) => {
+    if (!checker) return null;
     const raw = checker.getSymbolAtLocation(node);
     if (!raw) return null;
     const resolved = raw.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(raw) : raw;
@@ -514,7 +515,7 @@ function analyzeTypeScript(program, input, builder, counts, emitEdge, indexes) {
               let list = schemaNodesByName.get(name);
               if (!list) schemaNodesByName.set(name, list = []);
               list.push(node);
-              const sym = checker.getSymbolAtLocation(decl.name);
+              const sym = checker ? checker.getSymbolAtLocation(decl.name) : null;
               if (sym) schemaNodesBySymbol.set(sym, node);
               counts.schemas += 1;
               emitEdge({ source: fileId, target: id, label: 'contains', provenance: PROVENANCE.EXTRACTED, file, line });

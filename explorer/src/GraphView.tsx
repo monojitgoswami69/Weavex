@@ -54,6 +54,7 @@ export interface ExplorerWorkerApi {
   zoomIn: () => void;
   zoomOut: () => void;
   focusNode: (id: string) => void;
+  fitPath: (ids: string[]) => void;
   focusRegion: (regionId: string) => void;
   resetPositions: () => void;
   requestMembers: (source: string, target: string, limit?: number) => Promise<MembersResponse>;
@@ -1129,6 +1130,24 @@ export default function GraphView(props: GraphViewProps) {
     rebuildGpuAttributes();
   };
 
+  const pendingPath = useRef<string[] | null>(null);
+  const fitPath = (ids: string[]) => {
+    const rd = renderDataRef.current;
+    if (!rd || ids.length < 2) return;
+    const indices = ids.map(id => rd.nodeIndexById.get(id)).filter((i): i is number => i !== undefined);
+    if (indices.length !== ids.length) {
+      pendingPath.current = ids;
+      return;
+    }
+    pendingPath.current = null;
+    const xs = indices.map(i => rd.nodePositions[2 * i]);
+    const ys = indices.map(i => rd.nodePositions[2 * i + 1]);
+    fitBounds({
+      minX: Math.min(...xs) - 70, maxX: Math.max(...xs) + 120,
+      minY: Math.min(...ys) - 50, maxY: Math.max(...ys) + 50,
+    });
+  };
+
   // --- Dispatch Worker Requests -------------------------------------------------------------------
 
   const dispatchViewRequest = (resetLayout = false) => {
@@ -1258,6 +1277,7 @@ export default function GraphView(props: GraphViewProps) {
         rebuildGpuAttributes();
       }
 
+      if (pendingPath.current) fitPath(pendingPath.current);
       callbacksRef.current.onServicesUpdate?.(msg.services, msg.regions);
       callbacksRef.current.onViewStats?.({
         visibleNodes: msg.nodes.count,
@@ -1281,6 +1301,7 @@ export default function GraphView(props: GraphViewProps) {
       });
 
     onReady?.({
+      fitPath,
       fit: () => { if (viewRef.current) fitBounds(viewRef.current.bounds); },
       zoomIn: () => {
         camRef.current.scale = Math.min(12, camRef.current.scale * 1.32);
@@ -1291,6 +1312,7 @@ export default function GraphView(props: GraphViewProps) {
         schedulePaint();
       },
       focusNode: (id: string) => {
+        pendingPath.current = null;
         const rd = renderDataRef.current;
         if (!rd) return;
         const idx = rd.nodeIndexById.get(id);
@@ -1493,6 +1515,9 @@ export default function GraphView(props: GraphViewProps) {
     };
 
     const onMouseUp = (e: MouseEvent) => {
+      // Mouseup is global so drags can leave the canvas. Sidebar clicks never
+      // started a canvas gesture and must leave the current selection alone.
+      if (mode === 'idle') return;
       const wasMode = mode;
       const wasDragIdx = dragNodeIdx;
       mode = 'idle';

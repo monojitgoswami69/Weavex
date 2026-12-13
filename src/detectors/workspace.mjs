@@ -1,7 +1,7 @@
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
-import { programFor } from '../typescript.mjs';
+import { syntaxProgramFor } from '../typescript.mjs';
 import { applicationModel, boundaryRootOf, evidenceExclusion, ownerOf } from '../applications.mjs';
 import { parseJsonLenient, parsePythonManifest, parseRequirements } from '../app-manifests.mjs';
 
@@ -561,7 +561,7 @@ export function detectWorkspace(files, graph, builder, options = {}) {
   }
 
   // 10. Referenced external packages and bare workspace package import resolution
-  const program = programFor(graph);
+  const program = syntaxProgramFor(files, graph);
   const cwd = process.cwd();
   const fileFacts = graph?._fileFacts ?? {};
   const pythonMeta = graph?._pythonMeta ?? {};

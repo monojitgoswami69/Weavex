@@ -28,6 +28,7 @@ export interface WeavexNode {
   method?: string;
   path?: string;
   summary?: string;
+  summaryDigest?: string;
   tags?: string[];
   metadata?: Record<string, unknown>;
 }
@@ -69,6 +70,12 @@ export interface GraphResponse {
   unresolved: Array<Record<string, unknown>>;
   diagnostics: Array<Record<string, unknown> | string>;
   detectors: Record<string, unknown> | null;
+  analysis?: {
+    mode?: string;
+    semanticSkipped?: boolean;
+    engines?: Record<string, string>;
+    fallbackReasons?: string[];
+  } | null;
   fileCount: number;
 }
 
@@ -148,11 +155,24 @@ export interface AssistantResponse {
   configured: boolean;
   mode: string;
   answer: string;
-  nodes?: Array<{ id: string; name: string; type: string; file?: string | null }>;
+  nodes?: Array<{ id: string; name: string; type: string; file?: string | null; line?: number | null }>;
   highlightIds?: string[];
   highlightPath?: string[];
   focusNodeId?: string | null;
-  toolCalls?: Array<{ tool: string; args: Record<string, unknown> }>;
+  toolCalls?: Array<{ name: string; args: Record<string, unknown>; resultCount?: number | null; error?: string }>;
+}
+
+export interface EnrichmentStatus {
+  configured: boolean;
+  enabled: boolean;
+  mode: 'metadata' | 'source';
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  completed: number;
+  failed: number;
+  cached: number;
+  total: number;
+  pending: number;
+  message?: string;
 }
 
 export type ThemeMode = 'dark' | 'light';

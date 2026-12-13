@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { detectRuntimeCapabilities } from './analysis-mode.mjs';
 
 const require = createRequire(import.meta.url);
 const PYRIGHT_LANGSERVER = (() => { try { return require.resolve('pyright/langserver.index.js'); } catch { return null; } })();
@@ -1177,13 +1178,14 @@ function runPythonBinary(executable, payload, ms = 25000) {
   });
 }
 
-async function runPython(files, plan, ms = 25000) {
-  const payload = { files, plan };
-  try { return await runPythonBinary('python3', payload, ms); }
-  catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-    return runPythonBinary('python', payload, ms);
+async function runPython(files, plan, ms = 25000, pythonBin = undefined) {
+  const caps = detectRuntimeCapabilities({ pythonBin });
+  if (!caps.pythonAvailable) {
+    const err = new Error(caps.pythonUnavailableReason ?? 'Python interpreter unavailable');
+    err.code = 'ENOENT';
+    throw err;
   }
+  return runPythonBinary(caps.pythonBin, { files, plan }, ms);
 }
 
 function lspReader(child) {
@@ -1274,7 +1276,7 @@ async function resolveWithPyright(files, facts, model, overallMs = 12000) {
 }
 
 /** Analyze an in-memory set of Python files without importing or executing them. */
-export async function analyzePython(files, { applications } = {}) {
+export async function analyzePython(files, { applications, pythonBin, mode = 'auto' } = {}) {
   const input = Object.create(null);
   for (const [rawPath, source] of Object.entries(files ?? {})) {
     const file = String(rawPath).replace(/\\/g, '/').replace(/^\.\//, '');
@@ -1282,18 +1284,115 @@ export async function analyzePython(files, { applications } = {}) {
     if (file.startsWith('/') || file.split('/').includes('..')) continue;
     input[file] = String(source);
   }
+  if (!Object.keys(input).length) {
+    return {
+      unavailable: false,
+      pythonStatus: 'not-needed',
+      pyrightStatus: 'not-needed',
+      nodes: [],
+      edges: [],
+      unresolved: [],
+      diagnostics: [],
+      meta: {},
+    };
+  }
+  const caps = detectRuntimeCapabilities({ pythonBin, bypassCache: true });
+  if (!caps.pythonAvailable) {
+    const reason = caps.pythonUnavailableReason ?? 'Python interpreter (python3/python) not found';
+    return {
+      unavailable: true,
+      pythonStatus: 'unavailable',
+      pyrightStatus: 'unavailable',
+      unavailableReason: reason,
+      nodes: [],
+      edges: [],
+      unresolved: [],
+      diagnostics: [{
+        kind: 'engine-fallback',
+        engine: 'python',
+        level: mode === 'full' ? 'warning' : 'info',
+        message: `${reason}; using Tree-sitter structural Python analysis`,
+      }],
+      meta: {},
+    };
+  }
   const model = pythonImportModel(input, applications);
   let facts;
-  try { facts = await runPython(input, model.plan); }
-  catch (error) { return { nodes: [], edges: [], unresolved: [], diagnostics: [{ message: error.message }], meta: {} }; }
+  try { facts = await runPython(input, model.plan, 25000, caps.pythonBin); }
+  catch (error) {
+    const missing = error?.code === 'ENOENT';
+    return {
+      unavailable: missing,
+      pythonStatus: missing ? 'unavailable' : 'failed',
+      pyrightStatus: 'unavailable',
+      unavailableReason: error.message,
+      nodes: [],
+      edges: [],
+      unresolved: [],
+      diagnostics: [{
+        kind: 'engine-fallback',
+        engine: 'python',
+        level: 'warning',
+        message: `Python semantic pass ${missing ? 'unavailable' : 'failed'} (${error.message}); preserving Tree-sitter structural graph`,
+      }],
+      meta: {},
+    };
+  }
   let semanticEdges = [];
   const diagnostics = [...facts.diagnostics];
-  if (facts.pyrightQueries?.length && PYRIGHT_LANGSERVER) {
+  const queryCount = facts.pyrightQueries?.length ?? 0;
+  let pyrightStatus = 'not-needed';
+  let pyrightFallbackReason = null;
+
+  if (caps.pyrightDisabled) {
+    pyrightStatus = 'disabled';
+  } else if (!caps.pyrightPath || !PYRIGHT_LANGSERVER) {
+    pyrightStatus = 'unavailable';
+    if (queryCount > 0) {
+      pyrightFallbackReason = 'Pyright unavailable; preserving Python AST & Tree-sitter call resolution';
+      diagnostics.push({
+        kind: 'engine-fallback',
+        engine: 'pyright',
+        level: 'info',
+        message: pyrightFallbackReason,
+      });
+    }
+  } else if (queryCount === 0) {
+    pyrightStatus = 'not-needed';
+  } else {
     try {
       const pyright = await Promise.race([resolveWithPyright(input, facts, model), timeout(13000, 'Pyright timed out')]);
       semanticEdges = pyright.edges;
-      if (pyright.failedQueries) diagnostics.push({ message: `Pyright skipped ${pyright.failedQueries} definition queries after lookup timeouts or errors` });
-    } catch (error) { diagnostics.push({ message: `Pyright semantic fallback: ${error.message}` }); }
+      if (pyright.failedQueries >= queryCount && semanticEdges.length === 0) {
+        pyrightStatus = 'failed';
+        pyrightFallbackReason = `Pyright failed all ${queryCount} definition queries`;
+        diagnostics.push({
+          kind: 'engine-fallback',
+          engine: 'pyright',
+          level: 'warning',
+          message: pyrightFallbackReason,
+        });
+      } else {
+        pyrightStatus = 'active';
+        if (pyright.failedQueries) {
+          diagnostics.push({
+            kind: 'engine-partial',
+            engine: 'pyright',
+            level: 'warning',
+            message: `Pyright skipped ${pyright.failedQueries} definition queries after lookup timeouts or errors`,
+          });
+        }
+      }
+    } catch (error) {
+      pyrightStatus = 'failed';
+      pyrightFallbackReason = `Pyright semantic fallback: ${error.message}`;
+      diagnostics.push({
+        kind: 'engine-fallback',
+        engine: 'pyright',
+        level: 'warning',
+        message: pyrightFallbackReason,
+      });
+    }
   }
   const edges = new Map();
   for (const edge of [...facts.edges, ...semanticEdges]) edges.set(`${edge.source}\0${edge.target}\0${edge.label}`, edge);
@@ -1302,5 +1401,16 @@ export async function analyzePython(files, { applications } = {}) {
     .filter((edge) => edge.label === 'calls')
     .map((edge) => `${edge.source}\0${nodeById.get(edge.target)?.name ?? ''}`));
   const unresolved = facts.unresolved.filter((entry) => !resolvedCalls.has(`${entry.from}\0${entry.name?.split('.').at(-1) ?? ''}`));
-  return { nodes: facts.nodes, edges: [...edges.values()], unresolved, diagnostics, meta: facts.meta ?? {} };
+  return {
+    unavailable: false,
+    pythonStatus: 'active',
+    pyrightStatus,
+    pyrightFallbackReason,
+    pyrightUsed: pyrightStatus === 'active',
+    nodes: facts.nodes,
+    edges: [...edges.values()],
+    unresolved,
+    diagnostics,
+    meta: facts.meta ?? {},
+  };
 }

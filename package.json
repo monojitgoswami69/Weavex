@@ -17,7 +17,8 @@
     "benchmark": "node benchmarks/scripts/run-accuracy.mjs",
     "benchmark:render": "node benchmarks/scripts/benchmark-browser.mjs",
     "verify:package": "node benchmarks/scripts/verify-package.mjs",
-    "build:explorer": "npm --prefix explorer run build"
+    "build:explorer": "npm --prefix explorer run build",
+    "demo": "node scripts/demo.mjs"
   },
   "dependencies": {
     "pyright": "1.1.414",

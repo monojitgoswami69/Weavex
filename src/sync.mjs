@@ -1,5 +1,6 @@
 import { watch as watchFs } from 'node:fs';
 import path from 'node:path';
+import { computeAnalysisCapability, resolveAnalysisMode } from './analysis-mode.mjs';
 import {
   MAX_EXTRA_BYTES,
   fingerprintTree,
@@ -12,7 +13,7 @@ import {
 
 const cached = new Map();
 
-function headRevision(root) {
+export function headRevision(root) {
   try {
     return runGit(root, ['rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' }).trim();
   } catch {
@@ -71,9 +72,22 @@ export async function sync(root, store, analyze, onStructure, options = {}) {
     const fresh = stamp !== undefined && prior?.store === store && prior.stamp === stamp;
     const persisted = fresh ? prior.graph : loadPrevious(store, 'WORKTREE');
     const expectedVersion = analyze.pipelineVersion ?? null;
+    const expectsCapability = Boolean(analyze.supportsAnalysisCapability);
+    const requestedMode = options.analysisMode ?? analyze.analysisMode;
+    const pythonBin = options.pythonBin ?? analyze.pythonBin;
+    const cap = computeAnalysisCapability(files, {
+      analysisMode: requestedMode,
+      pythonBin,
+      pipelineVersion: expectedVersion,
+      bypassCache: true,
+    });
+    const effectiveMode = cap.mode;
     const versionMatches = graph => expectedVersion == null || graph?.pipelineVersion === expectedVersion;
-    const persistedMatches = persisted?.worktreeKey === key && versionMatches(persisted);
-    if (!forceRefresh && !persisted && stamp === undefined && prior?.store === store && prior.key === key && versionMatches(prior.graph)) {
+    const modeMatches = graph => !expectsCapability || graph?.analysis?.mode === effectiveMode;
+    const capabilityMatches = graph => !expectsCapability || Boolean(graph?.analysis?.capabilityKey && graph.analysis.capabilityKey === cap.capabilityKey);
+    const isCompatible = graph => Boolean(graph) && versionMatches(graph) && modeMatches(graph) && capabilityMatches(graph);
+    const persistedMatches = persisted?.worktreeKey === key && isCompatible(persisted);
+    if (!forceRefresh && !persisted && stamp === undefined && prior?.store === store && prior.key === key && isCompatible(prior.graph)) {
       return prior.graph;
     }
     if (!forceRefresh && persistedMatches) {
@@ -82,7 +96,7 @@ export async function sync(root, store, analyze, onStructure, options = {}) {
     }
 
     const previous = persisted ?? (prior?.store === store ? prior.graph : null);
-    const graph = await analyze(files, previous, onStructure);
+    const graph = await analyze(files, previous, onStructure, { analysisMode: effectiveMode, ...(pythonBin !== undefined ? { pythonBin } : {}) });
     // Never publish an analysis for a snapshot that ceased to be current while it ran.
     const currentFiles = readEligibleWorktreeFiles(absRoot);
     const currentKey = fingerprintTree(headRevision(absRoot), currentFiles);

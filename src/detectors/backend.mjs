@@ -1,6 +1,6 @@
 import path from 'node:path';
 import ts from 'typescript';
-import { programFor } from '../typescript.mjs';
+import { syntaxProgramFor } from '../typescript.mjs';
 import { sanitizeUrl } from '../sanitize.mjs';
 import { detectPythonBackend } from './backend-python.mjs';
 import { extractRouteParams, joinRoutePaths, normalizeRoutePath } from './route-paths.mjs';
@@ -84,8 +84,9 @@ export function detectBackend(files, graph, builder) {
   for (const [f, src] of Object.entries(files ?? {})) input[clean(f)] = String(src);
 
   const cwd = process.cwd();
-  const program = programFor(graph);
-  const checker = program?.getTypeChecker?.();
+  const program = syntaxProgramFor(input, graph);
+  const checker = program?.getTypeChecker?.() ?? null;
+  const jsStruct = graph?._jsStructural ?? null;
 
   const declIndex = new Map();
   for (const node of builder.nodes.values()) {
@@ -115,7 +116,23 @@ export function detectBackend(files, graph, builder) {
   };
 
   const resolveSymbolNode = (expr) => {
-    if (!expr || !checker) return null;
+    if (!expr) return null;
+    if (!checker) {
+      const sf = expr.getSourceFile?.();
+      const rel = sf ? clean(path.relative(cwd, sf.fileName)) : null;
+      if (!rel) return null;
+      if (ts.isIdentifier(expr)) {
+        const hit = jsStruct?.resolveImportedIdentifier?.(rel, expr.text);
+        if (hit?.node) return hit.node;
+        for (const [k, list] of declIndex) {
+          if (k.startsWith(`${rel}\0`) && k.endsWith(`\0${expr.text}`) && list.length === 1) return list[0];
+        }
+      } else if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression)) {
+        const hit = jsStruct?.resolveImportedIdentifier?.(rel, expr.expression.text);
+        if (hit?.file) return jsStruct?.resolveExportedSymbol?.(hit.file, expr.name.text)?.node ?? null;
+      }
+      return null;
+    }
     let sym = checker.getSymbolAtLocation(expr);
     if (!sym) return null;
     if (sym.flags & ts.SymbolFlags.Alias) {

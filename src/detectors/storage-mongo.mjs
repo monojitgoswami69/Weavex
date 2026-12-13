@@ -393,13 +393,13 @@ export function detectMongoStorage({
   // --- JS/TS (`mongodb` native driver): TS symbol & scope-aware resource tracking ---
   if (program) {
     const cwd = process.cwd();
-    const checker = program.getTypeChecker();
+    const checker = program.getTypeChecker?.() ?? null;
     const dbBySym = new Map(); // ts.Symbol -> { dbName: string | null }
     const collBySym = new Map(); // ts.Symbol -> { collName: string, dbName: string | null }
     const mongoFiles = [];
 
     const resolvedSym = (node) => {
-      if (!node) return null;
+      if (!node || !checker) return null;
       const u = unwrapTsExpr(node);
       let sym = checker.getSymbolAtLocation(u);
       if (sym && (sym.flags & ts.SymbolFlags.Alias)) {

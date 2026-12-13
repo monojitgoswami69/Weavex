@@ -1,4 +1,5 @@
 import { analyze } from './analyze.mjs';
+import { resolveAnalysisMode } from './analysis-mode.mjs';
 import { enrich, retainSummaries } from './enrich.mjs';
 
 /**
@@ -14,9 +15,13 @@ import { enrich, retainSummaries } from './enrich.mjs';
  *   - AI enrichment only runs when `enableEnrich` is true and an AI endpoint is configured;
  *     unavailable/failing AI endpoints never destroy previously retained valid summaries.
  */
-export function createWorktreeAnalyzer({ store = null, enableEnrich = false, onEnrichSummary = null } = {}) {
+export function createWorktreeAnalyzer({ store = null, enableEnrich = false, root, symbol, analysisMode = undefined, pythonBin = undefined, onProgress, onEnrichSummary = null } = {}) {
+  const effectiveMode = resolveAnalysisMode(analysisMode);
   async function analyzeWorktree(files, previous, onStructure) {
-    const graph = await analyze(files, previous, onStructure);
+    const graph = await analyze(files, previous, onStructure, {
+      analysisMode: effectiveMode,
+      ...(pythonBin !== undefined ? { pythonBin } : {}),
+    });
 
     // Always retain valid cached summaries from the prior snapshot first
     // (or from the current store WORKTREE if `previous` was not provided).
@@ -36,10 +41,11 @@ export function createWorktreeAnalyzer({ store = null, enableEnrich = false, onE
 
     if (enableEnrich) {
       try {
-        await enrich(graph, baseline);
+        await enrich(graph, baseline, { root, symbol, onProgress });
         const count = graph.nodes.filter(node => node.summary).length;
         onEnrichSummary?.(count);
       } catch (err) {
+        if (symbol) throw err;
         graph.diagnostics ??= [];
         graph.diagnostics.push({ kind: 'enrichment', message: `AI enrichment skipped: ${err.message}` });
       }
@@ -48,6 +54,9 @@ export function createWorktreeAnalyzer({ store = null, enableEnrich = false, onE
     return graph;
   }
   analyzeWorktree.pipelineVersion = analyze.pipelineVersion;
+  analyzeWorktree.analysisMode = effectiveMode;
+  analyzeWorktree.supportsAnalysisCapability = true;
+  if (pythonBin !== undefined) analyzeWorktree.pythonBin = pythonBin;
   // Explicit --enrich is an instruction to run the analyzer even for an unchanged tree.
   analyzeWorktree.forceRefresh = enableEnrich;
   return analyzeWorktree;

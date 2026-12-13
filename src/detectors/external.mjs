@@ -2,7 +2,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { contextOf } from '../contexts.mjs';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
-import { programFor } from '../typescript.mjs';
+import { syntaxProgramFor } from '../typescript.mjs';
 
 const DETECTOR = 'external';
 const JS_EXT_RE = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
@@ -101,7 +101,7 @@ export function detectExternalServices(files, graph, builder) {
     Object.entries(files).map(([f, s]) => [String(f).replace(/\\/g, '/').replace(/^\.\//, ''), String(s ?? '')]),
   );
   const paths = Object.keys(input).sort();
-  const program = programFor(graph);
+  const program = syntaxProgramFor(input, graph);
   const findScope = buildScopeFinder(builder);
   const addedProviders = new Set();
   const addedModels = new Set();

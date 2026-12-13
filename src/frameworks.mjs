@@ -1,7 +1,7 @@
 import path from 'node:path';
 import ts from 'typescript';
 import { applicationModel } from './applications.mjs';
-import { programFor } from './typescript.mjs';
+import { syntaxProgramFor } from './typescript.mjs';
 
 const clean = (file) => String(file).replace(/\\/g, '/').replace(/^\.\//, '');
 const joinUrlPath = (...parts) => {
@@ -20,16 +20,22 @@ export function addFrameworks(files, graph) {
   const input = Object.fromEntries(Object.entries(files ?? {}).map(([file, source]) => [clean(file), String(source)]));
   const appModel = applicationModel(input, graph);
   const nextApps = Array.isArray(appModel?.nextApps) ? appModel.nextApps : [];
-  const program = programFor(graph);
+  const program = syntaxProgramFor(input, graph);
   if (!program) return graph;
-  const checker = program.getTypeChecker();
+  const checker = program.getTypeChecker?.() ?? null;
+  const jsStruct = graph._jsStructural ?? null;
   const functions = graph.nodes.filter((node) => node.type === 'function' && node.file);
   const byLocation = new Map();
+  const byFileName = new Map();
   for (const node of functions) {
     const key = `${clean(node.file)}\0${node.line}\0${node.name}`;
     const entries = byLocation.get(key) ?? [];
     entries.push(node);
     byLocation.set(key, entries);
+    const fk = `${clean(node.file)}\0${node.name}`;
+    const fl = byFileName.get(fk) ?? [];
+    fl.push(node);
+    byFileName.set(fk, fl);
   }
   const graphFunction = (decl) => {
     if (!decl) return null;
@@ -58,6 +64,7 @@ export function addFrameworks(files, graph) {
     return null;
   };
   const resolveSymbolTarget = (startSymbol) => {
+    if (!checker) return null;
     let symbol = startSymbol;
     const seen = new Set();
     while (symbol && (symbol.flags & ts.SymbolFlags.Alias) && !seen.has(symbol)) {
@@ -81,10 +88,29 @@ export function addFrameworks(files, graph) {
     }
     return null;
   };
-  const symbolFunction = (expression) => {
+  const symbolFunction = (expression, currentFile = null) => {
     if (!expression) return null;
-    const symbol = checker.getSymbolAtLocation(expression);
-    return symbol ? resolveSymbolTarget(symbol) : null;
+    if (checker) {
+      const symbol = checker.getSymbolAtLocation(expression);
+      return symbol ? resolveSymbolTarget(symbol) : null;
+    }
+    // Pure structural AST fallback when TS TypeChecker is unavailable
+    const sf = expression.getSourceFile?.();
+    const rel = currentFile ?? (sf ? clean(path.relative(process.cwd(), sf.fileName)) : null);
+    if (!rel) return null;
+    if (ts.isIdentifier(expression)) {
+      const viaStruct = jsStruct?.resolveImportedIdentifier?.(rel, expression.text);
+      if (viaStruct?.node) return viaStruct.node;
+      const localMatches = byFileName.get(`${rel}\0${expression.text}`);
+      if (localMatches?.length === 1) return localMatches[0];
+    } else if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)) {
+      const viaNs = jsStruct?.resolveImportedIdentifier?.(rel, expression.expression.text);
+      if (viaNs?.file) {
+        const expHit = jsStruct?.resolveExportedSymbol?.(viaNs.file, expression.name.text);
+        if (expHit?.node) return expHit.node;
+      }
+    }
+    return null;
   };
   const routeRecords = new Map();
   const addRoute = (file, method, routePath, sourceNode, handlers, ownerKey = '', version = '', explicitTargets = null) => {
@@ -177,7 +203,7 @@ export function addFrameworks(files, graph) {
     if (appRoute) {
       const routePath = appRoute.routePath || '/';
       const emittedMethods = new Set();
-      const moduleSymbol = checker.getSymbolAtLocation(sf);
+      const moduleSymbol = checker ? checker.getSymbolAtLocation(sf) : null;
       if (moduleSymbol) {
         for (const exp of checker.getExportsOfModule(moduleSymbol)) {
           const rawName = exp.getName();
@@ -189,11 +215,24 @@ export function addFrameworks(files, graph) {
           addRoute(file, method, routePath, regNode, [], '', '', resolved ? [resolved.id] : []);
         }
       }
+      // Structural / syntax pass (also catches re-exports `export { GET, POST } from '...'` without checker)
       for (const statement of sf.statements) {
+        if (ts.isExportDeclaration(statement) && statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+          for (const spec of statement.exportClause.elements) {
+            const rawName = spec.name.text;
+            const method = methods.get(rawName.toLowerCase());
+            if (!method || rawName !== rawName.toUpperCase() || emittedMethods.has(method)) continue;
+            const hit = jsStruct?.resolveExportedSymbol?.(file, rawName);
+            emittedMethods.add(method);
+            addRoute(file, method, routePath, spec, [], '', '', hit?.node ? [hit.node.id] : []);
+          }
+          continue;
+        }
         if (!hasExportModifier(statement)) continue;
         if (ts.isFunctionDeclaration(statement) && statement.name && methods.has(statement.name.text.toLowerCase())) {
           const method = statement.name.text.toUpperCase();
           if (methods.has(method.toLowerCase()) && !emittedMethods.has(method)) {
+            emittedMethods.add(method);
             addRoute(file, method, routePath, statement, [statement.name]);
           }
         } else if (ts.isVariableStatement(statement)) {
@@ -201,7 +240,9 @@ export function addFrameworks(files, graph) {
             if (!ts.isIdentifier(declaration.name) || !methods.has(declaration.name.text.toLowerCase())) continue;
             const method = declaration.name.text.toUpperCase();
             if (!emittedMethods.has(method)) {
-              const target = symbolFunction(declaration.name) ?? (declaration.initializer ? symbolFunction(declaration.initializer) : null);
+              const target = symbolFunction(declaration.name, file) ?? (declaration.initializer ? symbolFunction(declaration.initializer, file) : null)
+                ?? byLocation.get(`${file}\0${sf.getLineAndCharacterOfPosition(declaration.getStart(sf)).line + 1}\0${declaration.name.text}`)?.[0] ?? null;
+              emittedMethods.add(method);
               addRoute(file, method, routePath, declaration, [], '', '', target ? [target.id] : []);
             }
           }
@@ -211,13 +252,23 @@ export function addFrameworks(files, graph) {
     }
     const pagesApi = matchNextPagesApi(normalized);
     if (pagesApi) {
-      const moduleSymbol = checker.getSymbolAtLocation(sf);
+      const moduleSymbol = checker ? checker.getSymbolAtLocation(sf) : null;
       const defExp = moduleSymbol ? checker.getExportsOfModule(moduleSymbol).find((e) => e.getName() === 'default') : null;
       if (defExp) {
         const regNode = registrationNodeForExport(sf, 'default', defExp);
         const resolved = resolveSymbolTarget(defExp);
         addRoute(file, 'ALL', pagesApi.routePath || '/api', regNode, [], '', '', resolved ? [resolved.id] : []);
         continue;
+      }
+      if (!checker) {
+        const expDef = sf.statements.find((st) =>
+          ts.isExportAssignment(st) ||
+          (hasExportModifier(st) && st.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)));
+        if (expDef) {
+          const hit = jsStruct?.resolveExportedSymbol?.(file, 'default');
+          addRoute(file, 'ALL', pagesApi.routePath || '/api', expDef, [], '', '', hit?.node ? [hit.node.id] : []);
+          continue;
+        }
       }
     }
     const nestDecorators = new Map();
@@ -399,6 +450,7 @@ export function addFrameworks(files, graph) {
     owners.add(route.ownerKey);
     ownerCounts.set(route.baseId, owners);
   }
+  const existingById = new Map(graph.nodes.map((n, idx) => [n.id, idx]));
   for (const { route, edges, targets } of routeRecords.values()) {
     if (ownerCounts.get(route.baseId)?.size > 1 && route.ownerKey) {
       route.id = `${route.baseId}:${encodeURIComponent(route.ownerKey)}`;
@@ -406,7 +458,13 @@ export function addFrameworks(files, graph) {
     delete route.baseId;
     delete route.ownerKey;
     edges.push({ source: `file:${route.file}`, target: route.id, label: 'routes', provenance: 'EXTRACTED' });
-    graph.nodes.push(route);
+    const existingIdx = existingById.get(route.id);
+    if (existingIdx !== undefined) {
+      graph.nodes[existingIdx] = { ...graph.nodes[existingIdx], ...route };
+    } else {
+      existingById.set(route.id, graph.nodes.length);
+      graph.nodes.push(route);
+    }
     graph.edges.push(...edges, ...[...targets].map((target) => ({ source: route.id, target, label: 'handles', provenance: 'INFERRED' })));
   }
   graph.edges = [...new Map(graph.edges.map((edge) => [JSON.stringify(edge), edge])).values()];

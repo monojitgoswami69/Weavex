@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search, Sun, Moon, PanelLeft, PanelRight, Maximize2, ZoomIn, ZoomOut,
   RotateCcw, Focus, Zap, GitCompare, MessageSquare, X, Send, Layers,
-  Eye, EyeOff, Crosshair, Filter, Palette, ChevronRight,
+  Eye, EyeOff, Crosshair, Filter, Palette, ChevronRight, Sparkles, LoaderCircle,
 } from 'lucide-react';
 import GraphView, { type ExplorerWorkerApi, type GraphStatsPayload } from './GraphView';
 import { GROUP_COLORS, groupForNode, impactStyle, serviceColors } from './palette';
@@ -11,7 +11,7 @@ import type { MembersResponse, RegionView, ServiceDetailResponse, ServiceInfo } 
 import type {
   AssistantResponse, ColorMode, DiffResponse, GraphDeltaPayload, GraphResponse,
   ImpactResult, ImpactScope, LodLevel, NodeContext, NodeDetailResponse, WeavexEdge, WeavexNode,
-  RevisionMeta, ThemeMode,
+  RevisionMeta, ThemeMode, EnrichmentStatus,
 } from './types';
 
 function applyGraphDelta(prev: GraphResponse, delta: GraphDeltaPayload): GraphResponse {
@@ -93,11 +93,25 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState<Array<{
     role: 'user' | 'assistant';
     text: string;
-    nodes?: Array<{ id: string; name: string; type: string }>;
+    nodes?: Array<{ id: string; name: string; type: string; file?: string | null; line?: number | null }>;
     highlightIds?: string[];
     highlightPath?: string[];
+    mode?: string;
+    toolCalls?: Array<{ name: string; args: Record<string, unknown>; resultCount?: number | null; error?: string }>;
   }>>([]);
   const [chatLoading, setChatLoading] = useState(false);
+  const [chatMode, setChatMode] = useState<string | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const [enrichment, setEnrichment] = useState<EnrichmentStatus | null>(null);
+  const [enrichmentBusy, setEnrichmentBusy] = useState(false);
+  const [enrichmentError, setEnrichmentError] = useState('');
+  const messagesRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const box = messagesRef.current;
+    if (box) box.scrollTop = box.lastElementChild instanceof HTMLElement
+      ? box.lastElementChild.offsetTop - box.offsetTop : box.scrollHeight;
+  }, [chatMessages, chatLoading]);
+  useEffect(() => { setEnrichmentError(''); }, [selectedId]);
 
   const graphRef = useRef<GraphResponse | null>(null);
   const activeRevisionRef = useRef(activeRevision);
@@ -165,6 +179,13 @@ export default function App() {
   // Live SSE synchronization with versioned incremental graph deltas
   useEffect(() => {
     const es = new EventSource('/api/events');
+    es.addEventListener('enrichment', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as EnrichmentStatus;
+        setEnrichment(payload);
+        // Summary changes arrive in the normal versioned graph delta.
+      } catch {}
+    });
     es.addEventListener('connected', async (ev) => {
       setSyncState('connected');
       try {
@@ -229,6 +250,25 @@ export default function App() {
     return () => es.close();
   }, []);
 
+  // Enrichment state is available over HTTP as well as the live event stream.
+  useEffect(() => {
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const r = await fetch('/api/enrichment');
+        if (r.ok) {
+          const payload: EnrichmentStatus = await r.json();
+          if (!alive) return;
+          setEnrichment(payload);
+          if (payload.status === 'running') timer = setTimeout(poll, 1800);
+        }
+      } catch { if (alive) timer = setTimeout(poll, 4000); }
+    };
+    void poll();
+    return () => { alive = false; if (timer) clearTimeout(timer); };
+  }, []);
+
   // Load selected node detail and refresh automatically on live sync (`graph?.version`)
   useEffect(() => {
     setSelectedRemovedNotice(false);
@@ -238,7 +278,6 @@ export default function App() {
       return;
     }
     setRightOpen(true);
-    setAssistantOpen(false);
     setSelectedEdge(null);
     setEdgeMembers(null);
     if (selectedId.startsWith('sec:') || selectedId.startsWith('agg:') || selectedId.startsWith('hub:')) {
@@ -402,31 +441,72 @@ export default function App() {
     const q = chatInput.trim();
     if (!q || chatLoading) return;
     setChatInput('');
+    setHighlightIds([]);
+    setHighlightPath([]);
     const historyTurns = chatMessages.slice(-6).map(m => ({ role: m.role, content: m.text }));
     setChatMessages(m => [...m, { role: 'user', text: q }]);
     setChatLoading(true);
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
     try {
       const resp = await fetch('/api/assistant', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ question: q, revision: activeRevision, history: historyTurns }),
+        signal: controller.signal,
+        body: JSON.stringify({ question: q, revision: activeRevision, selectedId, history: historyTurns }),
       });
       const data: AssistantResponse & { error?: string } = await resp.json();
-      if (data.highlightIds?.length) setHighlightIds(data.highlightIds);
-      if (data.highlightPath?.length) setHighlightPath(data.highlightPath);
-      if (data.focusNodeId) jumpToNode(data.focusNodeId);
+      if (controller.signal.aborted || activeRevisionRef.current !== activeRevision) return;
+      setChatMode(data.mode ?? null);
+      const validIds = new Set(graph?.nodes.map(n => n.id) ?? []);
+      const ids = (data.highlightIds ?? []).filter(id => validIds.has(id));
+      const path = (data.highlightPath ?? []).filter(id => validIds.has(id));
+      setHighlightIds(ids);
+      setHighlightPath(path);
+      if (ids.length || path.length) setLod('symbols');
+      if (path.length > 1) {
+        showAllServices();
+        setSelectedEdge(null);
+        setFocusMode(false);
+        setImpactResults(null);
+        setSelectedId(data.focusNodeId && validIds.has(data.focusNodeId) ? data.focusNodeId : path[0]);
+        graphApiRef.current?.fitPath(path);
+      } else if (data.focusNodeId && validIds.has(data.focusNodeId)) jumpToNode(data.focusNodeId);
       setChatMessages(m => [...m, {
         role: 'assistant',
         text: data.answer ?? data.error ?? 'No response.',
         nodes: data.nodes,
-        highlightIds: data.highlightIds,
-        highlightPath: data.highlightPath,
+        highlightIds: ids,
+        highlightPath: path,
+        mode: data.mode,
+        toolCalls: data.toolCalls,
       }]);
-    } catch {
-      setChatMessages(m => [...m, { role: 'assistant', text: 'Failed to reach assistant endpoint.' }]);
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'AbortError')) {
+        setChatMessages(m => [...m, { role: 'assistant', text: 'Failed to reach assistant endpoint.' }]);
+      }
     } finally {
-      setChatLoading(false);
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+        setChatLoading(false);
+      }
     }
+  };
+
+  const cancelChat = () => { chatAbortRef.current?.abort(); chatAbortRef.current = null; setChatLoading(false); };
+
+  const requestEnrichment = async () => {
+    if (!selectedId || activeRevision !== 'WORKTREE' || !enrichment?.enabled || enrichmentBusy) return;
+    setEnrichmentBusy(true);
+    setEnrichmentError('');
+    try {
+      const resp = await fetch('/api/enrichment', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: selectedId }),
+      });
+      const status = await resp.json();
+      if (!resp.ok) throw new Error(status.error || 'Unable to queue analysis.');
+      setEnrichment(status);
+    } catch (err) { setEnrichmentError(err instanceof Error ? err.message : 'Analysis unavailable.'); } finally { setEnrichmentBusy(false); }
   };
 
   const anyServiceFilter = isolatedService !== null || collapsedServices.length > 0 || hiddenServices.length > 0;
@@ -851,8 +931,19 @@ export default function App() {
                     {nodeDetail.node.file}{nodeDetail.node.line ? `:${nodeDetail.node.line}` : ''}
                   </div>
                 )}
+                {!nodeDetail.node.summary && activeRevision === 'WORKTREE' && enrichment?.enabled && nodeDetail.node.type !== 'file' && (
+                  <>
+                    <button className="action-btn enrichment-btn" disabled={enrichmentBusy} onClick={requestEnrichment}>
+                      <Sparkles size={13} /> {enrichmentBusy ? 'Requesting…' : enrichment.status === 'running' ? 'Queue AI analysis' : 'Analyze with AI'}
+                    </button>
+                    {enrichmentError && <div role="alert">{enrichmentError}</div>}
+                  </>
+                )}
                 {nodeDetail.node.summary && (
-                  <div className="summary-box">{nodeDetail.node.summary}</div>
+                  <div className="summary-box">
+                    {nodeDetail.node.summaryDigest && <div className="analysis-label"><Sparkles size={11} /> AI analysis</div>}
+                    {nodeDetail.node.summary}
+                  </div>
                 )}
 
                 <div className="btn-row">
@@ -980,45 +1071,83 @@ export default function App() {
       )}
 
       {assistantOpen && (
-        <aside className="drawer drawer-right">
-          <div className="drawer-header">
-            <span>Graph Assistant</span>
-            <button className="icon-btn" style={{ padding: 2 }} onClick={() => setAssistantOpen(false)}><X size={13} /></button>
+        <aside className="drawer drawer-right assistant-drawer">
+          <div className="drawer-header assistant-header">
+            <span className="assistant-title"><span className="assistant-mark"><Sparkles size={14} /></span>Weavex AI</span>
+            <span className="assistant-mode">{chatMode ?? (enrichment?.enabled ? `${enrichment.mode} enrichment` : 'graph grounded')}</span>
+            <button className="icon-btn" style={{ padding: 2 }} onClick={() => setAssistantOpen(false)} aria-label="Close assistant"><X size={13} /></button>
           </div>
-          <div className="drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {enrichment && (
+            <div className={`enrichment-strip ${enrichment.status}`} title={enrichment.message}>
+              <span className={`status-dot ${enrichment.status === 'running' ? 'updating' : enrichment.status === 'failed' ? 'offline' : ''}`} />
+              <span>{enrichment.status === 'running' ? `Analyzing ${enrichment.completed}/${enrichment.total}` : enrichment.status === 'failed' ? 'Analysis failed · check provider' : enrichment.status === 'completed' ? `${enrichment.completed + enrichment.cached}/${enrichment.total} summaries ready${enrichment.failed ? ' · ' + enrichment.failed + ' failed' : ''}` : enrichment.enabled ? 'AI analysis available' : 'AI enrichment disabled'}</span>
+              {enrichment.status === 'running' && <span className="enrichment-count">{enrichment.pending} pending</span>}
+            </div>
+          )}
+          <div ref={messagesRef} className="drawer-body assistant-messages">
             {chatMessages.length === 0 && (
-              <div style={{ color: 'var(--muted)', fontSize: 12, lineHeight: 1.5 }}>
-                Ask about routes, database tables, impact of a symbol, packages, or tests. Uses graph-grounded tools offline, and optionally <code>WEAVEX_AI_URL</code> for synthesis.
+              <div className="assistant-welcome">
+                <div className="welcome-icon"><Sparkles size={18} /></div>
+                <strong>Understand your codebase</strong>
+                <p>Ask about architecture, dependencies, routes, data stores, or change impact.</p>
+                <button className="suggestion-card" onClick={() => setChatInput('What did I just change and what could break?')}><span>WORKTREE</span>What did I just change and what could break?<ChevronRight size={14} /></button>
               </div>
             )}
             {chatMessages.map((msg, i) => (
-              <div key={i} className="summary-box" style={msg.role === 'user' ? { background: 'var(--accent-bg)', borderColor: 'var(--accent)' } : undefined}>
-                <div style={{ fontSize: 10, textTransform: 'uppercase', color: 'var(--muted)', marginBottom: 3 }}>{msg.role}</div>
-                <div style={{ whiteSpace: 'pre-wrap' }}>{msg.text}</div>
-                {msg.nodes && msg.nodes.length > 0 && (
-                  <div className="chip-row" style={{ marginTop: 6 }}>
-                    {msg.nodes.map(n => (
-                      <button key={n.id} className="filter-chip on" onClick={() => jumpToNode(n.id)}>
-                        {n.name}
-                      </button>
-                    ))}
-                  </div>
-                )}
+              <div key={i} className={`chat-turn ${msg.role}`}>
+                {msg.role === 'assistant' && <div className="chat-avatar"><Sparkles size={12} /></div>}
+                <div className={`chat-bubble ${msg.role === 'user' ? 'user-bubble' : ''}`}>
+                  {msg.role === 'assistant' && msg.mode && <div className="mode-label">{msg.mode}</div>}
+                  <div style={{ whiteSpace: 'pre-wrap' }}>{msg.text}</div>
+                  {msg.nodes && msg.nodes.length > 0 && (
+                    <div className="citation-list">
+                      <div className="citation-label">Evidence</div>
+                      {msg.nodes.map(n => (
+                        <button key={n.id} className="citation" onClick={() => { setLod('symbols'); jumpToNode(n.id); }} title={`Focus ${n.name} in graph`}>
+                          <span className="citation-file"><strong>{n.name}</strong>{n.file && n.file !== n.name ? ' · ' + n.file : ''}</span>
+                          {n.line ? <span className="citation-line">:{n.line}</span> : null}
+                          <span className="citation-kind">{n.type}</span><Crosshair size={12} />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {msg.toolCalls && msg.toolCalls.length > 0 && (
+                    <details className="tool-calls">
+                      <summary>Used {msg.toolCalls.length} graph tool{msg.toolCalls.length === 1 ? '' : 's'}</summary>
+                      {msg.toolCalls.map((call, j) => (
+                        <div key={`${call.name}-${j}`} className="tool-call">
+                          <strong>{call.name}</strong>
+                          {call.resultCount != null && <span className="badge">{call.resultCount} results</span>}
+                          <code>{JSON.stringify(call.args)}</code>
+                        </div>
+                      ))}
+                    </details>
+                  )}
+                </div>
               </div>
             ))}
+            {chatLoading && <div className="chat-turn assistant"><div className="chat-avatar"><LoaderCircle size={13} className="spin" /></div><div className="chat-bubble thinking">Tracing graph evidence…</div></div>}
           </div>
-          <div style={{ padding: 10, borderTop: '1px solid var(--border)', display: 'flex', gap: 6 }}>
-            <input
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && sendChat()}
-              placeholder="e.g. routes, impact of X, tables…"
-              style={{ flex: 1, background: 'var(--chip)', border: '1px solid var(--border)', borderRadius: 7, padding: '6px 8px', color: 'var(--text)', outline: 'none' }}
-            />
-            <button className="action-btn primary" style={{ flex: 'none', padding: '6px 10px' }} onClick={sendChat} disabled={chatLoading}>
-              <Send size={13} />
-            </button>
-          </div>
+          <form className="assistant-composer" onSubmit={e => { e.preventDefault(); void sendChat(); }}>
+            <div className="composer-context">
+              <span className="context-dot" />{activeRevision === 'WORKTREE' ? 'WORKTREE' : activeRevision.slice(0, 8)}
+              {selectedId && <span className="context-selection" title={selectedId}>{graph?.nodes.find(n => n.id === selectedId)?.name ?? selectedId}</span>}
+            </div>
+            <div className="composer-row">
+              <input
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Ask about your architecture…"
+                aria-label="Ask Weavex AI"
+              />
+              {chatLoading ? (
+                <button type="button" className="cancel-btn" onClick={cancelChat} title="Cancel response"><X size={15} /></button>
+              ) : (
+                <button type="submit" className="send-btn" disabled={!chatInput.trim()} title="Send question"><Send size={14} /></button>
+              )}
+            </div>
+            <div className="composer-footnote">Answers include clickable graph evidence</div>
+          </form>
         </aside>
       )}
 
@@ -1029,6 +1158,27 @@ export default function App() {
           <span><strong>{viewStats?.visibleEdges ?? graph?.edges.length ?? 0}</strong> edges</span>
           <span><strong>{graph?.fileCount ?? 0}</strong> files</span>
           <span><strong>{graph?.unresolvedCount ?? 0}</strong> unresolved</span>
+          {graph?.analysis?.mode && (
+            <span
+              className="badge"
+              style={{ marginLeft: 4 }}
+              title={[
+                `Mode: ${graph.analysis.mode}`,
+                ...Object.entries(graph.analysis.engines ?? {}).map(([k, v]) => `${k}: ${v}`),
+                ...(graph.analysis.fallbackReasons ?? []),
+              ].join('\n')}
+            >
+              {graph.analysis.mode === 'structural'
+                ? 'Structural'
+                : (graph.analysis.engines?.python === 'unavailable' ||
+                   graph.analysis.engines?.python === 'failed' ||
+                   graph.analysis.engines?.typescript === 'failed' ||
+                   graph.analysis.engines?.pyright === 'failed' ||
+                   graph.analysis.engines?.pyright === 'unavailable')
+                  ? 'Fallback'
+                  : 'Hybrid'}
+            </span>
+          )}
           <span style={{ opacity: 0.75 }}>
             {syncState === 'connected' ? 'Live' : syncState === 'updating' ? 'Syncing…' : 'Offline'}
           </span>
