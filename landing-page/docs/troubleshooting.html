@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Troubleshooting — Weavex</title>
+  <meta name="description" content="Fix missing Git, stale graphs, MCP restarts, guard install refusals, and engine probes.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css?v=5">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="nav container">
+      <a class="brand" href="../index.html"><img src="../assets/weavex-logo.png" width="32" height="32" alt="">Weavex</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links"><span class="burger" aria-hidden="true"></span><span class="sr-only">Menu</span></button>
+      <nav class="nav-links" id="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="commands.html">Commands</a>
+        <a href="mcp-integrations.html">MCP &amp; integrations</a>
+        <a href="https://github.com/monojitgoswami69/Weavex">GitHub</a>
+        <a class="btn btn-cyan mobile-only" href="getting-started.html">Get started</a>
+      </nav>
+      <div class="nav-actions"><a class="btn btn-cyan" href="getting-started.html">Get started</a></div>
+    </div>
+  </header>
+  <div class="container docs-wrap">
+    <aside class="docs-side" aria-label="Documentation">
+      <label class="sr-only" for="docs-search">Search documentation pages</label>
+      <input id="docs-search" type="search" placeholder="Search pages" autocomplete="off">
+      <p id="docs-search-empty" hidden>No matching pages.</p>
+      <h2>Start</h2>
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="installation.html">Installation</a>
+      <h2>Use Weavex</h2>
+      <a href="configuration.html">Configuration</a>
+      <a href="commands.html">Commands</a>
+      <a href="architecture.html">Architecture</a>
+      <h2>Agents</h2>
+      <a href="mcp-integrations.html">MCP &amp; integrations</a>
+      <a href="skills.html">Skills</a>
+      <h2>Trust</h2>
+      <a href="privacy.html">Privacy</a>
+      <a class="is-current" href="troubleshooting.html" aria-current="page">Troubleshooting</a>
+    </aside>
+    <article class="docs-article" id="main">
+      <p class="crumbs"><a href="index.html">Docs</a> / Troubleshooting</p>
+      <h1>Troubleshooting</h1>
+      <h2>weavex is not found</h2>
+      <p>Run <code>node bin/weavex.js --help</code> inside the clone. If that works, <code>npm link</code> did not update PATH. Open a new shell and check <code>npm prefix -g</code>. On Windows, look for <code>weavex.cmd</code>. Do not switch to a registry <code>npm install -g</code> to “fix” PATH; that install path is not confirmed.</p>
+      <h2>Git is missing</h2>
+      <p>Install Git and confirm <code>git --version</code> works in the same shell. History, diffs, guards, and HEAD comparisons call Git. A directory that is not a repository cannot produce revision history.</p>
+      <h2>Not initialized, or the graph looks stale</h2>
+      <pre class="sample"><code>weavex status
+weavex sync
+weavex doctor</code></pre>
+      <p><code>status</code> exits 1 with “not initialized” until <code>weavex init</code> has created <code>.weavex/project.weavex</code>. Freshness says <code>pending changes detected</code> when the working tree fingerprint no longer matches the saved graph. Run <code>weavex sync</code>. <code>weavex impact</code> fails with “No graph is saved” for a revision you have not indexed. <code>weavex history</code> is what records commit snapshots.</p>
+      <p><code>serve</code> and <code>chat</code> also require initialization. If the Explorer page says assets are missing, run <code>npm run build:explorer</code> in the Weavex checkout and restart <code>weavex serve</code>.</p>
+      <h2>Python or Pyright looks inactive</h2>
+      <p><code>weavex doctor</code> is the check. Structural mode still works when Python is absent. For the upgrade path, install Python 3.8+ as <code>python3</code> or set <code>WEAVEX_PYTHON_BIN</code> to an absolute interpreter. Pyright ships with the npm install; if doctor says it is unavailable, re-run <code>npm ci</code> in the clone. <code>WEAVEX_DISABLE_PYRIGHT=1</code> disables it on purpose. Then re-run <code>weavex sync --analysis auto</code> or <code>--analysis full</code> and read the engine list in <code>weavex status</code>.</p>
+      <h2>MCP client still shows the old server</h2>
+      <p>Config edits do not reload a running session. Use the restart hint for that client: a new Codex session, Claude Code <code>/mcp</code> plus trust, an OpenCode restart, Cursor’s Tools &amp; MCP refresh, Antigravity’s MCP refresh, or VS Code’s Start/Trust on <code>.vscode/mcp.json</code>. If setup refused the file, the JSON or TOML was malformed; Weavex leaves it alone and writes a <code>.bak</code> only when it does edit. Fix the file, then run <code>weavex integrations setup --client &lt;id&gt; --dry-run</code> again.</p>
+      <h2>Guard will not install, or a commit was blocked</h2>
+      <pre class="sample"><code>weavex guard status
+weavex check --staged --explain
+weavex guard uninstall</code></pre>
+      <p>Install errors name the reason: global <code>core.hooksPath</code>, a tracked hook, a hook manager, or a non-shell shebang. Do not force those files. Run <code>weavex check --staged --strict</code> in CI or by hand instead. A strict hook blocks only critical and high findings. Read the report, update consumers or restore the field, and check again. <code>uninstall</code> removes Weavex’s hook text and restores a composed user hook when one was saved.</p>
+      <h2>A relationship you expected is missing</h2>
+      <p>Check the unresolved count in <code>weavex status</code>. Dynamic imports, generated clients, and unusual frameworks are often unresolved on purpose. Contract findings cover the static shapes listed in the <a href="commands.html#check">check command</a>. Add a test if the static graph cannot see the call.</p>
+      <h2>Chat called a provider you did not expect</h2>
+      <p>Unset <code>WEAVEX_AI_URL</code> and <code>WEAVEX_AI_MODEL</code>. <code>weavex status</code> should then say the chat provider is not configured. Indexing never uses those variables.</p>
+      <nav class="pager" aria-label="Page">
+        <a class="btn" href="privacy.html">Privacy</a>
+        <a class="btn btn-cyan" href="index.html">Docs overview</a>
+      </nav>
+    </article>
+  </div>
+  <script src="../main.js?v=4"></script>
+</body>
+</html>

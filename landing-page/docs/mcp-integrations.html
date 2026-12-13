@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP and integrations — Weavex</title>
+  <meta name="description" content="Weavex MCP tools and how client configuration is written for Codex, Claude Code, OpenCode, Cursor, Antigravity, and Copilot.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css?v=5">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="nav container">
+      <a class="brand" href="../index.html"><img src="../assets/weavex-logo.png" width="32" height="32" alt="">Weavex</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links"><span class="burger" aria-hidden="true"></span><span class="sr-only">Menu</span></button>
+      <nav class="nav-links" id="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="index.html">Docs</a>
+        <a href="commands.html">Commands</a>
+        <a href="mcp-integrations.html" aria-current="page">MCP &amp; integrations</a>
+        <a href="https://github.com/monojitgoswami69/Weavex">GitHub</a>
+        <a class="btn btn-cyan mobile-only" href="getting-started.html">Get started</a>
+      </nav>
+      <div class="nav-actions"><a class="btn btn-cyan" href="getting-started.html">Get started</a></div>
+    </div>
+  </header>
+  <div class="container docs-wrap">
+    <aside class="docs-side" aria-label="Documentation">
+      <label class="sr-only" for="docs-search">Search documentation pages</label>
+      <input id="docs-search" type="search" placeholder="Search pages" autocomplete="off">
+      <p id="docs-search-empty" hidden>No matching pages.</p>
+      <h2>Start</h2>
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="installation.html">Installation</a>
+      <h2>Use Weavex</h2>
+      <a href="configuration.html">Configuration</a>
+      <a href="commands.html">Commands</a>
+      <a href="architecture.html">Architecture</a>
+      <h2>Agents</h2>
+      <a class="is-current" href="mcp-integrations.html" aria-current="page">MCP &amp; integrations</a>
+      <a href="skills.html">Skills</a>
+      <h2>Trust</h2>
+      <a href="privacy.html">Privacy</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </aside>
+    <article class="docs-article" id="main">
+      <p class="crumbs"><a href="index.html">Docs</a> / MCP &amp; integrations</p>
+      <h1>MCP and coding-agent integrations</h1>
+      <p>Three commands do three different jobs:</p>
+      <ul>
+        <li><code>weavex mcp</code> starts a stdio MCP server. It does not edit client config.</li>
+        <li><code>weavex integrations</code> detects clients and, only after a preview and confirmation, writes MCP config.</li>
+        <li><code>weavex skills</code> writes instruction files. Those are not MCP servers. See <a href="skills.html">Skills</a>.</li>
+      </ul>
+      <p>Installing the CLI does not register Weavex with any agent. Paths below are what this version of Weavex writes. Client apps change their formats. Confirm the current page from the vendor before you commit a shared config.</p>
+      <h2>Before a graph exists</h2>
+      <p>The server starts in an empty or uninitialized directory. Connection does not analyze, write <code>.weavex/</code>, or call a model. <code>get_weavex_status</code> reports that no graph exists. <code>initialize_weavex</code> creates the database without analysis. <code>analyze_repository</code> is the explicit indexing tool. Graph tools return a clear unavailable result until a graph is saved. Every tool is limited to the repository the server was started in. Weavex does not execute arbitrary shell commands through MCP.</p>
+      <h2>Tools</h2>
+      <p>Protocol version in the server is <code>2024-11-05</code>. The handshake <code>serverInfo.version</code> string in <code>src/mcp.mjs</code> is <code>0.1.0</code> even when <code>package.json</code> is newer. List results are capped at 25 items.</p>
+      <table>
+        <thead><tr><th>Tool</th><th>Arguments</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>get_weavex_status</code></td><td>none</td><td>Initialization, graph presence, and analysis progress. Does not start analysis.</td></tr>
+          <tr><td><code>initialize_weavex</code></td><td>none</td><td>Creates <code>.weavex/project.weavex</code> only.</td></tr>
+          <tr><td><code>analyze_repository</code></td><td><code>mode</code> auto|structural|full, <code>force</code> boolean</td><td>Runs local parsers and saves the working-tree snapshot.</td></tr>
+          <tr><td><code>search_symbols</code></td><td><code>query</code> required, optional <code>type</code>, <code>limit</code></td><td>Substring search over names, ids, paths, and routes.</td></tr>
+          <tr><td><code>get_node</code></td><td><code>id</code> required, optional <code>revision</code></td><td>One node and neighborhood counts.</td></tr>
+          <tr><td><code>get_dependencies</code></td><td><code>id</code> required, optional <code>label</code>, <code>limit</code></td><td>Outgoing edges.</td></tr>
+          <tr><td><code>get_dependents</code></td><td><code>id</code> required, optional <code>label</code>, <code>limit</code></td><td>Incoming consumers.</td></tr>
+          <tr><td><code>get_blast_radius</code></td><td><code>symbol</code> required, optional <code>depth</code> 1–10, <code>scope</code> all|production, <code>tests</code></td><td>Downstream impact.</td></tr>
+          <tr><td><code>get_worktree_changes</code></td><td>optional <code>staged</code>, <code>base</code>, <code>target</code></td><td>Change-intelligence report.</td></tr>
+          <tr><td><code>get_breaking_changes</code></td><td>optional <code>staged</code>, <code>base</code>, <code>target</code></td><td>Critical, high, and medium findings.</td></tr>
+          <tr><td><code>get_affected_tests</code></td><td>optional <code>staged</code></td><td>Suggested tests and commands.</td></tr>
+          <tr><td><code>compare_revisions</code></td><td><code>from</code> and <code>to</code> required</td><td>Revision comparison.</td></tr>
+          <tr><td><code>get_service_map</code></td><td>none</td><td>Applications, services, workers, and cross-service links.</td></tr>
+          <tr><td><code>trace_request</code></td><td><code>routeOrSymbol</code> required</td><td>Callers, endpoint, handlers, and downstream nodes the tracer can see.</td></tr>
+        </tbody>
+      </table>
+      <h2>Clients Weavex knows how to edit</h2>
+      <p>User paths use your home directory unless an environment override is set. Project paths are relative to the repository Weavex was pointed at. <code>~</code> below means the home directory Weavex resolved.</p>
+      <h3>Codex</h3>
+      <p>TOML table <code>[mcp_servers.weavex]</code>. User file: <code>$CODEX_HOME/config.toml</code> or <code>~/.codex/config.toml</code>. Project file: <code>.codex/config.toml</code>. Restart Codex or start a new session after a change. Vendor docs: <a href="https://developers.openai.com/codex/mcp">Codex MCP</a>.</p>
+      <h3>Claude Code</h3>
+      <p>JSON <code>mcpServers</code>. User file: <code>$CLAUDE_CONFIG_DIR/.claude.json</code> when that variable is an absolute path, otherwise <code>~/.claude.json</code>. Project file: <code>.mcp.json</code>. Restart Claude Code or run its <code>/mcp</code> command, and accept workspace trust for a project file. Vendor docs: <a href="https://code.claude.com/docs/en/mcp">Claude Code MCP</a>.</p>
+      <h3>OpenCode</h3>
+      <p>Weavex writes JSON or JSONC at <code>$XDG_CONFIG_HOME/opencode/opencode.json</code> (or <code>.jsonc</code>), otherwise <code>~/.config/opencode/opencode.json</code>, and at the project files <code>opencode.json</code> or <code>opencode.jsonc</code>. The entry it inserts is named <code>weavex</code> directly under <code>mcp</code>, with <code>"type": "local"</code>, a command array, and <code>"enabled": true</code>. Restart OpenCode after a change.</p>
+      <p>OpenCode’s current MCP documentation places local servers under <code>mcp.servers</code> and says server names are not placed directly under <code>mcp</code>. It also uses <code>disabled</code> rather than <code>enabled</code>. Weavex’s writer has not been updated to that shape, so a file this command produces may not load on a current OpenCode build. Preview with <code>--dry-run</code> and compare it with <a href="https://opencode.ai/docs/mcp-servers">OpenCode’s MCP server docs</a> before you rely on it.</p>
+      <h3>Cursor</h3>
+      <p>JSON or JSONC <code>mcpServers</code>. User file: <code>~/.cursor/mcp.json</code>. Project file: <code>.cursor/mcp.json</code>. Refresh it from Cursor Settings → Tools &amp; MCP, or reload the window. Vendor docs: <a href="https://cursor.com/docs/mcp">Cursor MCP</a>.</p>
+      <h3>Antigravity</h3>
+      <p>User MCP file: <code>~/.gemini/config/mcp_config.json</code>, with a legacy read of <code>~/.gemini/antigravity/mcp_config.json</code>. Project MCP is intentionally unsupported. Weavex’s own reason string says to use user scope for MCP. Skills are a separate path, documented on the skills page. Treat the Gemini/Antigravity config location as version-sensitive and confirm it in the client you have installed.</p>
+      <h3>GitHub Copilot</h3>
+      <p>User scope targets the Copilot CLI file <code>$COPILOT_HOME/mcp-config.json</code> or <code>~/.copilot/mcp-config.json</code>, under <code>mcpServers</code>. Project scope writes <code>.vscode/mcp.json</code> under a <code>servers</code> object. Restart a Copilot CLI session after a user-file edit.</p>
+      <p>VS Code’s current MCP documentation describes a personal Copilot Global destination and a workspace-root <code>.mcp.json</code> for configs you share with a team. It also points older “Local harness” setups at a compatibility reference. Weavex still writes <code>.vscode/mcp.json</code>. Preview the file and compare it with <a href="https://code.visualstudio.com/docs/copilot/customization/mcp-servers">VS Code’s MCP documentation</a> before you commit it. That page’s layout has moved more than once.</p>
+      <h2>Setup behavior</h2>
+      <pre class="sample"><code>weavex integrations list
+weavex integrations setup --client cursor --scope project --dry-run
+weavex integrations setup --client cursor --scope project
+weavex integrations remove --client cursor --scope project</code></pre>
+      <p><code>--dry-run</code> prints the plan and writes nothing. A real setup asks before writing unless you pass <code>--yes</code>. Non-interactive runs must pass <code>--yes</code> or they abort. Backups use a <code>.bak</code> suffix. Malformed JSON or TOML is left untouched. After a write, restart the client. The connected agent can send tool results to its own service; Weavex does not control that.</p>
+      <nav class="pager" aria-label="Page">
+        <a class="btn" href="architecture.html">Architecture</a>
+        <a class="btn btn-cyan" href="skills.html">Skills</a>
+      </nav>
+    </article>
+  </div>
+  <script src="../main.js?v=4"></script>
+</body>
+</html>

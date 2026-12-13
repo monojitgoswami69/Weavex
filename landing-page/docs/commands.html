@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Commands — Weavex</title>
+  <meta name="description" content="Weavex CLI command reference verified against src/cli.mjs.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css?v=5">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="nav container">
+      <a class="brand" href="../index.html"><img src="../assets/weavex-logo.png" width="32" height="32" alt="">Weavex</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links"><span class="burger" aria-hidden="true"></span><span class="sr-only">Menu</span></button>
+      <nav class="nav-links" id="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="index.html">Docs</a>
+        <a href="commands.html" aria-current="page">Commands</a>
+        <a href="mcp-integrations.html">MCP &amp; integrations</a>
+        <a href="https://github.com/monojitgoswami69/Weavex">GitHub</a>
+        <a class="btn btn-cyan mobile-only" href="getting-started.html">Get started</a>
+      </nav>
+      <div class="nav-actions"><a class="btn btn-cyan" href="getting-started.html">Get started</a></div>
+    </div>
+  </header>
+  <div class="container docs-wrap">
+    <aside class="docs-side" aria-label="Documentation">
+      <label class="sr-only" for="docs-search">Search documentation pages</label>
+      <input id="docs-search" type="search" placeholder="Search pages" autocomplete="off">
+      <p id="docs-search-empty" hidden>No matching pages.</p>
+      <h2>Start</h2>
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="installation.html">Installation</a>
+      <h2>Use Weavex</h2>
+      <a href="configuration.html">Configuration</a>
+      <a class="is-current" href="commands.html" aria-current="page">Commands</a>
+      <a href="architecture.html">Architecture</a>
+      <h2>Agents</h2>
+      <a href="mcp-integrations.html">MCP &amp; integrations</a>
+      <a href="skills.html">Skills</a>
+      <h2>Trust</h2>
+      <a href="privacy.html">Privacy</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </aside>
+    <article class="docs-article" id="main">
+      <p class="crumbs"><a href="index.html">Docs</a> / Commands</p>
+      <h1>Command reference</h1>
+      <p>This page matches <code>node src/cli.mjs --help</code> and the handlers in <code>src/cli.mjs</code>. There is no <code>weavex analyze</code> command. Use <code>init</code> and <code>sync</code>. Bad options print <code>weavex: …</code> and exit 1, except <code>check</code>, which exits 2 on usage or analysis failure.</p>
+      <p>Flags that take a value are <code>--revision</code>, <code>--depth</code>, <code>--edges</code>, <code>--port</code>, <code>--analysis</code>, <code>--base</code>, <code>--target</code>, <code>--client</code>, and <code>--scope</code>. Anything else starting with <code>-</code> is a boolean flag.</p>
+
+      <section class="cmd-block" id="init">
+        <h2>weavex init</h2>
+        <p><code>weavex init [directory] [--analysis auto|structural|full]</code></p>
+        <p>Creates <code>.weavex/project.weavex</code> and indexes the working tree. Prints <code>Initialized Weavex in &lt;path&gt;</code>. It does not print node counts; run <code>status</code> for those. The first saved revision is the working tree until you commit and run <code>history</code>.</p>
+        <p><strong>Writes</strong> the local graph. Does not edit application source.</p>
+      </section>
+
+      <section class="cmd-block" id="status">
+        <h2>weavex status</h2>
+        <p><code>weavex status [directory]</code></p>
+        <p>Read-only. If Weavex is not initialized, prints that and exits 1. Otherwise prints the revision count, a 7-character Git HEAD when there is one, node and edge counts, unresolved references, up to six service names, last sync time, freshness (<code>up to date</code> or <code>pending changes detected</code>), Git guard, chat provider, analysis engines, and a short type histogram.</p>
+        <p>Chat provider is <code>configured (&lt;model&gt;)</code> only when both <code>WEAVEX_AI_URL</code> and <code>WEAVEX_AI_MODEL</code> are set and the URL parses. Otherwise it says deterministic local search is active.</p>
+      </section>
+
+      <section class="cmd-block" id="doctor">
+        <h2>weavex doctor</h2>
+        <p><code>weavex doctor [directory]</code></p>
+        <p>Read-only capability probe. Reports Tree-sitter WASM and the bundled TypeScript compiler as available, then Python and Pyright availability. Honors <code>WEAVEX_PYTHON_BIN</code> and <code>WEAVEX_DISABLE_PYRIGHT=1</code>. Also says whether on-demand AI chat is configured.</p>
+      </section>
+
+      <section class="cmd-block" id="sync">
+        <h2>weavex sync</h2>
+        <p><code>weavex sync [directory] [--analysis auto|structural|full]</code></p>
+        <p>Rebuilds the working-tree graph in the existing database. Prints <code>Indexed N nodes and M edges in &lt;path&gt;</code>. Requires a prior <code>init</code>. Writes graph state only.</p>
+      </section>
+
+      <section class="cmd-block" id="watch">
+        <h2>weavex watch</h2>
+        <p><code>weavex watch [directory] [--analysis auto|structural|full]</code></p>
+        <p>Watches the repository and reprints <code>Parsed …</code> or <code>Indexed …</code> as the graph updates. Stays in the foreground until SIGINT or SIGTERM. Writes graph state. Stop it before expecting the shell prompt back.</p>
+      </section>
+
+      <section class="cmd-block" id="history">
+        <h2>weavex history</h2>
+        <p><code>weavex history [limit] [directory]</code></p>
+        <p>Prints full Git SHAs, newest first. The default limit is 20. The limit must be a non-negative integer. <code>0</code> is allowed. This command also records history snapshots as it walks commits, so it writes graph revisions. It does not print the word <code>WORKTREE</code> as a history line.</p>
+      </section>
+
+      <section class="cmd-block" id="impact">
+        <h2>weavex impact</h2>
+        <p><code>weavex impact &lt;symbol&gt; [--revision SHA] [--depth N] [--edges a,b] [--tests] [--scope all|production] [--json]</code></p>
+        <p>Traces nodes affected by a symbol in the saved graph. Always uses the current working directory. Default revision is <code>WORKTREE</code>. Default depth is unlimited. <code>--depth</code> must be an integer of at least 1. <code>--edges</code> is a comma-separated edge-type filter. <code>--tests</code> keeps test-related hits. <code>--scope production</code> drops test, fixture, mock, script, migration, and tooling files and prints that banner. <code>--json</code> prints ids, hops, confidence, and paths.</p>
+        <p>Text lines look like <code>name (file:line)  path</code>, with <code>[cross-service]</code> when the hop leaves the service. Read-only. Fails if that revision has no saved graph.</p>
+      </section>
+
+      <section class="cmd-block" id="check">
+        <h2>weavex check</h2>
+        <p><code>weavex check [directory] [--staged] [--incoming] [--pre-push] [--explain] [--json] [--strict] [--base REV] [--target REV] [--analysis auto|structural|full]</code></p>
+        <ul>
+          <li>Default comparison is <code>HEAD</code> to <code>WORKTREE</code>.</li>
+          <li><code>--staged</code> compares <code>HEAD</code> to <code>INDEX</code>. It cannot be combined with a different <code>--target</code>.</li>
+          <li><code>--incoming</code> uses the last recorded HEAD transition. If none exists, it says so and does not fail.</li>
+          <li><code>--pre-push</code> reads Git’s pre-push stdin and checks each updated ref. These three modes are mutually exclusive.</li>
+          <li><code>--base</code> and <code>--target</code> select revisions. A missing value is an error.</li>
+          <li><code>--explain</code> includes explanations and remediation. Without it, the report ends with <code>Run weavex check --explain for details.</code></li>
+          <li><code>--json</code> prints the report object.</li>
+          <li><code>--strict</code> sets exit code 1 when the report’s breaking count is greater than zero. That count is critical and high findings. Medium, low, and info do not fail the strict check. Advisory mode (no <code>--strict</code>) exits 0 after a successful report.</li>
+        </ul>
+        <p>The text report starts with <code>◆ WEAVEX CHECK</code> and a <code>Comparing BASE → TARGET</code> line. Contract titles look like <code>Potential breaking API contract change: GET /api/users/:id removed "username"</code> when production consumers still read a removed field. A removed field with no stale consumers is a low finding. Added fields are info and can be omitted from the short report when other actionable findings exist. Contract tracing covers recognized Express, Next.js response, FastAPI, fetch, and Axios shapes, plus one-hop wrappers with static fields. Dynamic clients can be missed.</p>
+        <p>Opens the store when it exists. Analysis can refresh graph data for the comparison. It does not edit source.</p>
+      </section>
+
+      <section class="cmd-block" id="guard">
+        <h2>weavex guard</h2>
+        <p><code>weavex guard &lt;install|status|uninstall&gt; [directory] [--strict] [--pre-push] [--json]</code></p>
+        <p><code>install</code> writes a pre-commit hook. Add <code>--pre-push</code> to also write a pre-push hook. Without <code>--strict</code> the hook is advisory: a failing check is printed and the Git command continues. With <code>--strict</code>, the hook runs <code>weavex check --staged --strict</code> (or <code>--pre-push --strict</code>) and returns that exit code. If <code>weavex</code> is missing, a strict hook exits non-zero and an advisory hook skips the check.</p>
+        <p>Existing shell hooks are kept and chained. The installer refuses a global <code>core.hooksPath</code>, a Git-tracked hook, a hook-manager file, and a non-shell shebang. <code>status</code> is read-only. <code>uninstall</code> removes Weavex’s block and restores a preserved original hook when one was saved. See <a href="architecture.html#guards">guards</a>.</p>
+      </section>
+
+      <section class="cmd-block" id="test">
+        <h2>weavex test</h2>
+        <p><code>weavex test [directory] [--affected] [--staged] [--json] [--base REV] [--target REV]</code></p>
+        <p>Prints tests the selector linked to the selected diff. The default diff is <code>HEAD</code> to <code>WORKTREE</code>. <code>--staged</code> uses the index. <code>--base</code> and <code>--target</code> override the revisions. Output is <code>Affected test files (N):</code>, then <code>- file [runner] — reasons</code>, then <code>Recommended commands:</code>. Node’s test runner is printed as <code>node --test …</code> when that is the detected runner. If nothing is linked, it prints <code>No statically linked tests identified.</code></p>
+        <p><code>--affected</code> appears in the help synopsis. The current handler does not branch on it: every <code>weavex test</code> invocation already prints the affected-test report. The command does not execute the tests. It can refresh analysis for the comparison. It does not edit source.</p>
+      </section>
+
+      <section class="cmd-block" id="diff">
+        <h2>weavex diff</h2>
+        <p><code>weavex diff &lt;revA&gt; &lt;revB&gt; [directory] [--explain] [--json]</code></p>
+        <p>Same change report as <code>check</code>, for two explicit revisions. Both revisions are required. <code>--explain</code> and <code>--json</code> match <code>check</code>. This command does not apply <code>--strict</code>.</p>
+      </section>
+
+      <section class="cmd-block" id="ask">
+        <h2>weavex ask</h2>
+        <p><code>weavex ask "What did I just change and what could break?"</code></p>
+        <p>Uses the current working directory. Remaining positionals are joined into one question. Answers come from local graph search. A configured AI endpoint is contacted only for that question, and only when URL and model pass the checks in <a href="configuration.html">configuration</a>. Does not edit source.</p>
+      </section>
+
+      <section class="cmd-block" id="chat">
+        <h2>weavex chat</h2>
+        <p><code>weavex chat [directory]</code></p>
+        <p>Opens the terminal chat for the given directory or the current one. Same local-search default and optional remote call as <code>ask</code>. Requires an initialized store. Does not edit source.</p>
+      </section>
+
+      <section class="cmd-block" id="serve">
+        <h2>weavex serve</h2>
+        <p><code>weavex serve [directory] [--port N] [--no-open] [--analysis auto|structural|full]</code></p>
+        <p>Requires <code>weavex init</code> first. Binds to <code>127.0.0.1</code>. <code>--port</code> must be an integer from 0 through 65535. The default is 0, which asks the OS for a free port. Prints <code>Weavex Explorer running at http://127.0.0.1:&lt;port&gt;</code>, the repository path, and <code>Press Ctrl+C to stop.</code> Without <code>--no-open</code> it tries to open a browser. Missing <code>explorer/dist</code> shows a build hint in the browser; the server still listens. Foreground process. Writes nothing outside the existing graph database except what a refresh analysis stores.</p>
+      </section>
+
+      <section class="cmd-block" id="mcp">
+        <h2>weavex mcp</h2>
+        <p><code>weavex mcp [directory]</code></p>
+        <p>Starts the stdio MCP server for that repository and blocks. Connecting does not analyze, write a graph, or call a model. Tool names and limits are on the <a href="mcp-integrations.html">MCP page</a>. Does not run shell commands.</p>
+      </section>
+
+      <section class="cmd-block" id="integrations">
+        <h2>weavex integrations</h2>
+        <p><code>weavex integrations [list|setup|remove] [directory] [--client &lt;name&gt;] [--scope user|project|all] [--dry-run] [--yes] [--json]</code></p>
+        <p>Default subcommand is <code>list</code>. Client ids: <code>codex</code>, <code>claude-code</code>, <code>opencode</code>, <code>cursor</code>, <code>antigravity</code>, <code>copilot</code>. <code>setup</code> and <code>remove</code> preview changes. They write only after you confirm, or when you pass <code>--yes</code> (or <code>-y</code>). <code>--dry-run</code> writes nothing. In a non-interactive shell, setup and remove refuse to write unless <code>--yes</code> is set. Remove’s default scope is <code>all</code>. Malformed JSON or TOML is refused, and edits keep a <code>.bak</code> backup. Details: <a href="mcp-integrations.html">MCP &amp; integrations</a>.</p>
+      </section>
+
+      <section class="cmd-block" id="skills">
+        <h2>weavex skills</h2>
+        <p><code>weavex skills [list|print|install|remove] [directory] [--client &lt;name&gt;] [--scope project|user|all] [--dry-run] [--yes] [--generic] [--json]</code></p>
+        <p>Default subcommand is <code>list</code>. <code>print</code> writes the skill markdown to stdout. <code>--generic</code> prints a client-neutral instruction file instead of the Weavex skill. <code>install</code> defaults to project scope when you already passed <code>--client</code>; otherwise it asks. It writes <code>SKILL.md</code> files only after confirmation or <code>--yes</code>. <code>remove</code> defaults to scope <code>all</code>. See <a href="skills.html">Skills</a>.</p>
+      </section>
+
+      <nav class="pager" aria-label="Page">
+        <a class="btn" href="configuration.html">Configuration</a>
+        <a class="btn btn-cyan" href="architecture.html">Architecture</a>
+      </nav>
+    </article>
+  </div>
+  <script src="../main.js?v=4"></script>
+</body>
+</html>

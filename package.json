@@ -1,13 +1,13 @@
 {
-  "name": "weavex",
-  "version": "0.1.0",
+  "name": "@monojitgoswami69/weavex",
+  "version": "0.1.2",
   "description": "Local-first architecture intelligence engine and graph explorer",
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
   },
   "bin": {
-    "weavex": "./src/cli.mjs"
+    "weavex": "bin/weavex.js"
   },
   "scripts": {
     "test": "node --test",
@@ -29,6 +29,7 @@
     "web-tree-sitter": "0.25.10"
   },
   "files": [
+    "bin/weavex.js",
     "src/**/*.mjs",
     "src/**/*.py",
     "explorer/dist/**/*"

@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture — Weavex</title>
+  <meta name="description" content="How Weavex builds a graph, checks changes, serves the Explorer, and installs Git guards.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css?v=5">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="nav container">
+      <a class="brand" href="../index.html"><img src="../assets/weavex-logo.png" width="32" height="32" alt="">Weavex</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links"><span class="burger" aria-hidden="true"></span><span class="sr-only">Menu</span></button>
+      <nav class="nav-links" id="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="commands.html">Commands</a>
+        <a href="mcp-integrations.html">MCP &amp; integrations</a>
+        <a href="https://github.com/monojitgoswami69/Weavex">GitHub</a>
+        <a class="btn btn-cyan mobile-only" href="getting-started.html">Get started</a>
+      </nav>
+      <div class="nav-actions"><a class="btn btn-cyan" href="getting-started.html">Get started</a></div>
+    </div>
+  </header>
+  <div class="container docs-wrap">
+    <aside class="docs-side" aria-label="Documentation">
+      <label class="sr-only" for="docs-search">Search documentation pages</label>
+      <input id="docs-search" type="search" placeholder="Search pages" autocomplete="off">
+      <p id="docs-search-empty" hidden>No matching pages.</p>
+      <h2>Start</h2>
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="installation.html">Installation</a>
+      <h2>Use Weavex</h2>
+      <a href="configuration.html">Configuration</a>
+      <a href="commands.html">Commands</a>
+      <a class="is-current" href="architecture.html" aria-current="page">Architecture</a>
+      <h2>Agents</h2>
+      <a href="mcp-integrations.html">MCP &amp; integrations</a>
+      <a href="skills.html">Skills</a>
+      <h2>Trust</h2>
+      <a href="privacy.html">Privacy</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </aside>
+    <article class="docs-article" id="main">
+      <p class="crumbs"><a href="index.html">Docs</a> / Architecture</p>
+      <h1>Architecture and the graph</h1>
+      <p>Weavex is a pipeline from a Git working tree to a SQLite graph, plus three ways to read that graph: the CLI, the local Explorer, and MCP. Semantic analysis in this pipeline means Tree-sitter, the TypeScript compiler API, Python’s AST and symtable, or Pyright. It does not mean a language model.</p>
+      <h2>Pipeline</h2>
+      <ol>
+        <li><strong>Intake.</strong> Weavex lists files Git considers part of the work tree, applies ignore rules, and reads an optional <code>.weavexignore</code>.</li>
+        <li><strong>Discovery.</strong> Package boundaries become applications and services. Nested apps stay nested. <code>metadata.kind</code> distinguishes a service, worker, CLI, or library.</li>
+        <li><strong>Parse.</strong> Tree-sitter WASM is the primary parser for JavaScript, TypeScript, JSX, TSX, and Python.</li>
+        <li><strong>Optional upgrades.</strong> In <code>auto</code> or <code>full</code>, the bundled TypeScript compiler can add type-aware structure. Python 3.8+ can add AST and symtable detail. Bundled Pyright can add a semantic pass unless <code>WEAVEX_DISABLE_PYRIGHT=1</code>.</li>
+        <li><strong>Detectors.</strong> Framework-specific passes look for routes, middleware, proxies, rewrites, API clients, and data resources. They only emit an edge when the pattern is recognized.</li>
+        <li><strong>Validation and save.</strong> The graph is stored in <code>.weavex/project.weavex</code>. Unresolved references stay in an unresolved list instead of being guessed.</li>
+        <li><strong>Incremental sync.</strong> <code>weavex sync</code> and <code>weavex watch</code> refresh the working-tree snapshot. <code>weavex status</code> compares a fingerprint of eligible files with the saved key and reports freshness.</li>
+      </ol>
+      <h2>Node groups</h2>
+      <p>The schema in <code>src/schema.mjs</code> groups nodes. These labels are real types, not a promise that every type is populated in every repository:</p>
+      <ul>
+        <li>Structure: repository, workspace, application, service, file, entry point, packages.</li>
+        <li>Language: function, class, method, interface, type alias, enum, decorator, validation schema.</li>
+        <li>Frontend: component, page, layout, hook, provider, store, server action, API client.</li>
+        <li>Backend: route, endpoint, router, controller, middleware, proxy, guard, external API, webhook, GraphQL operation.</li>
+        <li>Data: database, table, collection, model, column, migration, cache, storage bucket.</li>
+        <li>Async and infra: queue, job, worker, event, topic, env var, container, deployment, CI pipeline.</li>
+        <li>Tests and history: test suite, test case, fixture, mock, commit, change set.</li>
+      </ul>
+      <h2>Edges</h2>
+      <p>Edges have an impact direction. Reverse edges mean a change at the target can affect the source, which is how imports, calls, reads, and fetches propagate. Forward edges cover cases such as middleware in front of a route. Containment edges such as <code>contains</code> and <code>belongs_to</code> do not explode blast radius. Cross-service calls use relationships such as <code>calls_service</code> and <code>imports_from</code> when a detector can see them. Dynamic dispatch, generated clients, and string-built URLs often remain unresolved.</p>
+      <h2 id="change">Change impact</h2>
+      <p><code>weavex check</code> builds a change report:</p>
+      <ul>
+        <li>Working tree: <code>HEAD</code> → <code>WORKTREE</code>.</li>
+        <li>Staged: <code>HEAD</code> → <code>INDEX</code>.</li>
+        <li>Incoming: the previous indexed HEAD to the current HEAD, if Weavex recorded that transition.</li>
+        <li>Pre-push: each ref line Git writes to the hook’s stdin.</li>
+        <li>Explicit: <code>--base</code> and <code>--target</code>, or <code>weavex diff</code>.</li>
+      </ul>
+      <p><code>weavex impact &lt;symbol&gt;</code> walks the saved graph from that symbol. It is a structural blast radius, not a proof of runtime behavior. <code>weavex test</code> lists test files the selector could tie to the same diff and prints a command for the detected runner. It does not run that command. Supported runners are the ones the selector recognizes, including Node’s built-in test runner. An unknown layout produces no suggestion rather than a guessed command.</p>
+      <h2 id="guards">Git guards</h2>
+      <p><code>weavex guard install</code> adds a shell hook. Advisory mode logs a failure and lets Git continue, including when the <code>weavex</code> binary is missing. Strict mode exits with the check’s status, so critical and high findings block the commit or push. Medium and lower findings do not.</p>
+      <p>The pre-commit hook runs <code>WEAVEX_GUARD_RUNNING=1 weavex check --staged</code>, plus <code>--strict</code> when you installed it that way. The pre-push hook is optional (<code>--pre-push</code>) and pipes Git’s push stdin into <code>weavex check --pre-push</code>. If a user shell hook already exists, Weavex composes with it and <code>guard status</code> marks the hook as composed. Uninstall removes Weavex’s portion and restores the saved hook.</p>
+      <p>Install is refused when <code>core.hooksPath</code> is global, when the hook file is tracked by Git, when it looks like a hook-manager file, or when the shebang is not a shell. In those cases run the check yourself.</p>
+      <p>Guards do not rewrite application source. They only add or update hook scripts.</p>
+      <h2 id="explorer">Explorer</h2>
+      <p>Open it with <code>weavex serve</code>. It is a local page on <code>127.0.0.1</code>, not a hosted product. This site does not include screenshots. The labels below are the ones in the Explorer UI source:</p>
+      <ul>
+        <li>A search field labeled “Search files, symbols, routes and tables,” with placeholder “Search graph…”.</li>
+        <li>A Time Machine control that opens a revision bar so you can inspect saved graph revisions.</li>
+        <li>A theme toggle.</li>
+        <li>An assistant control labeled “Ask Weavex AI.” Questions use local graph search unless you configured a remote endpoint. The assistant does not run by itself.</li>
+        <li>A “LIVE CHANGES” radar for the current working tree.</li>
+        <li>Service filtering, graph navigation, and a node inspector around the selected symbol.</li>
+      </ul>
+      <p>If <code>explorer/dist</code> is missing, the page tells you to run <code>npm run build:explorer</code>. Build that from the Weavex checkout, not from the repository you are analyzing.</p>
+      <nav class="pager" aria-label="Page">
+        <a class="btn" href="commands.html">Commands</a>
+        <a class="btn btn-cyan" href="mcp-integrations.html">MCP &amp; integrations</a>
+      </nav>
+    </article>
+  </div>
+  <script src="../main.js?v=4"></script>
+</body>
+</html>

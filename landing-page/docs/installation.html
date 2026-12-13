@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Installation — Weavex</title>
+  <meta name="description" content="Install Weavex from source with npm ci, the Explorer build, and npm link.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css?v=5">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="nav container">
+      <a class="brand" href="../index.html"><img src="../assets/weavex-logo.png" width="32" height="32" alt="">Weavex</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links"><span class="burger" aria-hidden="true"></span><span class="sr-only">Menu</span></button>
+      <nav class="nav-links" id="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="commands.html">Commands</a>
+        <a href="mcp-integrations.html">MCP &amp; integrations</a>
+        <a href="https://github.com/monojitgoswami69/Weavex">GitHub</a>
+        <a class="btn btn-cyan mobile-only" href="getting-started.html">Get started</a>
+      </nav>
+      <div class="nav-actions"><a class="btn btn-cyan" href="getting-started.html">Get started</a></div>
+    </div>
+  </header>
+  <div class="container docs-wrap">
+    <aside class="docs-side" aria-label="Documentation">
+      <label class="sr-only" for="docs-search">Search documentation pages</label>
+      <input id="docs-search" type="search" placeholder="Search pages" autocomplete="off">
+      <p id="docs-search-empty" hidden>No matching pages.</p>
+      <h2>Start</h2>
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a class="is-current" href="installation.html" aria-current="page">Installation</a>
+      <h2>Use Weavex</h2>
+      <a href="configuration.html">Configuration</a>
+      <a href="commands.html">Commands</a>
+      <a href="architecture.html">Architecture</a>
+      <h2>Agents</h2>
+      <a href="mcp-integrations.html">MCP &amp; integrations</a>
+      <a href="skills.html">Skills</a>
+      <h2>Trust</h2>
+      <a href="privacy.html">Privacy</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </aside>
+    <article class="docs-article" id="main">
+      <p class="crumbs"><a href="index.html">Docs</a> / Installation</p>
+      <h1>Installation</h1>
+      <p>Install from the Git repository. This checkout’s package name is <code>@monojitgoswami69/weavex</code> and its version is <code>0.1.2</code>. The executable file is <code>bin/weavex.js</code>. A registry install such as <code>npm install -g @monojitgoswami69/weavex</code> is not documented here because a working published binary mapping was not confirmed.</p>
+      <div class="callout pink"><p>There are no prebuilt release binaries documented in this repository. Do not download a standalone <code>weavex</code> binary from an unofficial page.</p></div>
+      <h2>Clone and install dependencies</h2>
+      <pre class="sample" id="install-full"><code>git clone https://github.com/monojitgoswami69/Weavex.git
+cd Weavex
+npm ci
+npm --prefix explorer ci
+npm run build:explorer
+npm link</code></pre>
+      <p><button class="btn btn-sm btn-yellow" type="button" data-copy-target="install-full">Copy</button></p>
+      <ul>
+        <li><code>npm ci</code> installs the root lockfile, including Tree-sitter, TypeScript, and the bundled Pyright package.</li>
+        <li><code>npm --prefix explorer ci</code> installs the Explorer app’s own lockfile.</li>
+        <li><code>npm run build:explorer</code> writes <code>explorer/dist</code>. <code>weavex serve</code> can start without it, but the browser then shows a message telling you to build the UI. The HTTP API still runs.</li>
+        <li><code>npm link</code> puts <code>weavex</code> on your PATH for this machine. On Windows, npm also creates a <code>weavex.cmd</code> shim.</li>
+      </ul>
+      <h2>Run without linking</h2>
+      <pre class="sample"><code>node bin/weavex.js --help
+node bin/weavex.js init /path/to/repo</code></pre>
+      <p>When integrations cannot find <code>weavex</code> on PATH, they record the current Node executable plus <code>bin/weavex.js</code>. That path is specific to this machine. Linking first makes shared client configs portable.</p>
+      <h2>Operating systems</h2>
+      <ul>
+        <li><strong>macOS and Linux.</strong> Use the commands above. Git hooks are shell scripts. Weavex will not replace a hook whose shebang is not a shell, a hook tracked by Git, or a hook generated by a hook manager.</li>
+        <li><strong>Windows.</strong> Node and Git for Windows are required. <code>npm link</code> should expose <code>weavex</code> or <code>weavex.cmd</code>. Hook install still expects a shell-compatible hook file. If install refuses the hooks directory, run <code>weavex check --staged --strict</code> yourself.</li>
+      </ul>
+      <h2>Confirm the CLI</h2>
+      <pre class="sample"><code>weavex --help
+weavex doctor</code></pre>
+      <p><code>weavex doctor</code> always reports Tree-sitter WASM and the bundled TypeScript compiler API as available. Python and Pyright lines say whether those upgrades can run. It does not upload anything.</p>
+      <h2>Uninstall the PATH link</h2>
+      <p>From the clone:</p>
+      <pre class="sample"><code>npm unlink -g @monojitgoswami69/weavex</code></pre>
+      <p>That removes the global link created by <code>npm link</code>. It does not delete <code>.weavex/</code> graphs inside repositories you analyzed. Delete those directories yourself if you want the graph data gone. <code>weavex guard uninstall</code> removes Weavex hook blocks and restores a preserved user hook when one was saved.</p>
+      <h2>PATH troubleshooting</h2>
+      <ul>
+        <li>Open a new terminal after <code>npm link</code>.</li>
+        <li>Run <code>npm prefix -g</code> and confirm that directory’s <code>bin</code> (or the prefix itself on Windows) is on PATH.</li>
+        <li>Run <code>node bin/weavex.js --help</code> from the clone to bypass PATH.</li>
+        <li>If <code>npm ci</code> fails, use the committed <code>package-lock.json</code>. Do not switch the root install to a different package manager for this setup.</li>
+      </ul>
+      <nav class="pager" aria-label="Page">
+        <a class="btn" href="getting-started.html">Getting started</a>
+        <a class="btn btn-cyan" href="configuration.html">Configuration</a>
+      </nav>
+    </article>
+  </div>
+  <script src="../main.js?v=4"></script>
+</body>
+</html>

@@ -40,7 +40,7 @@ button:focus-visible, select:focus-visible, summary:focus-visible { outline:3px 
 .search-wrap { width:clamp(270px,27vw,395px); padding:0 13px 0 9px; height:46px; gap:10px; background:var(--panel); border:none; border-radius:16px; box-shadow:none }
 .search-wrap > svg { flex-shrink:0 }
 .wordmark { display:inline-flex; gap:7px; align-items:center; font-size:17px; font-weight:900; letter-spacing:-.05em }
-.wordmark svg { width:30px; height:30px; padding:4px; background:#ffdc43; color:#121722; border:2px solid; border-radius:9px; box-shadow:1px 2px #121722 }
+.wordmark img { width:30px; height:30px; object-fit:contain; }
 .search-wrap input { min-width:0; margin:0; border-bottom:2px solid var(--ink); padding:4px 0; font-weight:700 }
 .search-wrap input::placeholder { color:var(--muted); text-transform:uppercase; font-size:12px }
 .search-wrap:focus-within input { border-color:var(--accent) }
@@ -134,7 +134,7 @@ select option { background:var(--panel-solid); color:var(--text) }
   .topbar { gap:5px }
   .search-wrap { width:calc(100vw - 180px); gap:5px; height:40px; padding:0 7px }
   .wordmark { font-size:0; gap:0 }
-  .wordmark svg { width:26px; height:26px }
+  .wordmark img { width:26px; height:26px }
   .search-wrap > svg { display:none }
   .search-wrap input::placeholder { font-size:10px }
   .search-dropdown { width:calc(100vw - 22px) }

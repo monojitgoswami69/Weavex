@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy — Weavex</title>
+  <meta name="description" content="What Weavex keeps local, what optional chat sends, and what MCP exposes.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css?v=5">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="nav container">
+      <a class="brand" href="../index.html"><img src="../assets/weavex-logo.png" width="32" height="32" alt="">Weavex</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links"><span class="burger" aria-hidden="true"></span><span class="sr-only">Menu</span></button>
+      <nav class="nav-links" id="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="commands.html">Commands</a>
+        <a href="mcp-integrations.html">MCP &amp; integrations</a>
+        <a href="https://github.com/monojitgoswami69/Weavex">GitHub</a>
+        <a class="btn btn-cyan mobile-only" href="getting-started.html">Get started</a>
+      </nav>
+      <div class="nav-actions"><a class="btn btn-cyan" href="getting-started.html">Get started</a></div>
+    </div>
+  </header>
+  <div class="container docs-wrap">
+    <aside class="docs-side" aria-label="Documentation">
+      <label class="sr-only" for="docs-search">Search documentation pages</label>
+      <input id="docs-search" type="search" placeholder="Search pages" autocomplete="off">
+      <p id="docs-search-empty" hidden>No matching pages.</p>
+      <h2>Start</h2>
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="installation.html">Installation</a>
+      <h2>Use Weavex</h2>
+      <a href="configuration.html">Configuration</a>
+      <a href="commands.html">Commands</a>
+      <a href="architecture.html">Architecture</a>
+      <h2>Agents</h2>
+      <a href="mcp-integrations.html">MCP &amp; integrations</a>
+      <a href="skills.html">Skills</a>
+      <h2>Trust</h2>
+      <a class="is-current" href="privacy.html" aria-current="page">Privacy</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </aside>
+    <article class="docs-article" id="main">
+      <p class="crumbs"><a href="index.html">Docs</a> / Privacy</p>
+      <h1>Privacy and limitations</h1>
+      <p>Core graph analysis and storage stay on the machine that runs the CLI. That is not the same as “nothing ever leaves the device.” Optional chat and any coding agent you connect can send data onward under their own policies.</p>
+      <h2>What stays local</h2>
+      <ul>
+        <li>Tree-sitter parsing, TypeScript compiler analysis, Python AST and symtable, and Pyright.</li>
+        <li>The SQLite file <code>.weavex/project.weavex</code>. It is not encrypted. Protect the repository directory the way you protect source.</li>
+        <li>Git guard decisions. Hooks run <code>weavex check</code> locally.</li>
+        <li>Deterministic <code>weavex ask</code> and <code>weavex chat</code> answers when AI is not configured. <code>weavex status</code> then says local search is active.</li>
+        <li>The Explorer HTTP server, which listens on <code>127.0.0.1</code> only.</li>
+      </ul>
+      <p>Intake skips secret-like files such as private keys and certificates by name pattern, and it skips <code>.env</code> files except names that look like examples, samples, or templates. Sanitization strips URL userinfo, query values, bearer and basic credentials, and connection-string passwords from values that are stored. Do not treat that as a guarantee that no secret-shaped string remains in a graph built from source.</p>
+      <h2>Optional remote chat</h2>
+      <p>If <code>WEAVEX_AI_URL</code> is http(s) and <code>WEAVEX_AI_MODEL</code> is set, a question you submit from <code>weavex ask</code>, <code>weavex chat</code>, or the Explorer assistant can be POSTed to that URL. The body includes the question, a short system instruction, selected graph tool results, and recent chat history sent with the request. <code>WEAVEX_AI_KEY</code> is attached as a bearer token when set. Weavex does not call this endpoint while indexing, and it does not walk the graph asking a model to summarize every node. If the request fails or times out, the answer falls back to local search.</p>
+      <h2>What MCP exposes</h2>
+      <p>The stdio server gives the connected client status, an explicit initialize and analyze action, and graph queries for one repository. The client application may store or upload tool results. Weavex cannot see that. MCP does not receive a shell. Graph tools refuse to answer until analysis has been run.</p>
+      <h2>Limits of the analysis</h2>
+      <ul>
+        <li>Unresolved relationships stay unresolved and are counted by <code>weavex status</code>.</li>
+        <li>API contract checks understand a limited set of static server and client shapes. Generated SDKs, reflection, and string-built routes are outside that set.</li>
+        <li>Suggested tests are statically linked. Weavex does not claim they fail, or that they cover the change.</li>
+        <li>Strict guards block critical and high findings only. They are not a full review.</li>
+        <li>Language coverage is strongest for JS, TS, JSX, TSX, and Python. Other files appear when a resource detector recognizes them.</li>
+      </ul>
+      <p>The npm package name in this repo is <code>@monojitgoswami69/weavex</code> at version <code>0.1.2</code>. This site does not say that <code>npm install -g</code> produces a working <code>weavex</code> command.</p>
+      <nav class="pager" aria-label="Page">
+        <a class="btn" href="skills.html">Skills</a>
+        <a class="btn btn-cyan" href="troubleshooting.html">Troubleshooting</a>
+      </nav>
+    </article>
+  </div>
+  <script src="../main.js?v=4"></script>
+</body>
+</html>

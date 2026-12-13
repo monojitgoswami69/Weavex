@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Getting started — Weavex</title>
+  <meta name="description" content="What Weavex does, what you need installed, and the shortest source-based setup.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css?v=5">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="nav container">
+      <a class="brand" href="../index.html"><img src="../assets/weavex-logo.png" width="32" height="32" alt="">Weavex</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links"><span class="burger" aria-hidden="true"></span><span class="sr-only">Menu</span></button>
+      <nav class="nav-links" id="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="commands.html">Commands</a>
+        <a href="mcp-integrations.html">MCP &amp; integrations</a>
+        <a href="https://github.com/monojitgoswami69/Weavex">GitHub</a>
+        <a class="btn btn-cyan mobile-only" href="getting-started.html">Get started</a>
+      </nav>
+      <div class="nav-actions"><a class="btn btn-cyan" href="getting-started.html">Get started</a></div>
+    </div>
+  </header>
+  <div class="container docs-wrap">
+    <aside class="docs-side" aria-label="Documentation">
+      <label class="sr-only" for="docs-search">Search documentation pages</label>
+      <input id="docs-search" type="search" placeholder="Search pages" autocomplete="off">
+      <p id="docs-search-empty" hidden>No matching pages.</p>
+      <h2>Start</h2>
+      <a href="index.html">Overview</a>
+      <a class="is-current" href="getting-started.html" aria-current="page">Getting started</a>
+      <a href="installation.html">Installation</a>
+      <h2>Use Weavex</h2>
+      <a href="configuration.html">Configuration</a>
+      <a href="commands.html">Commands</a>
+      <a href="architecture.html">Architecture</a>
+      <h2>Agents</h2>
+      <a href="mcp-integrations.html">MCP &amp; integrations</a>
+      <a href="skills.html">Skills</a>
+      <h2>Trust</h2>
+      <a href="privacy.html">Privacy</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </aside>
+    <article class="docs-article" id="main">
+      <p class="crumbs"><a href="index.html">Docs</a> / Getting started</p>
+      <h1>Getting started</h1>
+      <p>Weavex maps one Git repository at a time. The graph is stored in <code>.weavex/project.weavex</code> inside that repository. Analysis uses Tree-sitter first. TypeScript and Python semantic upgrades run only when those engines are available.</p>
+      <h2>Requirements</h2>
+      <ul>
+        <li><strong>Node.js 22.13.0 or newer.</strong> That is the <code>engines.node</code> range in this repository’s <code>package.json</code>.</li>
+        <li><strong>Git on PATH.</strong> Revisions, diffs, guards, and HEAD comparisons use Git.</li>
+        <li><strong>Python 3.8 or newer is optional.</strong> Without it, JavaScript, TypeScript, JSX, TSX, and Python still get structural Tree-sitter analysis. Python AST, symtable, and Pyright upgrades are skipped. <code>weavex doctor</code> prints which engines it found.</li>
+      </ul>
+      <p>macOS, Linux, and Windows can run the CLI. Hook installers refuse some hook layouts; see <a href="architecture.html#guards">Git guards</a>.</p>
+      <h2>Shortest source setup</h2>
+      <p>There is no confirmed public npm global install. Clone this repository and link the CLI:</p>
+      <pre class="sample" id="start-install"><code>git clone https://github.com/monojitgoswami69/Weavex.git
+cd Weavex
+npm ci
+npm --prefix explorer ci
+npm run build:explorer
+npm link</code></pre>
+      <p><button class="btn btn-sm btn-yellow" type="button" data-copy-target="start-install">Copy</button></p>
+      <p>If <code>weavex</code> is not on PATH, run <code>node bin/weavex.js</code> from the clone. Details and uninstall steps are on the <a href="installation.html">installation page</a>.</p>
+      <h2>First commands</h2>
+      <p>From the repository you want to map:</p>
+      <pre class="sample"><code>weavex init
+weavex status
+weavex doctor
+weavex serve --no-open</code></pre>
+      <ul>
+        <li><code>weavex init</code> creates the local database and indexes the working tree. It prints <code>Initialized Weavex in &lt;path&gt;</code>. There is no <code>weavex analyze</code> command.</li>
+        <li><code>weavex status</code> prints node and edge counts, unresolved references, services, freshness, guard state, and analysis engines.</li>
+        <li><code>weavex serve</code> opens the Explorer on <code>127.0.0.1</code>. The default port is <code>0</code>, so the operating system picks a free port and the CLI prints the URL. The process stays in the foreground until Ctrl+C.</li>
+      </ul>
+      <h2>A change-check loop</h2>
+      <pre class="sample"><code>weavex check --explain
+weavex test
+weavex guard status</code></pre>
+      <p><code>weavex check</code> compares <code>HEAD</code> with the working tree unless you pass <code>--staged</code>, <code>--incoming</code>, <code>--pre-push</code>, or explicit <code>--base</code> and <code>--target</code>. Strict mode is opt-in and exits 1 only for critical or high findings. The homepage terminal is a labeled demo of that loop, not a recording of a live repository.</p>
+      <nav class="pager" aria-label="Page">
+        <a class="btn" href="index.html">Overview</a>
+        <a class="btn btn-cyan" href="installation.html">Installation</a>
+      </nav>
+    </article>
+  </div>
+  <script src="../main.js?v=4"></script>
+</body>
+</html>

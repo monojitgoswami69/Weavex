@@ -17,7 +17,7 @@ function flagValue(name) {
 
 function getPositionalArgs() {
   const result = [];
-  const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--analysis', '--base', '--target']);
+  const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--analysis', '--base', '--target', '--client', '--scope']);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (takesValue.has(arg)) { i++; continue; }
@@ -29,14 +29,20 @@ function getPositionalArgs() {
 
 const positional = getPositionalArgs();
 const historyLimit = command === 'history' ? positional[0] : undefined;
+const integrationActions = new Set(['list', 'setup', 'remove']);
+const skillActions = new Set(['list', 'print', 'install', 'remove']);
 const root = resolve(
   (command === 'history' || command === 'guard'
     ? positional[1]
-    : command === 'diff'
-      ? positional[2]
-      : ['impact', 'ask'].includes(command)
-        ? undefined
-        : positional[0]) ?? process.cwd(),
+    : command === 'integrations'
+      ? (integrationActions.has(positional[0]) ? positional[1] : positional[0])
+      : command === 'skills'
+        ? (skillActions.has(positional[0]) ? positional[1] : positional[0])
+        : command === 'diff'
+          ? positional[2]
+          : ['impact', 'ask'].includes(command)
+            ? undefined
+            : positional[0]) ?? process.cwd(),
 );
 const hasAnalysisFlag = args.includes('--analysis');
 const rawAnalysisFlag = flagValue('--analysis');
@@ -59,7 +65,9 @@ Usage:
   weavex ask "What did I just change and what could break?"
   weavex chat [directory]
   weavex serve [directory] [--port N] [--no-open] [--analysis auto|structural|full]
-  weavex mcp [directory]`);
+  weavex mcp [directory]
+  weavex integrations [list|setup|remove] [directory] [--client <name>] [--scope user|project|all] [--dry-run] [--yes] [--json]
+  weavex skills [list|print|install|remove] [directory] [--client <name>] [--scope project|user|all] [--dry-run] [--yes] [--generic] [--json]`);
 }
 
 function analyzeWorkingTree() {
@@ -443,6 +451,14 @@ try {
     } else {
       console.log(formatChangeReportText(report, { explain: args.includes('--explain') }));
     }
+  } else if (command === 'integrations') {
+    const { runIntegrationsCommand } = await import('./integrations-cli.mjs');
+    const sub = integrationActions.has(positional[0]) ? positional[0] : 'list';
+    await runIntegrationsCommand({ subcommand: sub, args, root });
+  } else if (command === 'skills') {
+    const { runSkillsCommand } = await import('./integrations-cli.mjs');
+    const sub = skillActions.has(positional[0]) ? positional[0] : 'list';
+    await runSkillsCommand({ subcommand: sub, args, root });
   } else if (command === 'mcp') {
     const { startMcpServer } = await import('./mcp.mjs');
     await startMcpServer(root);

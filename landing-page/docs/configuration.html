@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Configuration — Weavex</title>
+  <meta name="description" content="Weavex analysis modes, environment variables, local files, and the loopback Explorer server.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css?v=5">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="nav container">
+      <a class="brand" href="../index.html"><img src="../assets/weavex-logo.png" width="32" height="32" alt="">Weavex</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links"><span class="burger" aria-hidden="true"></span><span class="sr-only">Menu</span></button>
+      <nav class="nav-links" id="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="commands.html">Commands</a>
+        <a href="mcp-integrations.html">MCP &amp; integrations</a>
+        <a href="https://github.com/monojitgoswami69/Weavex">GitHub</a>
+        <a class="btn btn-cyan mobile-only" href="getting-started.html">Get started</a>
+      </nav>
+      <div class="nav-actions"><a class="btn btn-cyan" href="getting-started.html">Get started</a></div>
+    </div>
+  </header>
+  <div class="container docs-wrap">
+    <aside class="docs-side" aria-label="Documentation">
+      <label class="sr-only" for="docs-search">Search documentation pages</label>
+      <input id="docs-search" type="search" placeholder="Search pages" autocomplete="off">
+      <p id="docs-search-empty" hidden>No matching pages.</p>
+      <h2>Start</h2>
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="installation.html">Installation</a>
+      <h2>Use Weavex</h2>
+      <a class="is-current" href="configuration.html" aria-current="page">Configuration</a>
+      <a href="commands.html">Commands</a>
+      <a href="architecture.html">Architecture</a>
+      <h2>Agents</h2>
+      <a href="mcp-integrations.html">MCP &amp; integrations</a>
+      <a href="skills.html">Skills</a>
+      <h2>Trust</h2>
+      <a href="privacy.html">Privacy</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </aside>
+    <article class="docs-article" id="main">
+      <p class="crumbs"><a href="index.html">Docs</a> / Configuration</p>
+      <h1>Configuration</h1>
+      <p>Weavex has no required config file. The graph database, optional ignore file, analysis mode, and optional chat endpoint are enough for local use. Agent config is separate and is written only by <code>weavex integrations</code> or <code>weavex skills</code>.</p>
+      <h2>Where the repository is</h2>
+      <p>Most commands accept an optional directory and otherwise use the current working directory. Exceptions in <code>src/cli.mjs</code>:</p>
+      <ul>
+        <li><code>weavex history [limit] [directory]</code> — the first positional is the limit. A path in that position is rejected unless it is a non-negative integer.</li>
+        <li><code>weavex guard &lt;action&gt; [directory]</code></li>
+        <li><code>weavex diff &lt;revA&gt; &lt;revB&gt; [directory]</code></li>
+        <li><code>weavex integrations</code> and <code>weavex skills</code> — the directory follows the subcommand when you pass one.</li>
+        <li><code>weavex impact</code> and <code>weavex ask</code> always use the current working directory.</li>
+      </ul>
+      <h2>Local files</h2>
+      <ul>
+        <li><code>.weavex/project.weavex</code> — SQLite graph. It is not encrypted.</li>
+        <li><code>.weavexignore</code> — optional extra ignore patterns read from the repository root during intake.</li>
+        <li>Git hooks under the repository hooks directory after <code>weavex guard install</code>.</li>
+        <li>Client MCP and skill files only after you run integrations or skills setup. See those pages for paths.</li>
+      </ul>
+      <h2 id="modes">Analysis modes</h2>
+      <p>Precedence is <code>--analysis</code>, then <code>WEAVEX_ANALYSIS_MODE</code>, then <code>auto</code>. Accepted values are <code>auto</code>, <code>structural</code>, and <code>full</code>.</p>
+      <table>
+        <thead><tr><th>Mode</th><th>Behavior</th></tr></thead>
+        <tbody>
+          <tr><td><code>auto</code></td><td>Tree-sitter structural analysis, plus TypeScript or Python semantic upgrades that <code>weavex doctor</code> reports as available.</td></tr>
+          <tr><td><code>structural</code></td><td>Tree-sitter only. Semantic engines are not used for that run.</td></tr>
+          <tr><td><code>full</code></td><td>Runs the supplementary semantic engines and records which ones were available. Missing Python or Pyright is reported; it does not invent semantic results.</td></tr>
+        </tbody>
+      </table>
+      <p>“Semantic” here means compiler or AST analysis. It is not an LLM pass. Commands that accept <code>--analysis</code> are <code>init</code>, <code>sync</code>, <code>watch</code>, <code>check</code>, and <code>serve</code>.</p>
+      <h2>Environment variables</h2>
+      <table>
+        <thead><tr><th>Variable</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>WEAVEX_ANALYSIS_MODE</code></td><td><code>auto</code>, <code>structural</code>, or <code>full</code>. Overridden by <code>--analysis</code>.</td></tr>
+          <tr><td><code>WEAVEX_PYTHON_BIN</code></td><td>Python executable to probe. Otherwise Weavex tries <code>python3</code>, then <code>python</code>. Semantic Python needs Python 3.8 or newer.</td></tr>
+          <tr><td><code>WEAVEX_DISABLE_PYRIGHT</code></td><td>Set to <code>1</code> to skip the bundled Pyright probe. <code>weavex doctor</code> then says Pyright is disabled.</td></tr>
+          <tr><td><code>WEAVEX_AI_URL</code></td><td>Optional chat endpoint. Used only when you ask a question. Must be an <code>http:</code> or <code>https:</code> URL that <code>URL.canParse</code> accepts. Weavex POSTs a JSON chat body to this exact URL.</td></tr>
+          <tr><td><code>WEAVEX_AI_MODEL</code></td><td>Model name sent with that request. Both URL and model must be set or chat stays in local-search mode.</td></tr>
+          <tr><td><code>WEAVEX_AI_KEY</code></td><td>Optional. Sent as <code>Authorization: Bearer …</code> only on that chat request.</td></tr>
+          <tr><td><code>WEAVEX_AI_TIMEOUT_MS</code></td><td>Chat request timeout. Values are clamped to 100–60000. The default is 12000.</td></tr>
+          <tr><td><code>WEAVEX_AI_REASONING_EFFORT</code></td><td>Optional string forwarded on the chat request when set. There is no default.</td></tr>
+          <tr><td><code>WEAVEX_GUARD_RUNNING</code></td><td>Set by the hook scripts so a nested Weavex check does not recurse. You do not set this yourself.</td></tr>
+        </tbody>
+      </table>
+      <p>Indexing never reads these AI variables. If the remote call fails, chat falls back to deterministic local search and says so.</p>
+      <h2 id="serve">Explorer address</h2>
+      <p><code>weavex serve</code> binds to <code>127.0.0.1</code> only. Pass <code>--port 4173</code> to choose a port, or omit it and Weavex uses port <code>0</code> (an ephemeral local port). <code>--no-open</code> skips launching a browser. Do not put a reverse proxy in front of this server if you want it to stay on the loopback interface. Weavex does not offer a public bind flag.</p>
+      <h2>MCP scope</h2>
+      <p><code>weavex mcp</code> serves the repository directory you passed, or the current directory. Tools cannot point at a different repository, and they do not run arbitrary shell commands. Setup files for agents are described in <a href="mcp-integrations.html">MCP &amp; integrations</a>.</p>
+      <nav class="pager" aria-label="Page">
+        <a class="btn" href="installation.html">Installation</a>
+        <a class="btn btn-cyan" href="commands.html">Commands</a>
+      </nav>
+    </article>
+  </div>
+  <script src="../main.js?v=4"></script>
+</body>
+</html>

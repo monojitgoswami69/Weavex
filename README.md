@@ -51,9 +51,12 @@ It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, Mongo
    ```sh
    weavex guard install --strict
    ```
-7. **Optionally connect an MCP-compatible coding agent**:
+7. **Optionally connect an MCP-compatible coding agent** (works even before `weavex init`):
    ```sh
-   weavex mcp /path/to/your-repo
+   weavex integrations list
+   weavex integrations setup --client claude-code --scope project --dry-run
+   weavex integrations setup --client claude-code --scope project
+   weavex skills install --client claude-code --scope project
    ```
 8. **Optionally configure on-demand AI chat** (uses deterministic local graph search when unset):
    ```sh
@@ -81,6 +84,8 @@ weavex ask "Which endpoints depend on this function?"
 weavex chat [directory]
 weavex serve [directory] [--port N] [--no-open] [--analysis auto|structural|full]
 weavex mcp [directory]
+weavex integrations [list|setup|remove] [directory] [--client <name>] [--scope user|project|all] [--dry-run] [--yes] [--json]
+weavex skills [list|print|install|remove] [directory] [--client <name>] [--scope project|user|all] [--dry-run] [--yes] [--generic] [--json]
 ```
 
 Analysis modes (`--analysis` or `WEAVEX_ANALYSIS_MODE`):
@@ -142,16 +147,80 @@ weavex guard uninstall             # Restore preserved original hook and remove 
 - **Live Change Radar & Time Machine** (`weavex serve`): `LIVE CHANGES` floats in the Explorer over live `change-report` SSE events, highlighting breaking/stale consumers, modified/added nodes, and removed ghosts. Developers can jump to affected consumers, inspect paths (`View impact`), check suggested tests, ask `Weavex AI` (`"What did I just break?"`), or scrub commit history with the Time Machine bar.
 - **Interactive Guard Demo**: run `npm run demo:guard` to walk offline through baseline -> breaking `username` removal -> Live Change Radar & deterministic explanation -> rejected breaking commit -> staged consumer/test repair -> clean commit -> Time Machine history.
 - **Offline Architecture Walkthrough**: run `npm run demo` to launch a live sample storefront + Express API and toggle `loadOrders` filter changes live in the Explorer.
-- **Local Read-Only MCP Server** (`weavex mcp [directory]`): stdio JSON-RPC 2.0 server exposing `search_symbols`, `get_node`, `get_dependencies`, `get_dependents`, `get_blast_radius`, `get_worktree_changes`, `get_breaking_changes`, `get_affected_tests`, `compare_revisions`, `get_service_map`, and `trace_request`. Zero AI configuration or external credentials required.
+- **Local Stdio MCP Server** (`weavex mcp [directory]`): runs over clean newline-delimited JSON-RPC 2.0 on stdout (diagnostics on stderr) and works even in a fresh, uninitialized repository with **zero automatic indexing or LLM calls on connect**. It exposes repository-scoped lifecycle tools (`get_weavex_status`, `initialize_weavex`, `analyze_repository`) plus 11 read-only architectural query tools (`search_symbols`, `get_node`, `get_dependencies`, `get_dependents`, `get_blast_radius`, `get_worktree_changes`, `get_breaking_changes`, `get_affected_tests`, `compare_revisions`, `get_service_map`, `trace_request`). Never edits source code or executes arbitrary shell commands.
 
-Example MCP client config (Claude Code / Cursor / Codex):
+## Coding Agent Integrations & Skills
 
+Weavex can safely configure MCP connections (tools) and reusable `SKILL.md` workflow instructions separately without touching unrelated user settings. Every existing file modification creates a timestamped `.bak.*` backup, writes atomically via a temporary file, preserves JSONC comments and TOML sections, refuses malformed configs, and requires interactive confirmation (or explicit `--yes` non-interactively).
+
+### Supported Clients & Verified Configuration Paths
+
+| Client (`--client`) | MCP Support & Format | User Config (`--scope user`) | Project Config (`--scope project`) | Skills Support (`weavex skills`) |
+|---|---|---|---|---|
+| `codex` | `stdio` (TOML `[mcp_servers.weavex]`) | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` | `.codex/config.toml` (team-committable) | `~/.agents/skills/weavex/SKILL.md` / `.agents/skills/weavex/SKILL.md` |
+| `claude-code` | `stdio` (JSON `mcpServers`) | `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`) | `.mcp.json` (team-committable) | `~/.claude/skills/weavex/SKILL.md` / `.claude/skills/weavex/SKILL.md` |
+| `opencode` | `stdio` via `"type": "local"` (JSON/JSONC `mcp`) | `$XDG_CONFIG_HOME/opencode/opencode.json` (or `~/.config/opencode/opencode.json`; `%USERPROFILE%\.config\opencode\opencode.json` on Windows) | `opencode.json` or `opencode.jsonc` (team-committable) | `~/.config/opencode/skills/weavex/SKILL.md` / `.opencode/skills/weavex/SKILL.md` |
+| `cursor` | `stdio` (JSON/JSONC `mcpServers`) | `~/.cursor/mcp.json` (`%USERPROFILE%\.cursor\mcp.json` on Windows) | `.cursor/mcp.json` (team-committable) | `~/.cursor/skills/weavex/SKILL.md` / `.cursor/skills/weavex/SKILL.md` |
+| `antigravity` | `stdio` (JSON `mcpServers`) | `~/.gemini/config/mcp_config.json` | Unsupported (`project` MCP not standalone; use `.agents/skills/`) | `~/.gemini/config/skills/weavex/SKILL.md` / `.agents/skills/weavex/SKILL.md` |
+| `copilot` | `stdio` (`"type": "stdio"`, JSON) | `~/.copilot/mcp-config.json` (`$COPILOT_HOME`, Copilot CLI `mcpServers`) | `.vscode/mcp.json` (VS Code Copilot Workspace `servers`, team-committable) | `~/.copilot/skills/weavex/SKILL.md` / `.github/skills/weavex/SKILL.md` |
+
+### Integration & Skill Commands
+
+```sh
+weavex integrations                                       # Detect installed & configured clients cleanly
+weavex integrations setup --client cursor --dry-run       # Preview exact paths & JSON/TOML changes without writing
+weavex integrations setup --client cursor --scope project # Interactive confirmation; adds Weavex to .cursor/mcp.json
+weavex integrations setup --client codex --scope user --yes # Non-interactive setup with explicit --yes
+weavex integrations remove --client cursor --scope all    # Remove only Weavex entries cleanly (with backup)
+
+weavex skills                                             # List user & project skill paths
+weavex skills print                                       # Print Weavex SKILL.md without writing
+weavex skills print --generic                             # Print portable AGENTS.md / CLAUDE.md snippet
+weavex skills install --client codex --scope project      # Install .agents/skills/weavex/SKILL.md
+weavex skills remove --client codex --scope all           # Remove only Weavex-managed SKILL.md
+```
+
+### Verified Manual MCP Config Examples
+
+- **Claude Code / Cursor / Antigravity / Copilot CLI (`mcpServers` JSON):**
 ```json
 {
   "mcpServers": {
     "weavex": {
       "command": "weavex",
       "args": ["mcp", "/path/to/repo"]
+    }
+  }
+}
+```
+- **Codex (`config.toml`):**
+```toml
+[mcp_servers.weavex]
+command = "weavex"
+args = ["mcp", "/path/to/repo"]
+enabled = true
+```
+- **OpenCode (`opencode.json`):**
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "weavex": {
+      "type": "local",
+      "command": ["weavex", "mcp", "/path/to/repo"],
+      "enabled": true
+    }
+  }
+}
+```
+- **VS Code Copilot Workspace (`.vscode/mcp.json`):**
+```json
+{
+  "servers": {
+    "weavex": {
+      "type": "stdio",
+      "command": "weavex",
+      "args": ["mcp", "."]
     }
   }
 }
@@ -202,3 +271,5 @@ npm run verify:flagship  # End-to-end Playwright + CLI flagship demo acceptance 
 - Git pre-commit hooks require an initialized or readable Git index (`HEAD` unborn commits are supported) and never execute repository test suites automatically.
 - If `weavex serve` reports `Weavex is not initialized`, run `weavex init` inside that Git repository first.
 - If Python semantic resolution falls back to AST-only mode, verify `python3` or `python` is available on `PATH`.
+- If a setup run fails with `Malformed JSON/TOML`, repair the syntax error in that client config file first; Weavex refuses to overwrite malformed user configs.
+- If `weavex` is not on your `PATH`, Weavex records the local Node executable + launcher path cleanly; link or install `weavex` globally for portable team-shared `.mcp.json` / `.codex/config.toml` configs. Restart or reload your coding client after modifying MCP settings.

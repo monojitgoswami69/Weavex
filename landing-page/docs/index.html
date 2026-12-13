@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Docs — Weavex</title>
+  <meta name="description" content="Weavex documentation: setup, commands, architecture, MCP, skills, privacy, and troubleshooting.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css?v=5">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="nav container">
+      <a class="brand" href="../index.html"><img src="../assets/weavex-logo.png" width="32" height="32" alt="">Weavex</a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links"><span class="burger" aria-hidden="true"></span><span class="sr-only">Menu</span></button>
+      <nav class="nav-links" id="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="index.html" aria-current="page">Docs</a>
+        <a href="commands.html">Commands</a>
+        <a href="mcp-integrations.html">MCP &amp; integrations</a>
+        <a href="https://github.com/monojitgoswami69/Weavex">GitHub</a>
+        <a class="btn btn-cyan mobile-only" href="getting-started.html">Get started</a>
+      </nav>
+      <div class="nav-actions"><a class="btn btn-cyan" href="getting-started.html">Get started</a></div>
+    </div>
+  </header>
+  <div class="container docs-wrap">
+    <aside class="docs-side" aria-label="Documentation">
+      <label class="sr-only" for="docs-search">Search documentation pages</label>
+      <input id="docs-search" type="search" placeholder="Search pages" autocomplete="off">
+      <p id="docs-search-empty" hidden>No matching pages.</p>
+      <h2>Start</h2>
+      <a class="is-current" href="index.html" aria-current="page">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="installation.html">Installation</a>
+      <h2>Use Weavex</h2>
+      <a href="configuration.html">Configuration</a>
+      <a href="commands.html">Commands</a>
+      <a href="architecture.html">Architecture</a>
+      <h2>Agents</h2>
+      <a href="mcp-integrations.html">MCP &amp; integrations</a>
+      <a href="skills.html">Skills</a>
+      <h2>Trust</h2>
+      <a href="privacy.html">Privacy</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </aside>
+    <article class="docs-article" id="main">
+      <p class="crumbs">Docs</p>
+      <h1>Weavex documentation</h1>
+      <p>Weavex is a local-first code intelligence CLI. It builds a structural graph of a Git repository, then lets you inspect services, change impact, API contract findings, and suggested tests. Coding agents can use the same graph through MCP if you configure them yourself.</p>
+      <div class="callout">
+        <p><strong>This site is the docs.</strong> It describes the CLI in this repository. It is not a link to the GitHub README, and it does not advertise <code>npm install -g @monojitgoswami69/weavex</code>.</p>
+      </div>
+      <h2>Read in this order</h2>
+      <ol>
+        <li><a href="getting-started.html">Getting started</a> — what Weavex does and the shortest source setup.</li>
+        <li><a href="installation.html">Installation</a> — clone, lockfile install, Explorer build, and <code>npm link</code>.</li>
+        <li><a href="configuration.html">Configuration</a> — analysis modes, environment variables, and the loopback server.</li>
+        <li><a href="commands.html">Commands</a> — every current command and the flags the CLI actually implements.</li>
+        <li><a href="architecture.html">Architecture</a> — the graph, Explorer, change checks, and Git guards.</li>
+        <li><a href="mcp-integrations.html">MCP &amp; integrations</a> and <a href="skills.html">Skills</a> — optional agent setup.</li>
+        <li><a href="privacy.html">Privacy</a> and <a href="troubleshooting.html">Troubleshooting</a>.</li>
+      </ol>
+      <h2>What Weavex is for</h2>
+      <ul>
+        <li>Understand an unfamiliar repository: services, files, functions, routes, schemas, and resources.</li>
+        <li>See which consumers a structural or API-contract change can reach.</li>
+        <li>Suggest tests that look related, then let you run them.</li>
+        <li>Optionally block critical or high findings with a Git hook.</li>
+        <li>Keep graph revisions and compare them.</li>
+        <li>Answer local graph questions without a model, or send one question to a provider you configured.</li>
+      </ul>
+      <h2>What it does not do</h2>
+      <ul>
+        <li>It does not enrich every node with a model in the background.</li>
+        <li>It does not require an API key to build the graph.</li>
+        <li>It does not install itself into Codex, Claude, Cursor, or any other agent when you install the CLI.</li>
+        <li>It does not detect every runtime or dynamically constructed dependency.</li>
+        <li>It does not replace tests, review, or your own judgment.</li>
+      </ul>
+      <nav class="pager" aria-label="Page"><span></span><a class="btn btn-cyan" href="getting-started.html">Getting started</a></nav>
+    </article>
+  </div>
+  <script src="../main.js?v=4"></script>
+</body>
+</html>
