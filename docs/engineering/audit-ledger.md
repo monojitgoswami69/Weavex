@@ -181,7 +181,8 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 - Cycle F (fresh read-only review, 3 reviewers): COMPLETE — 4 NEW high. F-AS-01 (beat `name=` custom-task full-name match), F-AS-02 (module-qualified priority over own task), F-DIFF-01 (rename check fabricates for member accesses), F-CFG-01 (TOML multiline escaped-quote phantom swallows tables). All FIXED checkpoint 28 (`43be515`); lead-verified FULL SUITE 527/527. E-H2 parser-based formattingOnly confirmed robust (16-case adversarial, 0 hidden). Disclosed below-bar limits: namespace-member access of a renamed export; nested-scope shadowing; TOML line-ending backslash parity across continuation lines (safety net refuses).
 - Cycle G (fresh read-only review, 3 reviewers): COMPLETE — 5 NEW high; surface scope CLEAN (F-CFG-01 regression-free across ~30 tomllib fixtures). G-AS-01..04 (Celery delay/beat conflation: re-export edges, .delay full-key mis-target, multiline decorators, beat module mapping), G-DIFF-01 (aliased-export local-vs-public name). All FIXED checkpoint 30 (`4abd9d1`); lead-verified FULL SUITE 558/558. Celery now cleanly separated into resolveCeleryFunction (delay) + resolveCeleryTaskName (beat). Bonus medium fixed: app-manifests tomlValueComplete dead escape branch (no graph impact).
 - Cycle H (fresh read-only review, 3 reviewers): COMPLETE — 3 NEW high; surface scope CLEAN (~900 probes; 730 TOML + 88 JSONC ops 0 corruption; MCP 40/40). H-AS-01 (Celery shared-map namespace conflation — root cause beneath D/E/F/G collisions), H-DIFF-01 (default-export hiding), H-DIFF-02 (default-export fabrication, G-DIFF-01 regression). All FIXED checkpoint 32 (`a79bdf2`); lead-verified FULL SUITE 588/588. Celery now uses separate {funcs,names} namespaces; default exports record public name 'default'. Flagship re-verified PASS A–J after cycle G.
-- Cycles I–J: pending (run until two consecutive cycles find no new critical/high; B/C/D/E/F/G/H each found new high, so the clean streak has not started).
+- Cycle I (fresh read-only review, 3 reviewers): COMPLETE — 5 NEW high; surface scope CLEAN (140/140 surface tests; tsc clean both apps; server 60 / MCP 22 / CLI 33 checks; config fuzz 38 PASS; XSS sweep clean). I-AS-01/02/03 (async.mjs Python scheduler line-scanner: stacked multiline second decorator, beat 40-line cap, APScheduler multiline decorator), I-DIFF-01 (declaration-less literal-default export surface gate hides/fabricates), I-SEC-01 (_fileFacts bypasses sanitizeGraph → specifier credentials persisted raw + served). All FIXED checkpoint 36 (`d3ab46f`); lead-verified FULL SUITE 629/629, also green under simulated CI (NO_COLOR=1 TERM=dumb init.defaultBranch=master). H {funcs,names} separation regression-free (33/33). CI-only test failures fixed separately (`a716ef6`, `1a61d47`).
+- Cycles J–K: pending (run until two consecutive cycles find no new critical/high; B/C/D/E/F/G/H/I each found new high, so the clean streak has not started).
 
 ### Cycle B findings (fresh review; distinct from the 87 cycle-A IDs)
 
@@ -251,6 +252,24 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 | H-AS-01 | high | async.mjs:1403-1406 | per-file task map conflated funcName + custom name= keys in one namespace → clobber; delay/beat semantics leak | celeryTasksByFile → {funcs,names}; delay reads funcs only, beat step-1 names only | verified (checkpoint 32) |
 | H-DIFF-01 | high | change-intelligence.mjs:314-321 | default export recorded by local name; ExportAssignment unhandled → removed default export invisible | record 'default' for DefaultKeyword decls + ExportAssignment | verified (checkpoint 32) |
 | H-DIFF-02 | high | change-intelligence.mjs:326 vs 314-321 (G-DIFF-01 regression) | named-export side records 'default' but default-decl side records local → benign default rewrite fabricates HIGH | same default-name normalization (both sides agree on 'default') | verified (checkpoint 32) |
+
+### Cycle I findings (fresh review)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| I-AS-01 | high | async.mjs:1378-1413 | def-search breaks on a stacked multiline second decorator's continuation lines → task job/enqueues/beat silently lost | reusable scanCallArgs/skipDecoratorLine balanced-paren span scanner; def-search skips full decorator spans | verified (checkpoint 36) |
+| I-AS-02 | high | async.mjs:1638 | beat_schedule scan hard-capped at 40 lines → 11th+ periodic task dropped | bound by brace depth (large safety cap) instead of fixed window | verified (checkpoint 36) |
+| I-AS-03 | high | async.mjs:1693 | APScheduler @scheduled_job single-line regex misses multiline decorator → no scheduled_task/trigger | span-aware head matcher + scanCallArgs | verified (checkpoint 36) |
+| I-DIFF-01 | high | change-intelligence.mjs:271-282,333 | export/import surface recorded only for files with a declaration node; literal `export default {…}` (file: node only) hides removed default / fabricates benign-rewrite break | record surface for every eligible source file (nodes=[] for declaration-less) | verified (checkpoint 36) |
+| I-SEC-01 | high | structural.mjs:252; sanitize.mjs:181-246; store.mjs:176,330 | _fileFacts enumerable, never sanitized → module-specifier credentials persist raw to SQLite + served via load | sanitizeSpecifier (userinfo+token) + cycle-safe in-place sanitizeFileFacts; wired into sanitizeGraph (persist+load) + structural() production point | verified (checkpoint 36) |
+
+### CI-only test failures (Linux runner; distinct from product defects)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| CI-01 | medium | test/cli.test.mjs:208 | PTY child env built with dict(os.environ,…) leaks CI's global NO_COLOR=1 into the color case → no ANSI → assertion fails (passes locally where NO_COLOR is unset) | strip NO_COLOR/WEAVEX_PLAIN from the inherited env | verified (checkpoint 34, `a716ef6`) |
+| CI-02 | medium | test/git-guard.test.mjs:35,364 | makeRepo `git init -q` uses the runner default 'master'; GG-09 checks out origin/main → fatal (passes locally where the default is main) | pin `git init -b main` for deterministic fixtures | verified (checkpoint 34, `a716ef6`) |
+| CI-03 | low | test/config-editor-cycle-d/f.test.mjs:31/34 | hardcoded machine-specific bundled-Python absolute path (fallback worked on CI but non-portable) | align with cycle-c ['python3','python'] probe | verified (checkpoint 35, `1a61d47`) |
 
 ## Independent perf verification (lead, isolated WeCertify clone; original untouched)
 
