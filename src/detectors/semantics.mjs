@@ -1040,9 +1040,18 @@ function analyzePython(input, graph, builder, counts, emitEdge, indexes) {
       const out = new Set();
       for (const imp of meta?.[file]?.imports ?? []) {
         const names = Array.isArray(imp.names) ? imp.names : [];
-        const direct = names.some((n) => (n.asname ?? n.name) === name || n.name === name);
-        const qualified = Boolean(prefix) && names.some((n) => (n.asname ?? n.name) === prefix);
-        if ((direct || qualified) && imp.resolvedFile) out.add(clean(imp.resolvedFile));
+        for (const n of names) {
+          const local = n.asname ?? n.name;
+          const direct = local === name || n.name === name;
+          const qualified = Boolean(prefix) && local === prefix;
+          if (!(direct || qualified)) continue;
+          // Per-name member module: a multi-name `from pkg import deco, other` must add
+          // the MEMBER module (n.resolvedFile) for the matched name, not the entry-level
+          // package, so a decorator defined in that member is a candidate. Mirror
+          // backend-python.mjs's per-name resolvedFile ?? imp.resolvedFile.
+          const resolved = n.resolvedFile ?? imp.resolvedFile;
+          if (resolved) out.add(clean(resolved));
+        }
       }
       return out;
     };

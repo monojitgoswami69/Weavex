@@ -567,6 +567,15 @@ function findUnmigratedRenameConsumers(rename, afterGraph, afterFiles, getSf, de
   const oldName = rename.fromName;
   if (!oldName || oldName === rename.toName) return [];
   const renamedFile = clean(rename.file);
+  // M-ST-02: a renamed PYTHON module that still provides oldName via a top-level assignment alias
+  // (`load = fetch` / `load = other.x`) is a valid compat migration — the old name still resolves
+  // at runtime, so no consumer is unmigrated. Analyzer ground truth: _pythonMeta[renamed].varAssignments
+  // (target===oldName, top-level scope) / callableAliases. Used only by the .py arms below; the JS
+  // rename path is unaffected (a .js renamedFile has no Python meta → false).
+  const renamedPyMeta = afterGraph?._pythonMeta?.[renamedFile] ?? afterGraph?._fileFacts?.[renamedFile]?.py;
+  const renamedProvidesOldNameAlias =
+    (renamedPyMeta?.varAssignments ?? []).some((a) => a.target === oldName && !a.scope) ||
+    (renamedPyMeta?.callableAliases != null && Object.hasOwn(renamedPyMeta.callableAliases, oldName));
   const consumers = [];
   const seen = new Set();
   const pushConsumer = (file, line) => {
@@ -613,6 +622,9 @@ function findUnmigratedRenameConsumers(rename, afterGraph, afterFiles, getSf, de
       const importsRenamed = (afterGraph?.edges ?? []).some((e) =>
         canonicalLabel(e.label) === 'imports' && e.source === `file:${file}` && e.target === `file:${renamedFile}`);
       if (!importsRenamed) continue;
+      // M-ST-02: oldName still provided by the renamed module via a top-level assignment alias →
+      // benign compat migration (covers from-of-module AND from-of-symbol; root cause is one item).
+      if (renamedProvidesOldNameAlias) continue;
       // Ground-truth entry targeting; full module-path resolution only as an unresolved fallback.
       const entryTargets = (imp) => imp.resolvedFile ? imp.resolvedFile === renamedFile : pyImportTargetsFile(imp, file, renamedFile);
       // (1) `from <renamed> import <oldName>` — the imported SYMBOL no longer exists.
@@ -1024,13 +1036,21 @@ export function buildChangeReport({
   const beforeFileSet = new Set(Object.keys(beforeFileMap).map(clean));
   const afterFileSet = new Set(Object.keys(afterFileMap).map(clean));
   const survives = (f) => f != null && Object.hasOwn(afterFileMap, f);
-  // L-1: a surviving alternative satisfies the import ONLY if it PROVIDES the imported binding.
-  // A .js->.ts / dir-index / .jsx->.tsx migration that drops the default/named export still breaks.
+  // L-1 / M-ST-01: a surviving alternative satisfies the import ONLY if it PROVIDES the imported
+  // binding. Consult BOTH analyzer export surfaces: the ESM-syntax surface (exportedNamesByFile,
+  // which covers literal `export default {…}` and re-exports) AND the resolved `_fileFacts.js.exports`
+  // (which covers CJS `module.exports`/`exports.x` AND ESM declarations). A CJS survivor has a
+  // DEFINED-BUT-EMPTY ESM-syntax Set yet a populated js.exports; consulting only the former fabricated
+  // HIGH on valid ESM->CJS migrations. CJS interop always binds module.exports as the default import.
   const survivorProvides = (target, imported) => {
     if (imported === '*') return true;                 // namespace import valid if the module exists
     const exp = afterSigs.exportedNamesByFile.get(target);
-    if (!exp) return true;                             // unknown / non-JS surface: do not fabricate
-    return exp.has(imported);
+    if (exp?.has(imported)) return true;               // ESM syntax surface (literal default / re-exports)
+    const js = afterGraph?._fileFacts?.[target]?.js;
+    if (js?.exports && Object.hasOwn(js.exports, imported)) return true;   // resolved surface (CJS-aware)
+    if (imported === 'default' && js?.cjsSurface) return true;             // CJS default === module.exports
+    if (!exp && !js?.exports) return true;             // no surface info at all: do not fabricate
+    return false;
   };
   for (const rawFile of Object.keys(beforeFileMap)) {
     const file = clean(rawFile);

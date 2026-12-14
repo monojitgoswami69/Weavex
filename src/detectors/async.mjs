@@ -1372,14 +1372,20 @@ export function detectAsync(files, graph, builder, options = {}) {
     for (const file of pyFiles) {
       const bindings = new Map();
       for (const imp of pythonMeta[file]?.imports ?? []) {
-        const resolved = imp.resolvedFile;
-        if (!resolved) continue;
         if (imp.kind === 'from') {
           for (const n of imp.names ?? []) {
             if (n.name === '*') continue;
-            bindings.set(n.asname ?? n.name, { file: resolved, symbol: n.name });
+            // Per-name resolvedFile: a multi-name `from pkg import tasks, other` binds
+            // each local to its MEMBER module (n.resolvedFile), not the entry-level
+            // package (imp.resolvedFile). Mirror backend-python.mjs: a name that resolves
+            // to a member module is a module binding ('*'), else a symbol of the target.
+            const resolved = n.resolvedFile ?? imp.resolvedFile;
+            if (!resolved) continue;
+            bindings.set(n.asname ?? n.name, { file: resolved, symbol: n.resolvedFile ? '*' : n.name });
           }
         } else if (imp.kind === 'import') {
+          const resolved = imp.resolvedFile;
+          if (!resolved) continue;
           for (const n of imp.names ?? []) {
             bindings.set(n.asname ?? n.name.split('.')[0], { file: resolved, symbol: '*' });
           }
