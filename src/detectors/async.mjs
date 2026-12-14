@@ -1569,9 +1569,33 @@ export function detectAsync(files, graph, builder, options = {}) {
     // receiver binds its module prefix to a file and looks up the function there; if
     // that module re-exports the task, follow the re-export or fall through to the
     // allows-gated function-name search. A qualified receiver never resolves to the
-    // caller's own same-named task. A bare name uses the direct import binding, then
-    // the same-file task, then the allows-gated search (sibling apps excluded).
-    const resolveCeleryFunction = (callerFile, receiver) => {
+     // caller's own same-named task. A bare name uses the direct import binding, then
+     // the same-file task, then the allows-gated search (sibling apps excluded).
+    // Follow a re-export chain TRANSITIVELY to the module that DEFINES the function.
+    // A package facade may re-export through several nested __init__ levels; a single
+    // hop would land on an intermediate re-export (no funcs definition) and fall
+    // through to an alphabetical pick of an unrelated same-named task. Walk import
+    // bindings until a defining funcs entry is found or the chain terminates/cycles.
+    // The visited set makes it cycle-safe; the hop cap is defense-in-depth.
+    const followReexport = (startFile, startSymbol) => {
+      let file = startFile;
+      let symbol = startSymbol;
+      const visited = new Set();
+      for (let hop = 0; hop < 32; hop++) {
+        const key = `${file}\u0000${symbol}`;
+        if (visited.has(key)) return null;
+        visited.add(key);
+        const j = celeryTasksByFile.get(file)?.funcs.get(symbol);
+        if (j) return j;
+        const next = pyImportBindings.get(file)?.get(symbol);
+        if (!next || next.symbol === '*') return null;
+        file = next.file;
+        symbol = next.symbol;
+      }
+      return null;
+    };
+
+     const resolveCeleryFunction = (callerFile, receiver) => {
       if (!receiver) return null;
       const parts = String(receiver).split('.');
       const funcName = parts[parts.length - 1];
@@ -1581,16 +1605,10 @@ export function detectAsync(files, graph, builder, options = {}) {
 
       if (moduleParts.length) {
         const moduleFile = resolveBoundModuleFile(callerFile, moduleParts);
-        if (moduleFile) {
-          const j = celeryTasksByFile.get(moduleFile)?.funcs.get(funcName);
+       if (moduleFile) {
+          const j = followReexport(moduleFile, funcName);
           if (j) return j; // exclusive: a qualified receiver is never the own task
-          // The bound module re-exports the function from another module.
-          const reexport = pyImportBindings.get(moduleFile)?.get(funcName);
-          if (reexport && reexport.symbol !== '*') {
-            const rj = celeryTasksByFile.get(reexport.file)?.funcs.get(reexport.symbol);
-            if (rj) return rj;
-          }
-        }
+       }
         // Re-export package / star re-export / unbound module: allows-gated FUNCTION
         // name search, excluding the caller's own file (qualified anti-override).
         const matches = new Map();
@@ -1606,17 +1624,8 @@ export function detectAsync(files, graph, builder, options = {}) {
       // Bare unqualified function name.
       const binding = pyImportBindings.get(callerFile)?.get(funcName);
       if (binding && binding.symbol !== '*') {
-        const j = celeryTasksByFile.get(binding.file)?.funcs.get(binding.symbol);
+        const j = followReexport(binding.file, binding.symbol);
         if (j) return j;
-        // The bound module RE-EXPORTS the function (e.g. a package __init__ doing
-        // `from .tasks import send_email`): follow the re-export to the defining module,
-        // mirroring the module-qualified branch, rather than falling through to an
-        // alphabetical pick that could bind an unrelated same-named task.
-        const reexport = pyImportBindings.get(binding.file)?.get(binding.symbol);
-        if (reexport && reexport.symbol !== '*') {
-          const rj = celeryTasksByFile.get(reexport.file)?.funcs.get(reexport.symbol);
-          if (rj) return rj;
-        }
       }
       const own = celeryTasksByFile.get(callerFile)?.funcs.get(funcName);
       if (own) return own;

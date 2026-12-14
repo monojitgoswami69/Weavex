@@ -545,16 +545,83 @@ function pyImportTargetsFile(imp, importerFile, targetFile) {
   return resolved === targetNoExt;
 }
 
-// N-ST-02: does a Python module STILL provide `name` via a top-level assignment alias
-// (`load = fetch` / `load = other.fetch`)? Analyzer ground truth: _pythonMeta[file].varAssignments
-// (target===name, top-level scope) / callableAliases. A removed/renamed function whose name is
-// still assigned at module scope is a valid compat migration — consumers resolve at runtime.
-// Returns false for non-Python files (no Python meta), so JS paths are unaffected.
+// N-ST-02 / O-ST-01: does a Python module STILL provide `name` via a top-level assignment alias
+// (`load = fetch` / `load = other.fetch`) whose RHS RESOLVES TO A SURVIVING NAME in the AFTER state?
+// A bare assignment is not enough: `load = fetch` with fetch deleted (or a typo) raises NameError at
+// import, so it must NOT suppress removed-used. Ground truth: _pythonMeta[file].varAssignments
+// (target===name, top-level scope; last assignment wins at runtime) with callableAliases as a legacy
+// fallback. The RHS chain is followed transitively (local def/class, import binding, or another
+// assignment) with a visited-set; an attribute chain `other.fetch` requires `other` to be a surviving
+// import binding whose resolved target provides `fetch`. External imports cannot be verified, so the
+// binding is assumed to survive (no fabrication). Non-Python files have no meta -> false (JS unchanged).
 function pyProvidesNameViaAlias(graph, file, name) {
   const meta = graph?._pythonMeta?.[file] ?? graph?._fileFacts?.[file]?.py;
   if (!meta) return false;
-  return (meta.varAssignments ?? []).some((a) => a.target === name && !a.scope) ||
-    (meta.callableAliases != null && Object.hasOwn(meta.callableAliases, name));
+  const va = meta.varAssignments;
+  let chain = null;
+  if (Array.isArray(va)) {
+    // varAssignments is authoritative and scoped: a nested-scope alias does NOT provide a module name.
+    const assigns = va.filter((a) => a.target === name && !a.scope);
+    if (assigns.length) chain = assigns[assigns.length - 1].value?.chain ?? null;
+  } else if (meta.callableAliases != null && Object.hasOwn(meta.callableAliases, name)) {
+    chain = String(meta.callableAliases[name]).split('.');
+  }
+  if (!Array.isArray(chain) || !chain.length) return false;
+  return pyChainResolves(graph, file, chain, new Set());
+}
+
+// Resolve an alias RHS chain to a surviving name. chain=['fetch'] -> a local binding; chain=
+// ['other','fetch',…] -> head must be a surviving import module binding, then follow into its target.
+function pyChainResolves(graph, file, chain, visited) {
+  if (!Array.isArray(chain) || !chain.length) return false;
+  const key = `${file}:${chain.join('.')}`;
+  if (visited.has(key)) return false;                  // cyclic alias -> broken
+  visited.add(key);
+  const meta = graph?._pythonMeta?.[file] ?? graph?._fileFacts?.[file]?.py;
+  if (chain.length === 1) return pyNameSurvives(graph, file, meta, chain[0], visited);
+  const binding = pyImportBinding(meta, chain[0]);
+  if (!binding) return false;                          // head not a surviving import binding
+  if (!binding.resolved) return true;                  // external module: cannot verify the attribute
+  if (!pyFileSurvives(graph, binding.resolved)) return false;
+  return pyChainResolves(graph, binding.resolved, chain.slice(1), visited);
+}
+
+// The import binding for a local name (handles `import other`, `import other as o`, `from m import x`).
+function pyImportBinding(meta, localName) {
+  for (const imp of meta?.imports ?? []) {
+    for (const n of imp.names ?? []) {
+      if ((n.asname ?? n.name) === localName) {
+        return { kind: imp.kind, name: n.name, resolved: n.resolvedFile ?? imp.resolvedFile ?? null };
+      }
+    }
+  }
+  return null;
+}
+
+function pyFileSurvives(graph, file) {
+  // O-1: compare the INTACT node.file, not the sanitizable node id (auth-path segments redact ids).
+  return (graph?.nodes ?? []).some((n) => n.file === file);
+}
+
+// Is `name` a surviving top-level binding in `file` (def/class, import binding, or transitive alias)?
+function pyNameSurvives(graph, file, meta, name, visited) {
+  const key = `${file}:#${name}`;
+  if (visited.has(key)) return false;
+  visited.add(key);
+  if ((meta?.functions ?? []).some((f) => f.name === name)) return true;
+  if ((meta?.classes ?? []).some((c) => c.name === name)) return true;
+  if ((graph?.nodes ?? []).some((n) => n.id === `function:${file}:${name}` || n.id === `class:${file}:${name}`)) return true;
+  const binding = pyImportBinding(meta, name);
+  if (binding) {
+    if (!binding.resolved) return true;                // external import binding
+    if (!pyFileSurvives(graph, binding.resolved)) return false;
+    if (binding.kind === 'import') return true;        // a module binding survives with its file
+    const tMeta = graph?._pythonMeta?.[binding.resolved] ?? graph?._fileFacts?.[binding.resolved]?.py;
+    return pyNameSurvives(graph, binding.resolved, tMeta, binding.name, visited);
+  }
+  const a = (meta?.varAssignments ?? []).find((x) => x.target === name && !x.scope);
+  if (a) return pyChainResolves(graph, file, a.value?.chain ?? [], visited);
+  return false;
 }
 
 /**
@@ -579,15 +646,11 @@ function findUnmigratedRenameConsumers(rename, afterGraph, afterFiles, getSf, de
   const oldName = rename.fromName;
   if (!oldName || oldName === rename.toName) return [];
   const renamedFile = clean(rename.file);
-  // M-ST-02: a renamed PYTHON module that still provides oldName via a top-level assignment alias
-  // (`load = fetch` / `load = other.x`) is a valid compat migration — the old name still resolves
-  // at runtime, so no consumer is unmigrated. Analyzer ground truth: _pythonMeta[renamed].varAssignments
-  // (target===oldName, top-level scope) / callableAliases. Used only by the .py arms below; the JS
-  // rename path is unaffected (a .js renamedFile has no Python meta → false).
-  const renamedPyMeta = afterGraph?._pythonMeta?.[renamedFile] ?? afterGraph?._fileFacts?.[renamedFile]?.py;
-  const renamedProvidesOldNameAlias =
-    (renamedPyMeta?.varAssignments ?? []).some((a) => a.target === oldName && !a.scope) ||
-    (renamedPyMeta?.callableAliases != null && Object.hasOwn(renamedPyMeta.callableAliases, oldName));
+  // M-ST-02 / O-ST-01: a renamed PYTHON module that still provides oldName via a top-level assignment
+  // alias WHOSE RHS RESOLVES to a surviving name is a valid compat migration. Shared validated helper
+  // (pyProvidesNameViaAlias) so a broken alias (target deleted/typo) does not hide the rename break.
+  // Used only by the .py arms below; the JS rename path is unaffected (a .js file has no Python meta).
+  const renamedProvidesOldNameAlias = pyProvidesNameViaAlias(afterGraph, renamedFile, oldName);
   const consumers = [];
   const seen = new Set();
   const pushConsumer = (file, line) => {
@@ -1001,6 +1064,10 @@ export function buildChangeReport({
     }
   }
 
+  // Intact file sets (hoisted so the removed-export check below resolves specifiers immune to
+  // node-id/edge-target redaction, O-1). Built from the unsanitized file-map keys.
+  const beforeFileSet = new Set(Object.keys(beforeFileMap).map(clean));
+  const afterFileSet = new Set(Object.keys(afterFileMap).map(clean));
   // Check removed exports with surviving imports in afterFiles
   for (const [file, bExp] of beforeSigs.exportedNamesByFile) {
     if (!Object.hasOwn(afterFileMap, file)) continue;
@@ -1010,14 +1077,12 @@ export function buildChangeReport({
       const importers = [];
       for (const [impFile, impList] of afterSigs.importedNamesByFile) {
         if (impFile === file) continue;
-        const pointsToFile = (afterGraph?.edges ?? []).some((e) =>
-          canonicalLabel(e.label) === 'imports' && e.source === `file:${impFile}` && e.target === `file:${file}`,
-        );
-        if (!pointsToFile) continue;
         for (const item of impList) {
-          if (item.imported === sym) {
-            importers.push({ id: `file:${impFile}`, name: impFile, file: impFile, line: item.line, context: contextOf(afterGraph, impFile)?.category ?? 'production' });
-          }
+          if (item.imported !== sym) continue;
+          // O-1: match on the INTACT resolved specifier, not a sanitizable edge target (an
+          // auth-header-like path segment redacts edge endpoints, which would hide the break).
+          if (resolveJsModuleTarget(impFile, item.source, afterFileSet) !== file) continue;
+          importers.push({ id: `file:${impFile}`, name: impFile, file: impFile, line: item.line, context: contextOf(afterGraph, impFile)?.category ?? 'production' });
         }
       }
       if (importers.length) {
@@ -1050,9 +1115,7 @@ export function buildChangeReport({
   // deleted. Discover importers of the deleted module and fire ONLY when the import no longer
   // resolves to a SURVIVING file in AFTER:
   //   K-3: a .js->.ts or dir-index alternative still satisfies the specifier -> NO break.
-  //   K-4: Python importers are discovered via BEFORE resolved imports edges (ground truth).
-  const beforeFileSet = new Set(Object.keys(beforeFileMap).map(clean));
-  const afterFileSet = new Set(Object.keys(afterFileMap).map(clean));
+  //   K-4: Python importers are discovered via INTACT resolvedFile ground truth (O-1).
   const survives = (f) => f != null && Object.hasOwn(afterFileMap, f);
   // L-1 / M-ST-01: a surviving alternative satisfies the import ONLY if it PROVIDES the imported
   // binding. Consult BOTH analyzer export surfaces: the ESM-syntax surface (exportedNamesByFile,
@@ -1094,34 +1157,34 @@ export function buildChangeReport({
         break;
       }
     }
-    // N-ST-01: CJS require() importers via BEFORE resolved imports edges + _fileFacts.js.imports
-    // (cjs:true). extractJsDeclSignatureMap records only ESM import declarations, so require() of a
-    // deleted declaration-less module was invisible to the strict guard (runtime Cannot find module).
-    // The BEFORE edge confirms the importer targeted the deleted module; require() binds the whole
-    // module.exports, so a surviving alternative module satisfies it (existence, not a named binding).
-    for (const e of beforeGraph?.edges ?? []) {
-      if (canonicalLabel(e.label) !== 'imports' || e.target !== `file:${file}` || !e.source.startsWith('file:')) continue;
-      const impFile = clean(e.source.slice(5));
-      if (!AST_EXTS.has(path.posix.extname(impFile).toLowerCase()) || !Object.hasOwn(afterFileMap, impFile)) continue;
-      const jsImports = afterGraph?._fileFacts?.[impFile]?.js?.imports ?? [];
-      for (const imp of jsImports) {
-        if (!imp.cjs || typeof imp.source !== 'string') continue;
-        if (resolveJsModuleTarget(impFile, imp.source, beforeFileSet) !== file) continue;
-        const afterTarget = resolveJsModuleTarget(impFile, imp.source, afterFileSet);
+    // N-ST-01 / O-ST-02 / O-1: CJS require() importers, FORM-AGNOSTIC and SANITIZATION-ROBUST. Drive
+    // from each surviving importer's INTACT require specifier (js.imports cjs / js.reexports /
+    // facts.imports) resolved against the BEFORE file set — NOT from sanitizable `file:${file}` edge
+    // targets: an auth-header-like path segment ('Basic Auth/') redacts node ids/edge endpoints, which
+    // would otherwise hide the break. Mirrors the robust ESM J-3 approach. require() binds the whole
+    // module.exports, so a surviving alternative module satisfies it (existence). addImporter dedups.
+    for (const impFile of Object.keys(afterFileMap)) {
+      if (!AST_EXTS.has(path.posix.extname(impFile).toLowerCase())) continue;
+      const facts = afterGraph?._fileFacts?.[impFile];
+      const cjsSources = [];
+      for (const imp of facts?.js?.imports ?? []) if (imp.cjs && typeof imp.source === 'string') cjsSources.push({ source: imp.source, line: imp.line, imported: imp.imported ?? 'default' });
+      for (const re of facts?.js?.reexports ?? []) if (typeof re.source === 'string') cjsSources.push({ source: re.source, line: re.line, imported: '*' });
+      for (const imp of facts?.imports ?? []) if (imp.python === false && typeof imp.specifier === 'string') cjsSources.push({ source: imp.specifier, line: imp.line, imported: 'default' });
+      for (const cand of cjsSources) {
+        if (resolveJsModuleTarget(impFile, cand.source, beforeFileSet) !== file) continue;
+        const afterTarget = resolveJsModuleTarget(impFile, cand.source, afterFileSet);
         if (survives(afterTarget)) continue;            // require() resolves to a survivor -> benign
-        addImporter(impFile, imp.line, imp.imported ?? 'default');
+        addImporter(impFile, cand.line ?? null, cand.imported);
         break;
       }
     }
-    // K-4 / L-3: Python importers via BEFORE resolved imports edges (ground truth). Confirm the
-    // import targeted the deleted module via the analyzer's resolvedFile on the BEFORE entry /
-    // names-as-modules, then check the matching AFTER import still resolves to a SURVIVING file.
-    // Covers `import cfg`, `from cfg import X`, AND from-import-of-module `from pkg import cfg` /
-    // `from . import cfg` (names[].resolvedFile) — which imp.module re-resolution could not see.
-    for (const e of beforeGraph?.edges ?? []) {
-      if (canonicalLabel(e.label) !== 'imports' || e.target !== `file:${file}` || !e.source.startsWith('file:')) continue;
-      const impFile = clean(e.source.slice(5));
-      if (path.posix.extname(impFile).toLowerCase() !== '.py' || !Object.hasOwn(afterFileMap, impFile)) continue;
+    // K-4 / L-3 / O-1: Python importers via INTACT resolvedFile ground truth (not sanitizable edge
+    // targets, which an auth-header-like path segment would redact). Confirm the BEFORE import targeted
+    // the deleted module via resolvedFile on the entry / names-as-modules, then check the matching AFTER
+    // import still resolves to a SURVIVING file. Covers `import cfg`, `from cfg import X`, AND
+    // from-import-of-module `from pkg import cfg` / `from . import cfg` (names[].resolvedFile).
+    for (const impFile of Object.keys(afterFileMap)) {
+      if (path.posix.extname(impFile).toLowerCase() !== '.py') continue;
       const beforeImports = beforeGraph?._pythonMeta?.[impFile]?.imports ?? [];
       const afterImports = afterGraph?._pythonMeta?.[impFile]?.imports ?? [];
       for (const bImp of beforeImports) {

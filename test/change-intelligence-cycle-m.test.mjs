@@ -166,8 +166,8 @@ test('M-ST-02: from-of-symbol assignment-alias compat (load = fetch) is benign',
 test('M-ST-02: rename + chain assignment alias (load = other.fetch) is benign', async (t) => {
   const report = await scenario(t,
     { 'pkg/__init__.py': '', 'pkg/mod.py': PY_MOD_BEFORE, 'other.py': 'def fetch():\n    return 1', 'consumer.py': PY_CONS },
-    { 'pkg/__init__.py': '', 'pkg/mod.py': 'def renamed():\n    return 1\n\nload = other.fetch', 'other.py': 'def fetch():\n    return 1', 'consumer.py': PY_CONS });
-  assert.equal(breaking(report), 0, 'top-level assignment target===oldName is a compat alias regardless of value chain');
+    { 'pkg/__init__.py': '', 'pkg/mod.py': 'import other\n\ndef renamed():\n    return 1\n\nload = other.fetch', 'other.py': 'def fetch():\n    return 1', 'consumer.py': PY_CONS });
+  assert.equal(breaking(report), 0, 'valid chain alias: other is imported and other.fetch survives (O-ST-01 validates the RHS resolves)');
 });
 
 test('M-ST-02: genuine unmigrated from-of-module rename (no alias) is HIGH', async (t) => {
