@@ -31,10 +31,9 @@ import {
 } from '../src/config-editor.mjs';
 
 const CLI_PATH = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
-const BUNDLED_PY = '/Users/monojitgoswami/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/bin/python3';
 
 const PYTHON = (() => {
-  for (const cand of [BUNDLED_PY, 'python3', 'python']) {
+  for (const cand of ['python3', 'python']) {
     const probe = spawnSync(cand, ['-c', 'import tomllib'], { encoding: 'utf8' });
     if (probe.status === 0) return cand;
   }
