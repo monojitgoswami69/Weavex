@@ -40,7 +40,7 @@ export default function DocsOverviewPage() {
         <li>Lists statically linked tests and runnable commands without executing your test suite automatically.</li>
         <li>Optionally blocks critical or high breaking findings through strict Git pre-commit and pre-push hooks.</li>
         <li>Stores and diffs repository graph snapshots across Git history.</li>
-        <li>Answers graph questions via local search by default, or sends explicit queries to an OpenAI-compatible endpoint you configure.</li>
+        <li>Answers graph questions via local search and deterministic impact analysis — no external AI endpoint.</li>
       </ul>
 
       <h2>What Weavex avoids</h2>

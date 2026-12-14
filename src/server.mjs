@@ -821,7 +821,10 @@ export async function startServer({
           connection: 'keep-alive',
           'x-accel-buffering': 'no',
         });
-        const cleanReport = lastChangeReport ? (({ _worktreeKey, _headRev, ...r }) => r)(lastChangeReport) : null;
+        // C-SEC-02: the connected payload must be sanitized like every other report
+        // egress (broadcasts, /api/changes, /api/tests). Contract diffs can carry raw
+        // RHS source text (e.g. a secret literal) that bypasses store save/load redaction.
+        const cleanReport = lastChangeReport ? sanitizeValue((({ _worktreeKey, _headRev, ...r }) => r)(lastChangeReport)) : null;
         res.write(`event: connected\ndata: ${JSON.stringify({ root: absRoot, version: graphVersion, sync: syncStatus, reportVersion: changeReportVersion, changeReport: cleanReport })}\n\n`);
         clients.add(res);
         res.once('close', () => clients.delete(res));

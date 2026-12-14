@@ -65,33 +65,6 @@ const KEYWORDS_BEFORE_REGEX = new Set([
 ]);
 
 /**
- * Decide whether the last significant token emitted to `out` can END an
- * expression. If it can, a following '/' is division; otherwise it starts a
- * regex literal. Comments/whitespace do not count as significant tokens.
- * Heuristic per the JS lexer: identifiers/numbers/')'/']'/string/regex ends are
- * expression ends; operators, '(', ',', '=', '{', '}', and keywords like
- * `return` are not. Biasing ambiguous cases toward "regex" is safe: a regex is
- * emitted verbatim (content preserved), whereas a misread comment would DROP
- * code and could hide a real breaking change (H2).
- */
-function prevEndsExpression(out) {
-  let j = out.length - 1;
-  while (j >= 0 && /\s/.test(out[j])) j--;
-  if (j < 0) return false; // start of input -> regex
-  const c = out[j];
-  if (c === ')' || c === ']') return true;
-  if (c === '"' || c === "'" || c === '`') return true; // string literal end
-  if (c === '/') return true; // a regex literal emitted verbatim ends in '/'
-  if (/[A-Za-z0-9_$]/.test(c)) {
-    let k = j;
-    while (k >= 0 && /[A-Za-z0-9_$]/.test(out[k])) k--;
-    const word = out.slice(k + 1, j + 1);
-    return !KEYWORDS_BEFORE_REGEX.has(word);
-  }
-  return false; // operators / punctuators that cannot end an expression -> regex
-}
-
-/**
  * Scan a regex literal starting at `start` (the opening '/'). Returns the index
  * just past its closing '/' and flags, or -1 if it is not a well-formed literal
  * (e.g. a raw newline before the close). Character classes `[...]` are tracked
@@ -120,44 +93,68 @@ function scanRegexLiteral(text, start) {
 }
 
 /**
- * Strip JS/TS comments WITHOUT touching string literals (GG-07): `//` inside quotes is part
- * of the string (e.g. a URL) and must survive normalization so real value changes are not
- * suppressed as formatting-only. String contents are preserved verbatim.
+ * Strip JS/TS comments WITHOUT touching string literals (GG-07) or regex literals
+ * (H2 / C-H2-01). A '/' may open a line comment ('//'), a block comment ('/*'), a
+ * regex literal, or be division. '//' and '/*' are ALWAYS comments (a regex can
+ * never open with either), but a '/*' or '//' INSIDE a regex character class
+ * (e.g. /[/*]/ or /\/\//) must NOT be treated as a comment. We track lexer-ish
+ * state to classify each opening '/' correctly and scan a regex as a whole unit.
+ * A regex in statement position after a control-flow ')' (if/while/for/switch/
+ * catch) or after a division operator is still a regex, not division; a newline
+ * after a value ends a statement (ASI bias toward regex). Every ambiguous case
+ * preserves the source verbatim, so a real breaking change can never be
+ * normalized away into a false "formatting-only" (the unsafe direction).
  */
 function stripJsComments(text) {
   let out = '';
   let i = 0;
   const n = text.length;
+  const CONTROL_KW = new Set(['if', 'while', 'for', 'switch', 'catch', 'with']);
+  const parenStack = [];      // each entry: true if the '(' followed a control keyword
+  let pendingControl = false; // the next '(' opens a control-flow condition
+  // lastKind: 'value' ends an expression ('/' is division); 'start'/'operator'/
+  // 'controlClose'/'regexKw' do not ('/' starts a regex).
+  let lastKind = 'start';
   while (i < n) {
     const ch = text[i];
     if (ch === '/' && text[i + 1] === '/') {
-      while (i < n && text[i] !== '\n') i++;
+      while (i < n && text[i] !== '\n') i++; // line comment (never a regex opening)
     } else if (ch === '/' && text[i + 1] === '*') {
       i += 2;
       while (i < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
       i = Math.min(n, i + 2);
-      out += ' ';
-    } else if (ch === '/' && !prevEndsExpression(out)) {
-      // Regex literal (H2): scan the WHOLE literal as a unit so a '/' or '/*'
-      // inside it (e.g. /[/*]/ or /\/\//) cannot open a spurious comment that
-      // swallows the rest of the file and hides real breaking changes. Real
-      // comments are still caught by the two branches above, and strings below.
+      out += ' '; // block comment (never a regex opening)
+    } else if (ch === '/' && lastKind !== 'value') {
+      // Regex literal: scan the WHOLE unit so an inner '/' or '/*' cannot open a
+      // spurious comment that swallows code and hides a breaking change.
       const end = scanRegexLiteral(text, i);
-      if (end > i) {
-        out += text.slice(i, end);
-        i = end;
-      } else {
-        // Unterminated/misjudged: preserve the '/' as division, never drop code.
-        out += ch;
-        i++;
-      }
+      if (end > i) { out += text.slice(i, end); i = end; lastKind = 'value'; }
+      else { out += ch; i++; lastKind = 'operator'; } // unterminated -> division, keep code
     } else if (ch === '"' || ch === "'" || ch === '`') {
       const end = scanStringLiteral(text, i);
-      out += text.slice(i, end);
-      i = end;
+      out += text.slice(i, end); i = end; lastKind = 'value';
+    } else if (/[A-Za-z0-9_$]/.test(ch)) {
+      let k = i;
+      while (k < n && /[A-Za-z0-9_$]/.test(text[k])) k++;
+      const word = text.slice(i, k);
+      out += word; i = k;
+      if (CONTROL_KW.has(word)) { pendingControl = true; lastKind = 'value'; }
+      else if (KEYWORDS_BEFORE_REGEX.has(word)) { lastKind = 'regexKw'; }
+      else { lastKind = 'value'; }
+    } else if (ch === '(') {
+      parenStack.push(pendingControl); pendingControl = false;
+      out += ch; i++; lastKind = 'operator';
+    } else if (ch === ')') {
+      const control = parenStack.pop() || false;
+      out += ch; i++; lastKind = control ? 'controlClose' : 'value';
+    } else if (ch === ']') {
+      out += ch; i++; lastKind = 'value';
+    } else if (ch === '/') {
+      out += ch; i++; lastKind = 'operator'; // division (lastKind === 'value' here)
     } else {
-      out += ch;
-      i++;
+      out += ch; i++;
+      if (ch === '\n') { if (lastKind === 'value') lastKind = 'operator'; } // ASI statement boundary
+      else if (!/\s/.test(ch)) lastKind = 'operator';
     }
   }
   return out;

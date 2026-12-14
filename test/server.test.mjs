@@ -137,3 +137,50 @@ test('SEC-01: server rejects non-loopback Host/Origin (DNS-rebinding defense)', 
   assert.equal((await req({ Host: `127.0.0.1:${port}`, Origin: 'http://weavex-attack.example' })).status, 403, 'cross-origin Origin rejected');
   assert.equal((await req({ Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}` })).status, 200, 'same-origin Origin allowed');
 });
+
+test('C-SEC-02: SSE connected payload sanitizes secret literals in the change report', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'weavex-serve-sse-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', a, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-q');
+  git('config', 'user.email', 'sse@example.invalid');
+  git('config', 'user.name', 'SSE');
+  git('config', 'commit.gpgSign', 'false');
+  const SECRET = 'ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345';
+  const route = (body) => `const express = require('express');\nconst app = express();\napp.get('/api/user', (req, res) => {\n  res.json(${body});\n});\n`;
+  const consumer = "export async function loadUser() {\n  const r = await fetch('/api/user');\n  const j = await r.json();\n  return j.token;\n}\n";
+  writeFileSync(join(root, 'api.js'), route(`{ token: "${SECRET}", name: "alice" }`));
+  writeFileSync(join(root, 'consumer.js'), consumer);
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  // Remove the token field -> a breaking contract change whose before.rhs carries the secret.
+  writeFileSync(join(root, 'api.js'), route('{ name: "alice" }'));
+  initStore(root);
+  const store = openStore(root);
+  t.after(() => store.close());
+  await sync(root, store, analyze);
+  const srv = await startServer({ root, store, port: 0, openBrowser: false, enableWatch: false });
+  t.after(() => srv.close());
+  const port = new URL(srv.url).port;
+  // Populate lastChangeReport through the canonical (sanitized) API egress.
+  const changes = await (await fetch(`${srv.url}/api/changes?base=HEAD&target=WORKTREE`)).json();
+  assert.ok(JSON.stringify(changes).includes('[REDACTED]'), 'fixture must exercise secret redaction in the change report');
+  // Read the SSE `connected` event and assert it is sanitized too.
+  const connected = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('SSE connected timeout')), 8000);
+    const r = http.request({ hostname: '127.0.0.1', port, path: '/api/events', method: 'GET', headers: { Accept: 'text/event-stream' } }, (res) => {
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => {
+        buf += c;
+        const m = buf.match(/event: connected\ndata: (.*)\n/);
+        if (m) { clearTimeout(timer); r.destroy(); resolve(JSON.parse(m[1])); }
+      });
+    });
+    r.on('error', (e) => { if (e.code !== 'ECONNRESET') { clearTimeout(timer); reject(e); } });
+    r.end();
+  });
+  const serialized = JSON.stringify(connected.changeReport ?? {});
+  assert.ok(!serialized.includes(SECRET), 'SSE connected must not leak the raw secret literal');
+  assert.ok(serialized.includes('[REDACTED]'), 'SSE connected change report must be redacted like other egress');
+});

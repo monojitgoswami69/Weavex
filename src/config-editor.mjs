@@ -486,20 +486,23 @@ export function computeJsonConfigEdit({
 }
 
 /**
- * Validate basic TOML syntax safely without executing anything.
- * Rejects unclosed quotes, unclosed inline arrays/tables, invalid table headers,
- * lines lacking `=` inside sections, and conflicting `[mcp_servers]` non-table assignments.
+ * Quote-aware TOML line scanner shared by validation and header parsing (C-CFG-01).
+ * Tracks multiline strings and bracket depth across lines, strips trailing `#`
+ * comments outside quotes, and reports per-line syntax errors. `bracketDepth`
+ * in each state is the depth AFTER processing that line.
  */
-export function validateTomlSyntax(rawText) {
+function scanTomlLines(rawText) {
   const text = String(rawText ?? '');
   const lines = text.split(/\r?\n/);
   let inMultiline = null; // `'''` or `"""`
   let bracketDepth = 0;
+  const states = [];
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
     if (inMultiline) {
       if (line.includes(inMultiline)) inMultiline = null;
+      states.push({ idx, clean: '', skipped: true, bracketDepth, error: null });
       continue;
     }
 
@@ -555,64 +558,210 @@ export function validateTomlSyntax(rawText) {
       trimmed += ch;
     }
 
-    if (inSingle || inDouble || bracketDepth < 0) {
-      return { ok: false, error: `Malformed TOML syntax on line ${idx + 1}` };
-    }
-    const clean = trimmed.trim();
+    const error = (inSingle || inDouble || bracketDepth < 0)
+      ? `Malformed TOML syntax on line ${idx + 1}`
+      : null;
+    states.push({ idx, clean: trimmed.trim(), skipped: false, bracketDepth, error });
+  }
+
+  return { states, final: { inMultiline, bracketDepth } };
+}
+
+/**
+ * Validate basic TOML syntax safely without executing anything.
+ * Rejects unclosed quotes, unclosed inline arrays/tables, invalid table headers,
+ * lines lacking `=` inside sections, and conflicting `[mcp_servers]` non-table assignments.
+ */
+export function validateTomlSyntax(rawText) {
+  const { states, final } = scanTomlLines(rawText);
+  for (const st of states) {
+    if (st.skipped) continue;
+    if (st.error) return { ok: false, error: st.error };
+    const clean = st.clean;
     if (!clean) continue;
 
-    if (bracketDepth === 0 && clean.startsWith('[')) {
+    if (st.bracketDepth === 0 && clean.startsWith('[')) {
       const match = /^\[{1,2}\s*[A-Za-z0-9_.-]+(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+'))*\s*\]{1,2}$/.test(clean);
       if (!match) {
-        return { ok: false, error: `Invalid TOML table header on line ${idx + 1}: ${clean}` };
+        return { ok: false, error: `Invalid TOML table header on line ${st.idx + 1}: ${clean}` };
       }
       continue;
     }
 
-    if (bracketDepth > 0) continue;
+    if (st.bracketDepth > 0) continue;
     // Top-level or table key = value assignment (if closing bracket ended earlier on this line)
     if (clean.endsWith(']') || clean.endsWith('}')) {
-      if (clean.includes('=') || /^[A-Za-z0-9_.\-"']+\s*=/.test(clean) || bracketDepth === 0) {
+      if (clean.includes('=') || /^[A-Za-z0-9_.\-"']+\s*=/.test(clean) || st.bracketDepth === 0) {
         // Either closing a multi-line array/inline-table or single-line assignment
         continue;
       }
     }
     if (!/^(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+')\s*(?:\.\s*(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+'))*\s*=\s*.+$/.test(clean)) {
-      return { ok: false, error: `Invalid TOML entry on line ${idx + 1}: ${clean}` };
+      return { ok: false, error: `Invalid TOML entry on line ${st.idx + 1}: ${clean}` };
     }
   }
 
-  if (inMultiline || bracketDepth !== 0) {
+  if (final.inMultiline || final.bracketDepth !== 0) {
     return { ok: false, error: 'Unclosed TOML string or bracket' };
   }
   return { ok: true };
 }
 
-function parseTomlHeaderName(line) {
-  const stripped = line.replace(/#.*$/, '').trim();
-  const match = /^\[{1,2}\s*([^\[\]]+?)\s*\]{1,2}$/.exec(stripped);
-  if (!match) return null;
-  return match[1].replace(/\s+/g, '');
+/**
+ * Unescape a TOML basic-string key segment. Unknown/invalid escapes are kept
+ * verbatim so the header still parses as a section boundary: treating it as a
+ * non-header line would let edits overshoot into unrelated tables (C-CFG-01).
+ */
+function unescapeTomlBasicKey(raw) {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch !== '\\') { out += ch; continue; }
+    const next = raw[i + 1];
+    switch (next) {
+      case 'b': out += '\b'; i++; continue;
+      case 't': out += '\t'; i++; continue;
+      case 'n': out += '\n'; i++; continue;
+      case 'f': out += '\f'; i++; continue;
+      case 'r': out += '\r'; i++; continue;
+      case '"': out += '"'; i++; continue;
+      case '\\': out += '\\'; i++; continue;
+      default: break;
+    }
+    if (next === 'u' || next === 'U') {
+      const len = next === 'u' ? 4 : 8;
+      const hex = raw.slice(i + 2, i + 2 + len);
+      if (hex.length === len && /^[0-9a-fA-F]+$/.test(hex)) {
+        const code = parseInt(hex, 16);
+        if (code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)) {
+          out += String.fromCodePoint(code);
+          i += 1 + len;
+          continue;
+        }
+      }
+    }
+    out += ch + (next ?? '');
+    if (next !== undefined) i++;
+  }
+  return out;
+}
+
+/**
+ * Parse a TOML table header line into canonical (unquoted) key segments.
+ * Quote-aware: `#` inside quoted keys is not a comment, quoted keys may contain
+ * `[`, `]`, or whitespace, and quoted segments are unquoted so that
+ * `[mcp_servers."weavex"]` compares equal to `[mcp_servers.weavex]`.
+ * Returns `{ keys, arrayTable }`, or null when the line is not a table header.
+ */
+function parseTomlHeaderKeys(line) {
+  const { states } = scanTomlLines(line);
+  const st = states[0];
+  if (!st || st.skipped || st.error) return null;
+  const clean = st.clean;
+  const arrayTable = clean.startsWith('[[') && clean.endsWith(']]');
+  if (!arrayTable && !(clean.startsWith('[') && clean.endsWith(']'))) return null;
+  const inner = clean.slice(arrayTable ? 2 : 1, arrayTable ? -2 : -1);
+
+  const keys = [];
+  let i = 0;
+  const n = inner.length;
+  const skipWs = () => { while (i < n && /\s/.test(inner[i])) i++; };
+  for (;;) {
+    skipWs();
+    if (i >= n) return null;
+    const ch = inner[i];
+    let key;
+    if (ch === '"') {
+      let j = i + 1;
+      let raw = '';
+      while (j < n) {
+        const c = inner[j];
+        if (c === '\\' && j + 1 < n) { raw += c + inner[j + 1]; j += 2; continue; }
+        if (c === '"') break;
+        raw += c;
+        j++;
+      }
+      if (j >= n) return null; // unclosed quoted key
+      key = unescapeTomlBasicKey(raw);
+      i = j + 1;
+    } else if (ch === '\'') {
+      const j = inner.indexOf('\'', i + 1);
+      if (j < 0) return null;
+      key = inner.slice(i + 1, j);
+      i = j + 1;
+    } else if (/[A-Za-z0-9_-]/.test(ch)) {
+      let j = i;
+      while (j < n && /[A-Za-z0-9_-]/.test(inner[j])) j++;
+      key = inner.slice(i, j);
+      i = j;
+    } else {
+      return null;
+    }
+    keys.push(key);
+    skipWs();
+    if (i >= n) break;
+    if (inner[i] !== '.') return null;
+    i++;
+  }
+  return keys.length ? { keys, arrayTable } : null;
+}
+
+/**
+ * Return the canonical path of a duplicated/conflicting TOML table declaration,
+ * or null. Repeated `[[array]]` tables are legal; re-declaring a `[table]`
+ * (including via a quoted key that canonicalizes to the same path) is invalid
+ * TOML that validateTomlSyntax alone does not catch (C-CFG-01).
+ */
+function findDuplicateTomlTable(rawText) {
+  const { states } = scanTomlLines(rawText);
+  const seen = new Map(); // canonical path -> 'table' | 'array'
+  for (const st of states) {
+    if (st.skipped || st.error) continue;
+    if (st.bracketDepth !== 0 || !st.clean.startsWith('[')) continue;
+    const header = parseTomlHeaderKeys(st.clean);
+    if (!header) continue;
+    const path = JSON.stringify(header.keys);
+    const kind = header.arrayTable ? 'array' : 'table';
+    const prev = seen.get(path);
+    if (prev !== undefined && (prev === 'table' || kind === 'table')) {
+      return header.keys.join('.');
+    }
+    if (prev === undefined) seen.set(path, kind);
+  }
+  return null;
+}
+
+/**
+ * Header keys at line `i`, honoring multiline values: a table header only exists
+ * at bracket depth 0 outside multiline strings (the validator's own rule), so
+ * continuation lines like `["nested"]` inside a multiline array are not headers.
+ */
+function tomlHeaderAt(states, i) {
+  const st = states[i];
+  if (!st || st.skipped || st.error || st.bracketDepth !== 0 || !st.clean.startsWith('[')) return null;
+  return parseTomlHeaderKeys(st.clean);
 }
 
 /**
  * Inspect whether `[mcp_servers.<serverName>]` exists in Codex `config.toml` and extract its lines.
+ * Header matching is canonical (quoted and bare key segments compare equal), and
+ * quoted headers such as `[projects."/path#frag"]` correctly end the section.
  */
 export function parseTomlMcpSection(rawText, serverName = 'weavex') {
   const syntax = validateTomlSyntax(rawText);
   if (!syntax.ok) return { ok: false, error: syntax.error };
 
   const lines = String(rawText ?? '').split(/\r?\n/);
-  const exactHeader = `mcp_servers.${serverName}`;
+  const { states } = scanTomlLines(rawText);
   let foundStart = -1;
   let foundEnd = -1;
   const captured = [];
 
   let activeMatch = false;
   for (let i = 0; i < lines.length; i++) {
-    const header = parseTomlHeaderName(lines[i]);
+    const header = tomlHeaderAt(states, i);
     if (header) {
-      if (header === exactHeader) {
+      if (header.keys.length === 2 && header.keys[0] === 'mcp_servers' && header.keys[1] === serverName) {
         if (foundStart < 0) foundStart = i;
         activeMatch = true;
       } else if (activeMatch) {
@@ -667,9 +816,11 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
 
   // Check conflicting top-level assignment `mcp_servers = ...` (non-table)
   const lines = text ? text.split(/\r?\n/) : [];
-  let currentHeader = '';
-  for (const l of lines) {
-    const h = parseTomlHeaderName(l);
+  const { states } = scanTomlLines(text);
+  let currentHeader = null;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const h = tomlHeaderAt(states, i);
     if (h) { currentHeader = h; continue; }
     if (!currentHeader && /^\s*mcp_servers\s*=/.test(l)) {
       return { ok: false, error: 'Conflicting non-table "mcp_servers" assignment in TOML' };
@@ -685,12 +836,12 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
     // Remove all occurrences (or primary block) cleanly
     let nextLines = [];
     let inTarget = false;
-    const exactHeader = `mcp_servers.${serverName}`;
-    const subPrefix = `${exactHeader}.`;
-    for (const l of lines) {
-      const h = parseTomlHeaderName(l);
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const h = tomlHeaderAt(states, i);
       if (h) {
-        inTarget = (h === exactHeader || h.startsWith(subPrefix));
+        // Canonical segment match: exact section or any sub-table of it.
+        inTarget = h.keys.length >= 2 && h.keys[0] === 'mcp_servers' && h.keys[1] === serverName;
       }
       if (!inTarget) nextLines.push(l);
     }
@@ -705,6 +856,8 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
     const nextText = trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
     const recheck = validateTomlSyntax(nextText);
     if (!recheck.ok) return { ok: false, error: recheck.error };
+    const dup = findDuplicateTomlTable(nextText);
+    if (dup) return { ok: false, error: `Refused invalid TOML result: duplicate table [${dup}]` };
     return { ok: true, changed: nextText !== text, nextText };
   }
 
@@ -724,6 +877,8 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
   const nextText = `${parts.join('\n\n')}\n`;
   const recheck = validateTomlSyntax(nextText);
   if (!recheck.ok) return { ok: false, error: recheck.error };
+  const dup = findDuplicateTomlTable(nextText);
+  if (dup) return { ok: false, error: `Refused invalid TOML result: duplicate table [${dup}]` };
   return { ok: true, changed: nextText !== text, nextText };
 }
 

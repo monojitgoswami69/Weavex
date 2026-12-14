@@ -339,9 +339,9 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
           {
             id: 'test',
             name: 'weavex test',
-            syn: 'weavex test [directory] [--affected] [--staged] [--json] [--base REV] [--target REV]',
+            syn: 'weavex test [directory] [--staged] [--json] [--base REV] [--target REV]',
             body: (
-              <p>Lists statically linked test files and runnable commands for the selected diff without executing tests. (<code>--affected</code> is accepted in synopsis; every <code>weavex test</code> invocation reports affected tests.)</p>
+              <p>Lists statically linked test files and runnable commands for the selected diff without executing tests. Every <code>weavex test</code> invocation reports affected tests.</p>
             ),
           },
           {
