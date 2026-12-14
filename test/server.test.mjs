@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -51,4 +52,55 @@ test('weavex serve exposes API endpoints, static Explorer HTML, and shuts down c
 
   const html = await (await fetch(`${srv.url}/`)).text();
   assert.match(html, /Weavex/i);
+});
+
+function rawGet(port, path) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path, method: 'GET' }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('CW-20: static serving hardens traversal and tolerates malformed URIs', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'weavex-serve-sec-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q'], { cwd: root });
+  writeFileSync(join(root, 'index.js'), 'function greet(){return "hi";}\n');
+  const base = mkdtempSync(join(tmpdir(), 'weavex-static-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const staticDir = join(base, 'dist');
+  const sibling = join(base, 'dist-secret');
+  mkdirSync(staticDir, { recursive: true });
+  mkdirSync(sibling, { recursive: true });
+  writeFileSync(join(staticDir, 'index.html'), '<html>Weavex</html>');
+  writeFileSync(join(staticDir, 'app.js'), 'console.log(1);');
+  writeFileSync(join(sibling, 'leak.txt'), 'TOP-SECRET');
+
+  initStore(root);
+  const store = openStore(root);
+  t.after(() => store.close());
+  await sync(root, store, analyze);
+  const srv = await startServer({ root, store, port: 0, openBrowser: false, enableWatch: false, staticDir });
+  t.after(() => srv.close());
+  const port = new URL(srv.url).port;
+
+  const ok = await rawGet(port, '/app.js');
+  assert.equal(ok.status, 200);
+  assert.match(ok.body, /console\.log/);
+
+  // A sibling directory sharing the static-dir prefix must not be servable.
+  const leak = await rawGet(port, '/%2e%2e/dist-secret/leak.txt');
+  assert.ok(!leak.body.includes('TOP-SECRET'), 'sibling-prefix traversal must not leak');
+  const leak2 = await rawGet(port, '/../dist-secret/leak.txt');
+  assert.ok(!leak2.body.includes('TOP-SECRET'));
+
+  // Malformed percent-encoding must fall back to the SPA shell, not a 500.
+  const malformed = await rawGet(port, '/%ZZ');
+  assert.ok(malformed.status < 500, `malformed URI should not 500 (got ${malformed.status})`);
 });

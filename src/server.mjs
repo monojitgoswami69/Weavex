@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { extname, join, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHeadReader, watch, treeFiles, headRevision } from './sync.mjs';
@@ -800,9 +800,17 @@ export async function startServer({
       }
 
       if (existsSync(staticDir)) {
-        const cleanReq = pathname === '/' ? '/index.html' : decodeURIComponent(pathname);
+        // CW-20: tolerate malformed percent-encoding (fall back to the SPA shell
+        // instead of throwing) and require a path separator so a sibling directory
+        // whose name merely shares the static-dir prefix cannot be served.
+        let cleanReq;
+        try {
+          cleanReq = pathname === '/' ? '/index.html' : decodeURIComponent(pathname);
+        } catch {
+          cleanReq = '/index.html';
+        }
         const target = resolve(staticDir, '.' + cleanReq);
-        if (target.startsWith(staticDir) && existsSync(target) && statSync(target).isFile()) {
+        if (target.startsWith(staticDir + sep) && existsSync(target) && statSync(target).isFile()) {
           const ext = extname(target).toLowerCase();
           res.writeHead(200, { 'content-type': MIME_TYPES[ext] ?? 'application/octet-stream' });
           res.end(readFileSync(target));
