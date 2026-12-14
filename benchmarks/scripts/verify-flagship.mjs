@@ -95,15 +95,17 @@ try {
   const initialChanges = await page.request.get(`${url}/api/changes`).then((r) => r.json());
   assert.ok((initialHealth.sync?.nodeCount ?? 0) > 5);
   assert.equal(initialChanges.summary.breakingChanges, 0);
-  assert.equal(await page.locator('[aria-label="Live Change Radar"]').count(), 0);
+  assert.equal(await page.locator('[aria-label="Live Impact Analysis"]').count(), 0);
   if (outDir) await page.screenshot({ path: path.join(outDir, '01-baseline.png') });
   stageReport.A_startup = { ok: true, baselineTestsExit: baselineTests.status, nodeCount: initialHealth.sync.nodeCount };
 
   // Stage B — Introduce Breaking Change via actual Enter key
   proc.stdin.write('\n');
   await until('Press Enter to stage backend');
-  const criticalCard = page.locator('[aria-label="Live Change Radar"] .radar-group', { hasText: /CRITICAL/i }).first();
-  await criticalCard.waitFor({ timeout: 10_000 });
+  // Open the Live Impact banner (redesigned UI; formerly the "Live Change Radar" panel).
+  await page.locator('button.live-impact-btn').click();
+  const criticalCard = page.locator('[aria-label="Live Impact Analysis"] .finding-pill.sev-critical').first();
+  await criticalCard.waitFor({ timeout: 15_000 });
 
   const breakingChangesApi = await page.request.get(`${url}/api/changes`).then((r) => r.json());
   assert.equal(breakingChangesApi.summary.breakingChanges, 1);
@@ -122,9 +124,9 @@ try {
   stageReport.B_breaking = { ok: true, breakingTestsExit: breakingTests.status, consumers: consumerFiles };
 
   // Stage C — Impact Visualization & Suggested Tests
-  await page.locator('[aria-label="Live Change Radar"] button', { hasText: /Show suggested tests/i }).click();
-  await page.locator('[aria-label="Live Change Radar"] .radar-tests').waitFor();
-  await criticalCard.getByText('View impact').first().click();
+  await page.locator('[aria-label="Live Impact Analysis"] button.filter-chip', { hasText: /Tests \(/i }).click();
+  await page.locator('[aria-label="Live Impact Analysis"] .live-tests-row').waitFor();
+  await criticalCard.click();
   await wait(450);
   if (outDir) await page.screenshot({ path: path.join(outDir, '03-impact.png') });
   stageReport.C_impact = { ok: true };
@@ -140,7 +142,7 @@ try {
 
   const stagedStrictBefore = runWeavex(demoRoot, 'check', '--staged', '--strict', demoRoot);
   assert.equal(stagedStrictBefore.status, 1, 'check --staged --strict must return exit 1');
-  const stagedTests = JSON.parse(runWeavex(demoRoot, 'test', '--affected', '--staged', '--json', demoRoot).stdout);
+  const stagedTests = JSON.parse(runWeavex(demoRoot, 'test', '--staged', '--json', demoRoot).stdout);
   assert.ok(stagedTests.totalFiles >= 2);
 
   // Genuine rejected commit via strict pre-commit hook!
@@ -154,20 +156,18 @@ try {
   // Stage G — Repair & stage via Enter key -> warning clears without browser reload
   proc.stdin.write('\n');
   await until('Press Enter to exit demo');
-  await page.locator('[aria-label="Live Change Radar"]').waitFor({ state: 'hidden', timeout: 10_000 }).catch(async () => {
-    // Even if panel stays visible with non-breaking changes, CRITICAL group MUST disappear!
-    await criticalCard.waitFor({ state: 'hidden', timeout: 10_000 });
-  });
-  assert.equal(await page.locator('.radar-pill.breaking').count(), 0);
+  // The banner may stay open, but the CRITICAL finding pill MUST disappear after repair.
+  await criticalCard.waitFor({ state: 'hidden', timeout: 15_000 });
+  assert.equal(await page.locator('[aria-label="Live Impact Analysis"] .finding-pill.sev-critical').count(), 0);
 
   const worktreeAfter = runWeavex(demoRoot, 'check', '--strict', demoRoot);
   const stagedAfter = runWeavex(demoRoot, 'check', '--staged', '--strict', demoRoot);
   assert.equal(worktreeAfter.status, 0, `expected worktree check exit 0:\n${worktreeAfter.stdout}`);
   assert.equal(stagedAfter.status, 0, `expected staged check exit 0:\n${stagedAfter.stdout}`);
 
-  const repairedAsk = runWeavex(demoRoot, 'ask', 'Is the username incompatibility resolved?');
-  assert.equal(repairedAsk.status, 0);
-  assert.match(repairedAsk.stdout, /Detected 0 breaking change\(s\)/i);
+  // The former `ask` AI command was removed; verify repair via the deterministic check report.
+  const repairedCheck = JSON.parse(runWeavex(demoRoot, 'check', '--json', demoRoot).stdout);
+  assert.equal(repairedCheck.summary.breakingChanges, 0, 'repaired worktree must report 0 breaking changes');
 
   const repairedTests = spawnSync(process.execPath, ['--test', 'tests/profile.test.mjs', 'tests/users.test.mjs'], {
     cwd: demoRoot, env, encoding: 'utf8',
@@ -202,9 +202,10 @@ try {
   await page.locator('button[aria-label="Time Machine"]').click();
   await page.locator('[aria-label="Weavex Time Machine"]').waitFor();
   await page.locator('[title="Previous revision"]').click();
-  await page.getByText('Return to Live').first().waitFor();
+  // "Return to Live" is now the timeline's X icon button (aria-label "Close timeline").
+  await page.locator('[aria-label="Weavex Time Machine"] button[aria-label="Close timeline"]').waitFor();
   if (outDir) await page.screenshot({ path: path.join(outDir, '06-time-machine.png') });
-  await page.getByText('Return to Live').first().click();
+  await page.locator('[aria-label="Weavex Time Machine"] button[aria-label="Close timeline"]').click();
   await wait(450);
   if (outDir) await page.screenshot({ path: path.join(outDir, '07-live.png') });
 

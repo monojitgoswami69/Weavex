@@ -169,8 +169,26 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
   - Checkpoint 17 (`ebadb02`) = CW-20 static-file traversal hardening + malformed-URI tolerance; security review (no egress, loopback, MCP root-contained+hash-verified, redaction preserved).
   - Implementation workers (disjoint write scopes, lead integrates/commits): impl-mcp (MCP-01..05,07..19 + CW-04,05 + Relio coexistence), impl-guard (GG-01,02,03,05..10 + Relio hook detection), impl-frameworks (FW-01..15 + GG-04 + AN-04), impl-store (ST-01..15 + MCP-06 + CW-08).
   - Lead lane (done): CLI output contract (CW-03, MCP-20, CW-07), identity/docs/packaging (CW-02,09,13,14,15,16), AN-08, security (CW-20), integration, packaging verification.
-- Cycle B (fresh read-only review): 3 reviewers running (analyzer, store/sync, surface/security) hunting NEW critical/high defects; results pending.
+- Cycle B (fresh read-only review, 3 reviewers): COMPLETE — 8 NEW high-severity defects (no new critical).
+  - SEC-01 (surface, HIGH): server accepted arbitrary Host/Origin → DNS-rebinding exfiltration of private graph/commit metadata. FIXED checkpoint 19 (`d4827ae`): loopback Host allowlist + Origin validation, 403 on mismatch; regression test.
+  - F1–F5 (analyzer, HIGH): Python flat import-dict scope overwrite; CJS object-literal function exports dropped; Python class-name cross-scope collision; structural CJS/ESM export-surface gaps; requests.request/session.request tracing hole. impl-b-analyzer fixing.
+  - H1–H2 (store, HIGH): data-page corruption (intact page 1) unrecoverable dead-end; comment-stripper not regex-literal-aware → strict guard passes breaking changes. impl-b-store fixing.
+  - Surface reviewer CONFIRMED clean: CW-20 traversal (22-path battery), CLI exit codes/flags, MCP protocol/arg validation, git argument injection blocked, config integrity, no XSS. Medium notes (not findings): ST-15 baseText wiring deferral; MCP -32602 vs isError (spec SHOULD-level).
+- Cycle B corrections: SEC-01 committed (cp19 `d4827ae`); F1–F5 + H1–H2 + package-precedence committed (cp20 `136c83f`); lead-verified FULL SUITE 350/350; flagship re-verified (all stages A–J).
 - Cycles C–E: pending (run until two consecutive cycles find no new critical/high).
+
+### Cycle B findings (fresh review; distinct from the 87 cycle-A IDs)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| F1 | high | python.mjs:664-665,699,1036-1052 | flat per-file import dict; function-scoped import overwrites module binding → fabricated cross-file call (auto/full) | scope-aware import bindings (mirror structural importBindingFor) | verified (checkpoint 20) |
+| F2 | high | structural-js.mjs:344-356; typescript.mjs:377-397 | CJS object-literal function/arrow exports record no surface → consumer calls dropped (all modes) | extract inline function values in export object literals | verified (checkpoint 20) |
+| F3 | high | structural-python.mjs:1496; python.mjs:524,1046 | classMethods keyed by bare class name → self.g() resolves into unrelated same-named class scope | key methods by qualified scope path | verified (checkpoint 20) |
+| F4 | high | structural-js.mjs:341,363,371,656-676,1102-1108 | structural CJS/ESM export-surface resolution gaps (exports.foo, module.exports=fn, default import, export*as ns) | mirror working destructured-require fallback; import-kind member calls | verified (checkpoint 20) |
+| F5 | high | structural-python.mjs:4-11; http-trace.mjs:2298-2317 | generic requests.request/session.request(method,url) invisible to http-trace | record 'request' metaCall; handle method-first arg order | verified (checkpoint 20) |
+| H1 | high | store.mjs:98-119,147-160,267-276,177-233,55-58 | data-page corruption with intact page 1 opens clean; load/save throw raw ERR_SQLITE_ERROR; recoverStore says healthy | guardData wraps all data paths; recoverStore probes via PRAGMA quick_check | verified (checkpoint 20) |
+| H2 | high | change-intelligence.mjs:65-102,308-310,426 | stripJsComments not regex-literal-aware; /[/*]/ opens spurious block comment → formattingOnly hides breaking change | regex-literal-aware stripping (preserve GG-07 string-awareness) | verified (checkpoint 20) |
+| SEC-01 | high | server.mjs:465-467 | no Host/Origin validation → DNS-rebinding reads private graph/commit metadata | loopback Host allowlist + Origin validation; 403 on mismatch | verified (checkpoint 19) |
 
 ## Independent perf verification (lead, isolated WeCertify clone; original untouched)
 
@@ -184,7 +202,15 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 | Warm search | — | 0.10 ms | substring over node names |
 | Warm graph load (direct store.load, uncached) | — | 54.7 ms | server ST-02 stamp cache avoids re-parse per request |
 
+Cross-language check — siksha-saathi clone (Python; 378 tracked / 278 analyzed files): 2432 nodes / 6331 edges; cold sync (auto) 2594 ms; warm graph load 54.4 ms; node 0.09 ms; search 0.08 ms. Consistent with WeCertify.
+
 Packaging: `npm run verify:package` pass — tarball 691.7 kB packed / 2.1 MB unpacked / 62 files, version 1.0.0-dev.0; isolated install + serve + impact (2 results) OK.
+
+## Explorer browser verification (headless Playwright, real WeCertify clone)
+
+`benchmark-browser.mjs` (WEAVEX_SKIP_SYNTH=1, WEAVEX_RENDER_REPOS=<clone>): 2373 nodes / 8232 edges; canvas 138 ms; overview ready 325 ms (architecture LOD, 25 nodes/75 edges); full detail 118 ms with fullDetailMatch=true (all 2373 nodes render); search 45 ms; pan/zoom median 16.7 ms (60 fps, 0 frames >33 ms); heap 11 MB; **0 console/page errors**. Screenshots: wecertify-overview/subsystems/modules/selected/light. Confirms CW-10/CW-17 render correctly in a real browser. (Synthetic 5000-node screenshots also captured; the 50000-node SwiftShader pass was stopped as too slow — not a defect.)
+
+Flagship `verify-flagship.mjs`: the script was STALE relative to the redesigned Explorer UI ("Live Change Radar" panel → "Live Impact Analysis" banner; "Return to Live" → timeline X button), the dropped `--affected` flag (CW-07), and the removed `ask` AI command. Updated selectors/commands to the current product while preserving all substantive assertions. RE-VERIFIED PASS (all stages A–J): baseline 47 nodes; breaking change detected with consumers AccountSettings/ProfilePage/UserCard; suggested tests fail; strict guard rejects the breaking commit; repair clears it (worktree/staged exit 0); repaired commit advances HEAD; Time Machine 0 browser errors; clean exit. Screenshots 01–07 captured.
 
 ## Verified-working (do not re-audit)
 
