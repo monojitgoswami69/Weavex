@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -163,4 +163,18 @@ test('GG-09 control: strict pre-push passes when baseline present and no breakin
   assert.equal(res.status, 0, `${res.stdout} ${res.stderr}`);
   const j = JSON.parse(res.stdout);
   assert.equal(j.incomplete, false);
+});
+
+// ST-08: a corrupt local store must not dead-end the CLI. It is quarantined
+// (recoverStore) and the user is guided to rebuild; exit 1, clear stderr.
+test('ST-08: CLI quarantines a corrupt store and guides recovery (exit 1)', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const db = join(root, '.weavex', 'project.weavex');
+  writeFileSync(db, 'this is not a sqlite database');
+  const res = spawnCli(root, 'status', root);
+  assert.equal(res.status, 1, `expected exit 1 on corrupt store: ${res.stdout} ${res.stderr}`);
+  assert.match(res.stderr, /corrupt/i);
+  assert.match(res.stderr, /weavex init/);
+  assert.ok(readdirSync(join(root, '.weavex')).some((f) => f.includes('.corrupt-')), 'corrupt DB should be quarantined');
 });

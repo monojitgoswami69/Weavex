@@ -469,6 +469,22 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
           tracker.nodeCount = preview?.nodes?.length ?? 0;
           tracker.edgeCount = preview?.edges?.length ?? 0;
         }, { forceRefresh: Boolean(args.force), analysisMode: effectiveMode });
+        // sync() returns null when its conflict budget is exhausted with nothing ever
+        // committed (ST-01). Never publish a phantom "completed" empty graph in that case.
+        if (!graph) {
+          tracker.status = 'failed';
+          tracker.phase = 'conflict';
+          tracker.error = 'Analysis could not be committed: sync conflict budget exhausted under continuous edits and no prior snapshot exists.';
+          tracker.completedAt = new Date().toISOString();
+          return {
+            repository: absRoot,
+            initialized: true,
+            graphAvailable: false,
+            analysisState: 'failed',
+            error: tracker.error,
+            nextStep: 'Retry analyze_repository once concurrent edits settle (optionally force:true).',
+          };
+        }
         tracker.status = 'completed';
         tracker.phase = graph?.phase ?? 'complete';
         tracker.mode = graph?.analysis?.mode ?? effectiveMode;

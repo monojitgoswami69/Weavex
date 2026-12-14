@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { initStore, openStore, databasePath } from './store.mjs';
+import { initStore, openStore, databasePath, recoverStore } from './store.mjs';
 import { analyze } from './analyze.mjs';
 import { detectRuntimeCapabilities, resolveAnalysisMode } from './analysis-mode.mjs';
 import { history, sync, watch } from './sync.mjs';
@@ -433,8 +433,13 @@ try {
     store = openStore(root);
     const graph = await sync(root, store, analyzeWorkingTree());
     const elapsed = formatElapsed(performance.now() - startedAt);
-    const fileCount = Object.keys(graph.files ?? {}).length;
-    fmt.print(`${fmt.ok(fmt.sym.ok)} Indexed ${formatCount(graph.nodes.length)} nodes and ${formatCount(graph.edges.length)} edges in ${root} ${fmt.dim(`(${formatCount(fileCount)} file${fileCount === 1 ? '' : 's'} ${fmt.sym.dot} ${elapsed})`)}`);
+    if (!graph) {
+      fmt.print(`${fmt.warn(`${fmt.sym.warn} Sync did not commit a snapshot`)} ${fmt.dim(`— concurrent edits kept the worktree unsettled and no prior snapshot exists (${elapsed}). Re-run ${fmt.cmd('weavex sync')} once edits settle.`)}`);
+      process.exitCode = 1;
+    } else {
+      const fileCount = Object.keys(graph.files ?? {}).length;
+      fmt.print(`${fmt.ok(fmt.sym.ok)} Indexed ${formatCount(graph.nodes.length)} nodes and ${formatCount(graph.edges.length)} edges in ${root} ${fmt.dim(`(${formatCount(fileCount)} file${fileCount === 1 ? '' : 's'} ${fmt.sym.dot} ${elapsed})`)}`);
+    }
   } else if (command === 'history') {
     const limit = historyLimit === undefined ? 20 : Number(historyLimit);
     if (!Number.isInteger(limit) || limit < 0) throw new Error('history limit must be a non-negative integer');
@@ -826,8 +831,16 @@ try {
     if (command) process.exitCode = 1;
   }
 } catch (error) {
-  fmtErr.print(`${fmtErr.failBold(`${fmtErr.sym.fail} weavex:`)} ${error.message}`);
-  process.exitCode = command === 'check' ? 2 : 1;
+  if (error?.code === 'WEAVEX_STORE_CORRUPT') {
+    let recovery = null;
+    try { recovery = recoverStore(root); } catch { /* quarantine is best-effort */ }
+    const where = recovery?.backupPath ? ` quarantined to ${recovery.backupPath}` : '';
+    fmtErr.print(`${fmtErr.failBold(`${fmtErr.sym.fail} weavex:`)} local store was corrupt${where}; re-initialized empty. Run ${fmtErr.cmd('weavex init')} to rebuild the graph.`);
+    process.exitCode = 1;
+  } else {
+    fmtErr.print(`${fmtErr.failBold(`${fmtErr.sym.fail} weavex:`)} ${error.message}`);
+    process.exitCode = command === 'check' ? 2 : 1;
+  }
 } finally {
   store?.close();
 }
