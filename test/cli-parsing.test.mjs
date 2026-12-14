@@ -178,3 +178,41 @@ test('ST-08: CLI quarantines a corrupt store and guides recovery (exit 1)', (t) 
   assert.match(res.stderr, /weavex init/);
   assert.ok(readdirSync(join(root, '.weavex')).some((f) => f.includes('.corrupt-')), 'corrupt DB should be quarantined');
 });
+
+// CW-03: unknown options must be rejected, not silently ignored.
+test('CW-03: unknown long option is rejected', (t) => {
+  const root = makeRepo(t);
+  const res = spawnCli(root, 'status', root, '--verbos');
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /Unknown option "--verbos"/);
+});
+
+test('CW-03: unknown option in equals-form is rejected', (t) => {
+  const root = makeRepo(t);
+  const res = spawnCli(root, 'init', root, '--analysi=structural');
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /Unknown option "--analysi"/);
+});
+
+test('CW-03 control: known options still accepted', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const res = spawnCli(root, 'status', root, '--verbose');
+  assert.equal(res.status, 0, res.stderr);
+});
+
+// CW-07: the documented no-op --affected is dropped (test already lists affected tests).
+test('CW-07: dropped no-op --affected is now rejected', (t) => {
+  const root = makeRepo(t);
+  spawnCli(root, 'init', root);
+  const res = spawnCli(root, 'test', root, '--affected');
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /Unknown option "--affected"/);
+});
+
+test('--version prints the package version and exits 0', (t) => {
+  const root = makeRepo(t);
+  const res = spawnCli(root, '--version');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout.trim(), /^\d+\.\d+\.\d+/);
+});

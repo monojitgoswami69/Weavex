@@ -58,7 +58,9 @@ const root = resolve(
     : command === 'mcp'
       ? (positional[0] === 'skills'
           ? (skillActions.has(positional[1]) ? positional[2] : positional[1])
-          : (mcpActions.has(positional[0]) ? positional[1] : positional[0]))
+          : positional[0] === 'serve'
+            ? positional[1]
+            : (mcpActions.has(positional[0]) ? positional[1] : positional[0]))
       : command === 'diff'
         ? positional[2]
         : command === 'impact'
@@ -174,12 +176,12 @@ ${fmt.bold('Inspect & Verify')}
   ${c('weavex impact <symbol>')} [--revision SHA] [--depth N] [--edges a,b] [--tests] [--scope all|production] [--json]
   ${c('weavex check [directory]')} [--staged] [--incoming] [--pre-push] [--explain] [--json] [--strict] [--base REV] [--target REV] [--analysis auto|structural|full]
   ${c('weavex guard <install|status|uninstall> [directory]')} [--strict] [--pre-push] [--json]
-  ${c('weavex test [directory]')} [--affected] [--staged] [--json] [--base REV] [--target REV]
+  ${c('weavex test [directory]')} [--staged] [--json] [--base REV] [--target REV]
   ${c('weavex diff <revA> <revB> [directory]')} [--explain] [--json]
 
 ${fmt.bold('Explorer & MCP')}
   ${c('weavex serve [directory]')} [--port N] [--no-open] [--analysis auto|structural|full]
-  ${c('weavex mcp [directory]')}
+  ${c('weavex mcp [serve] [directory]')}
   ${c('weavex mcp list [directory]')} [--json]
   ${c('weavex mcp install [directory]')} [--agent <name>] [--scope global|project] [--skills yes|no] [--dry-run] [--yes] [--json]
   ${c('weavex mcp remove [directory]')} [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--json]
@@ -212,8 +214,30 @@ try {
   if (removedFlag) {
     throw new Error(`Unknown option "${removedFlag}". Background AI enrichment was removed; Weavex builds a deterministic local graph.`);
   }
+  // CW-03: reject unknown options instead of silently ignoring them. A typo such
+  // as --verbos or --jsn would otherwise change behavior with no warning. The
+  // documented no-op --affected (CW-07) is intentionally absent: `weavex test`
+  // already lists affected tests, so the flag is dropped rather than ignored.
+  const KNOWN_FLAGS = new Set([
+    '--analysis', '--base', '--depth', '--edges', '--explain', '--help', '--incoming',
+    '--json', '--no-open', '--port', '--pre-push', '--scope', '--staged', '--strict',
+    '--target', '--tests', '--verbose', '--revision', '--agent', '--agent-name',
+    '--client', '--dry-run', '--generic', '--no-skills', '--skills', '--yes',
+  ]);
+  const KNOWN_SHORT = new Set(['-h', '-v', '-y']);
+  for (const token of args) {
+    if (token.startsWith('--')) {
+      const name = token.split('=')[0];
+      if (!KNOWN_FLAGS.has(name)) throw new Error(`Unknown option "${name}". Run "weavex help" for usage.`);
+    } else if (/^-[a-zA-Z]$/.test(token) && !KNOWN_SHORT.has(token)) {
+      throw new Error(`Unknown option "${token}". Run "weavex help" for usage.`);
+    }
+  }
   if (!command || command === '--help' || command === '-h' || command === 'help') {
     usage();
+  } else if (command === '--version' || command === '-V') {
+    const { readFileSync } = await import('node:fs');
+    console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
   } else if (command === 'init') {
     const startedAt = performance.now();
     initStore(root);
@@ -792,6 +816,9 @@ try {
   } else if (command === 'mcp') {
     if (args.includes('--help') || args.includes('-h')) {
       usage();
+    } else if (positional[0] === 'serve') {
+      const { startMcpServer } = await import('./mcp.mjs');
+      await startMcpServer(root);
     } else if (mcpActions.has(positional[0])) {
       const { runMcpCommand } = await import('./integrations-cli.mjs');
       await runMcpCommand({ subcommand: positional[0], skillSubcommand: mcpSkillSub, args, root, fmt });

@@ -48,7 +48,7 @@ It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, Mongo
    ```sh
    weavex check --explain
    weavex impact <symbol>
-   weavex test --affected
+   weavex test
    ```
 6. **Optionally install Git guards**:
    ```sh
@@ -65,7 +65,7 @@ It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, Mongo
 
 ```text
 weavex init [directory] [--analysis auto|structural|full]
-weavex status [directory]
+weavex status [directory] [--verbose] [--json]
 weavex doctor [directory]
 weavex sync [directory] [--analysis auto|structural|full]
 weavex watch [directory] [--analysis auto|structural|full]
@@ -73,10 +73,10 @@ weavex history [limit] [directory]
 weavex impact <symbol> [--revision SHA] [--depth N] [--edges a,b] [--scope production|all] [--tests] [--json]
 weavex check [directory] [--staged] [--incoming] [--pre-push] [--explain] [--json] [--strict] [--base REV] [--target REV] [--analysis auto|structural|full]
 weavex guard <install|status|uninstall> [directory] [--strict] [--pre-push] [--json]
-weavex test [directory] [--affected] [--staged] [--json] [--base REV] [--target REV]
+weavex test [directory] [--staged] [--json] [--base REV] [--target REV]
 weavex diff <revA> <revB> [directory] [--explain] [--json]
 weavex serve [directory] [--port N] [--no-open] [--analysis auto|structural|full]
-weavex mcp [directory]
+weavex mcp [serve] [directory]
 weavex mcp list [directory] [--json]
 weavex mcp install [directory] [--agent <name>] [--scope global|project] [--skills yes|no] [--dry-run] [--yes] [--json]
 weavex mcp remove [directory] [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--json]
@@ -128,7 +128,7 @@ weavex check --pre-push            # Inspect committed ref ranges from Git pre-p
 weavex check --explain             # Print detailed consumer locations and remediations
 weavex check --json                # Emit versioned v1 change report JSON
 weavex diff HEAD~1 HEAD --explain  # Compare two Git revisions
-weavex test --affected --staged    # List statically affected test files & runnable commands
+weavex test --staged               # List statically affected test files & runnable commands
 weavex guard install               # Install advisory wrapper (preserves & composes existing shell hooks)
 weavex guard install --strict      # Block commits when CRITICAL/HIGH breaking changes are staged (exit 2 if weavex missing)
 weavex guard status                # Inspect installed hook status

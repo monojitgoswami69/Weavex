@@ -315,3 +315,47 @@ test('MCP-10/12/17: stdio server emits compact JSON, echoes supported protocol, 
     repo.cleanup();
   }
 });
+
+test('MCP-20: `mcp serve [dir]` aliases the MCP server with the correct root (not cwd/serve)', async () => {
+  const repo = makeRepo();
+  try {
+    repo.write('package.json', JSON.stringify({ name: 'serve-alias', type: 'module' }));
+    repo.commit('init');
+    const child = spawn(process.execPath, [CLI_PATH, 'mcp', 'serve', repo.dir], { stdio: ['pipe', 'pipe', 'pipe'] });
+    try {
+      const msgs = [];
+      let buf = '';
+      child.stdout.setEncoding('utf8').on('data', (c) => {
+        buf += c;
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) msgs.push(JSON.parse(line));
+        }
+      });
+      const send = (id, method, params) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      const waitFor = (n, ms = 20000) => new Promise((res, rej) => {
+        const t0 = Date.now();
+        const tick = () => {
+          if (msgs.length >= n) return res();
+          if (Date.now() - t0 > ms) return rej(new Error('timeout waiting for responses'));
+          setTimeout(tick, 20);
+        };
+        tick();
+      });
+      send(1, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'serve-alias', version: '1' } });
+      await waitFor(1);
+      assert.equal(msgs[0].result.serverInfo.name, 'weavex', 'mcp serve routes to the MCP server');
+      send(2, 'tools/call', { name: 'get_weavex_status', arguments: {} });
+      await waitFor(2);
+      const status = JSON.parse(msgs[1].result.content[0].text);
+      assert.equal(status.repository, resolve(repo.dir), 'mcp serve <dir> uses the given directory');
+      child.stdin.end();
+    } finally {
+      child.kill('SIGKILL');
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
