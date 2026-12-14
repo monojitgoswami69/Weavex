@@ -175,7 +175,8 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
   - H1–H2 (store, HIGH): data-page corruption (intact page 1) unrecoverable dead-end; comment-stripper not regex-literal-aware → strict guard passes breaking changes. impl-b-store fixing.
   - Surface reviewer CONFIRMED clean: CW-20 traversal (22-path battery), CLI exit codes/flags, MCP protocol/arg validation, git argument injection blocked, config integrity, no XSS. Medium notes (not findings): ST-15 baseText wiring deferral; MCP -32602 vs isError (spec SHOULD-level).
 - Cycle B corrections: SEC-01 committed (cp19 `d4827ae`); F1–F5 + H1–H2 + package-precedence committed (cp20 `136c83f`); lead-verified FULL SUITE 350/350; flagship re-verified (all stages A–J).
-- Cycles C–E: pending (run until two consecutive cycles find no new critical/high).
+- Cycle C (fresh read-only review, 3 reviewers): COMPLETE — 3 NEW high; analyzer scope CLEAN (differential A/B over 58 Python/JS cases, cycle B regression-free). C-H2-01 (incomplete H2 regex stripper, statement-position), C-SEC-02 (SSE `connected` unsanitized secret leak), C-CFG-01 (Codex TOML quote-aware corruption). All FIXED checkpoint 22 (`bf8b583`); lead-verified FULL SUITE 370/370. Stale landing docs (`--affected`, false OpenAI claim) also corrected.
+- Cycles D–E: pending (run until two consecutive cycles find no new critical/high; B and C each found new high, so the clean streak has not started).
 
 ### Cycle B findings (fresh review; distinct from the 87 cycle-A IDs)
 
@@ -189,6 +190,14 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 | H1 | high | store.mjs:98-119,147-160,267-276,177-233,55-58 | data-page corruption with intact page 1 opens clean; load/save throw raw ERR_SQLITE_ERROR; recoverStore says healthy | guardData wraps all data paths; recoverStore probes via PRAGMA quick_check | verified (checkpoint 20) |
 | H2 | high | change-intelligence.mjs:65-102,308-310,426 | stripJsComments not regex-literal-aware; /[/*]/ opens spurious block comment → formattingOnly hides breaking change | regex-literal-aware stripping (preserve GG-07 string-awareness) | verified (checkpoint 20) |
 | SEC-01 | high | server.mjs:465-467 | no Host/Origin validation → DNS-rebinding reads private graph/commit metadata | loopback Host allowlist + Origin validation; 403 on mismatch | verified (checkpoint 19) |
+
+### Cycle C findings (fresh review)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| C-H2-01 | high | change-intelligence.mjs stripJsComments / prevEndsExpression | regex in statement position after a control-flow ')' or division slash misjudged as division; inner '/*' of its char class hits the comment branch → strict guard passes a breaking change | stateful lexer (control-paren tracking, division-vs-regex, ASI newline bias); ambiguous cases preserve source verbatim | verified (checkpoint 22) |
+| C-SEC-02 | high | server.mjs:824-825 | SSE /api/events 'connected' sent changeReport without sanitizeValue → raw secret literals from contract-diff RHS leak | wrap connected changeReport in sanitizeValue (matches every other egress) | verified (checkpoint 22) |
+| C-CFG-01 | high | config-editor.mjs parseTomlHeaderName:591-596 | not quote-aware; quoted keys with '#'/brackets unparseable → removal deletes unrelated tables, replace swallows/empties, install duplicates invalid TOML | quote-aware canonical key parsing + per-segment matching + duplicate-table recheck | verified (checkpoint 22) |
 
 ## Independent perf verification (lead, isolated WeCertify clone; original untouched)
 
