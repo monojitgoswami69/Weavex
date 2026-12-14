@@ -279,7 +279,14 @@ function extractJsDeclSignatureMap(graph, files) {
   const exportedNamesByFile = new Map();
   const importedNamesByFile = new Map(); // file -> Array<{ local, imported, source, line }>
 
-  for (const [file, nodes] of declsByFile) {
+  // I-DIFF-01: record the export/import surface for EVERY eligible source file, not just files
+  // that produced a declaration node. A file whose only export is `export default <literal>`
+  // yields only a `file:` node, so the old declsByFile gate skipped it — hiding removed literal
+  // default exports and fabricating breaks when a function default became a literal default.
+  const surfaceFiles = new Set(declsByFile.keys());
+  for (const f of Object.keys(files ?? {})) surfaceFiles.add(clean(f));
+  for (const file of surfaceFiles) {
+    const nodes = declsByFile.get(file) ?? [];
     if (file.endsWith('.py')) {
       const pyMeta = graph?._pythonMeta?.[file] ?? graph?._fileFacts?.[file]?.py;
       const fnMap = new Map((pyMeta?.functions ?? []).map((fn) => [fn.id, fn]));

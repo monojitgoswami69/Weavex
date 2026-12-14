@@ -5,6 +5,7 @@ import ts from 'typescript';
 import { Language, Parser } from 'web-tree-sitter';
 import { extractPythonStructural } from './structural-python.mjs';
 import { extractJsStructural } from './structural-js.mjs';
+import { sanitizeFileFacts } from './sanitize.mjs';
 
 const require = createRequire(import.meta.url);
 const WASM_ROOT = path.dirname(require.resolve('tree-sitter-wasms/package.json'));
@@ -199,6 +200,13 @@ export async function structural(files, previous) {
   for (const file of paths) if (facts[file]?.errors) {
     for (const issue of facts[file].errors) diagnostics.push({ file, ...issue });
   }
+
+  // I-SEC-01: redact credentials/tokens inside module specifiers at the
+  // production point so raw secrets never enter the in-memory graph, the
+  // structural preview, or any persistence path. Legitimate specifiers are
+  // byte-identical, so import resolution below is unaffected. In-place and
+  // idempotent, so reused prior facts keep their identity.
+  sanitizeFileFacts(facts);
 
   const nodes = [];
   const edges = [];

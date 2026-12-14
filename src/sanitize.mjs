@@ -128,6 +128,59 @@ export function sanitizeString(value) {
   return out;
 }
 
+/**
+ * Sanitize a module specifier (import / re-export / require / dynamic-import).
+ *
+ * Specifiers are URL-like references, so we strip userinfo exactly like
+ * sanitizeUrl (covering BOTH `user:pass@` and username-only `user@`, which
+ * sanitizeString alone does not redact), then run the value-level secret
+ * redaction so embedded tokens and query-parameter values are masked just as
+ * elsewhere. Legitimate specifiers (relative paths, package names, bare URLs
+ * without secrets) are returned byte-identical. Idempotent.
+ */
+export function sanitizeSpecifier(value) {
+  if (typeof value !== 'string') return value;
+  const withoutUserinfo = value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/i, '$1');
+  return sanitizeString(withoutUserinfo);
+}
+
+/**
+ * Sanitize the structural facts cache (`graph._fileFacts`) IN PLACE.
+ *
+ * Every string value (module specifiers under `imports[].specifier`,
+ * `js.imports[].source`, `js.reexports[].source`, `js.callSites[].source`,
+ * `js.jsxCalls[].source`, and any other nested string) is passed through
+ * sanitizeSpecifier. Keys, object/array shapes, and non-string values are
+ * preserved so the analyzer/resolvers keep consuming the same structure.
+ *
+ * In-place mutation preserves shared references (DAG-safe) and object identity;
+ * a WeakSet of visited objects cuts cycles. sanitizeSpecifier is idempotent, so
+ * repeated calls are stable.
+ */
+export function sanitizeFileFacts(facts) {
+  if (!facts || typeof facts !== 'object') return facts;
+  const seen = new WeakSet();
+  const walk = (obj) => {
+    if (!obj || typeof obj !== 'object' || seen.has(obj)) return;
+    seen.add(obj);
+    if (Array.isArray(obj)) {
+      for (let i = 0; i < obj.length; i++) {
+        const item = obj[i];
+        if (typeof item === 'string') obj[i] = sanitizeSpecifier(item);
+        else walk(item);
+      }
+      return;
+    }
+    for (const key of Object.keys(obj)) {
+      const item = obj[key];
+      if (typeof item === 'string') obj[key] = sanitizeSpecifier(item);
+      else walk(item);
+    }
+  };
+  walk(facts);
+  return facts;
+}
+
 // Structural graph-node metadata fields that share names with OAuth/query secrets.
 // They are preserved ONLY as direct string fields of node-shaped objects (string
 // `id` + string `type`), and still pass through value-level secret redaction.
@@ -239,6 +292,13 @@ export function sanitizeGraph(graph) {
   if (Array.isArray(graph.diagnostics)) {
     graph.diagnostics = graph.diagnostics.map(d =>
       typeof d === 'string' ? sanitizeString(d) : sanitizeValue(d, 'diagnostic'));
+  }
+
+  // I-SEC-01: the structural facts cache carries module specifiers verbatim.
+  // Redact credentials/tokens inside them at BOTH persistence and load so raw
+  // secrets never reach SQLite or a served graph. Structure is preserved.
+  if (graph._fileFacts && typeof graph._fileFacts === 'object') {
+    sanitizeFileFacts(graph._fileFacts);
   }
 
   graph.sanitizedVersion = SANITIZER_VERSION;

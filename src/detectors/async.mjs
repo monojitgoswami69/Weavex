@@ -282,6 +282,52 @@ function sanitizePythonLines(source) {
   return result;
 }
 
+// Scan a balanced-parenthesis argument span starting at the '(' located at column
+// `openCol` of `lines[startLine].code`, across continuation lines, ignoring parens
+// inside string literals. Returns { args, endLine }: `args` is the inner text without
+// the outer parentheses, `endLine` is the index of the line holding the closing ')'.
+// Bounded by a sane safety window so a malformed span never scans the whole file.
+function scanCallArgs(lines, startLine, openCol) {
+  let depth = 0;
+  let quote = null;
+  let started = false;
+  let buf = '';
+  let endLine = startLine;
+  scan:
+  for (let k = startLine; k < Math.min(startLine + 200, lines.length); k++) {
+    const s = k === startLine ? lines[k].code.slice(openCol) : lines[k].code;
+    for (let c = 0; c < s.length; c++) {
+      const ch = s[c];
+      if (quote) {
+        buf += ch;
+        if (ch === '\\' && c + 1 < s.length) { buf += s[c + 1]; c++; }
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue; }
+      if (ch === '(') { depth++; started = true; buf += ch; continue; }
+      if (ch === ')') {
+        depth--; buf += ch;
+        if (started && depth === 0) { endLine = k; break scan; }
+        continue;
+      }
+      buf += ch;
+    }
+    endLine = k;
+  }
+  const args = started && buf.startsWith('(') && buf.endsWith(')') ? buf.slice(1, -1) : '';
+  return { args, endLine };
+}
+
+// Skip a stacked decorator line (possibly a multiline span) and return the index of
+// the line just past it, so a def-search can locate the decorated function.
+function skipDecoratorLine(lines, j) {
+  const hM = lines[j].code.match(/^\s*@[A-Za-z_][\w.]*/);
+  const headLen = hM ? hM[0].length : 1;
+  const oi = lines[j].code.slice(headLen).indexOf('(');
+  return oi !== -1 ? scanCallArgs(lines, j, headLen + oi).endLine + 1 : j + 1;
+}
+
 function getOrCreateSummary() {
   return {
     events: 0,
@@ -1344,72 +1390,52 @@ export function detectAsync(files, graph, builder, options = {}) {
           let decArgs = '';
           let endLine = i;
           if (openIdx !== -1) {
-            let depth = 0;
-            let quote = null;
-            let started = false;
-            let buf = '';
-            scan:
-            for (let k = i; k < Math.min(i + 40, lines.length); k++) {
-              const s = k === i ? afterHead.slice(openIdx) : lines[k].code;
-              for (let c = 0; c < s.length; c++) {
-                const ch = s[c];
-                if (quote) {
-                  buf += ch;
-                  if (ch === '\\' && c + 1 < s.length) { buf += s[c + 1]; c++; }
-                  else if (ch === quote) quote = null;
-                  continue;
-                }
-                if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue; }
-                if (ch === '(') { depth++; started = true; buf += ch; continue; }
-                if (ch === ')') {
-                  depth--; buf += ch;
-                  if (started && depth === 0) { endLine = k; break scan; }
-                  continue;
-                }
-                buf += ch;
-              }
-              endLine = k;
-            }
-            if (started && buf.startsWith('(') && buf.endsWith(')')) decArgs = buf.slice(1, -1);
+            ({ args: decArgs, endLine } = scanCallArgs(lines, i, headMatch[0].length + openIdx));
           }
           const nameArg = decArgs.match(/\bname\s*=\s*['"]([^'"]+)['"]/);
 
-          // Find the decorated def line after the decorator span (skip decorators/blanks).
-          for (let j = endLine + 1; j < Math.min(endLine + 8, lines.length); j++) {
+          // Find the decorated def after the span, skipping blanks and any stacked
+          // decorators (including MULTILINE spans), then register the task.
+          let funcName = null;
+          let defLine = null;
+          let j = endLine + 1;
+          const defLimit = Math.min(endLine + 60, lines.length);
+          while (j < defLimit) {
             const nextCode = lines[j].code.trim();
-            if (!nextCode || nextCode.startsWith('@')) continue;
+            if (!nextCode) { j++; continue; }
+            if (nextCode.startsWith('@')) { j = skipDecoratorLine(lines, j); continue; }
             const defMatch = nextCode.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
-            if (defMatch) {
-              const funcName = defMatch[1];
-              const jobId = `job:celery:${file}:${funcName}`;
-              const taskName = nameArg ? nameArg[1] : funcName;
-              trackAddNode(
-                {
-                  id: jobId,
-                  type: 'job',
-                  name: taskName,
-                  file,
-                  line: lines[j].line,
-                  metadata: { framework: 'celery', funcName, taskName },
-                },
-                'jobs',
-              );
-              trackAddEdge({
-                source: `file:${file}`,
-                target: jobId,
-                label: 'consumes',
-                provenance: PROVENANCE.EXTRACTED,
-                file,
-                line,
-                method: `@${decorator}`,
-                detail: `Defines Celery task '${taskName}'`,
-              });
-              let entry = celeryTasksByFile.get(file);
-              if (!entry) celeryTasksByFile.set(file, entry = { funcs: new Map(), names: new Map() });
-              entry.funcs.set(funcName, jobId);
-              if (nameArg) entry.names.set(nameArg[1], jobId);
-            }
+            if (defMatch) { funcName = defMatch[1]; defLine = lines[j].line; }
             break;
+          }
+          if (funcName) {
+            const jobId = `job:celery:${file}:${funcName}`;
+            const taskName = nameArg ? nameArg[1] : funcName;
+            trackAddNode(
+              {
+                id: jobId,
+                type: 'job',
+                name: taskName,
+                file,
+                line: defLine,
+                metadata: { framework: 'celery', funcName, taskName },
+              },
+              'jobs',
+            );
+            trackAddEdge({
+              source: `file:${file}`,
+              target: jobId,
+              label: 'consumes',
+              provenance: PROVENANCE.EXTRACTED,
+              file,
+              line,
+              method: `@${decorator}`,
+              detail: `Defines Celery task '${taskName}'`,
+            });
+            let entry = celeryTasksByFile.get(file);
+            if (!entry) celeryTasksByFile.set(file, entry = { funcs: new Map(), names: new Map() });
+            entry.funcs.set(funcName, jobId);
+            if (nameArg) entry.names.set(nameArg[1], jobId);
           }
           i = endLine; // skip the consumed decorator span
         }
@@ -1635,7 +1661,10 @@ export function detectAsync(files, graph, builder, options = {}) {
         // Celery beat_schedule entries
         if (/\bbeat_schedule\s*=/.test(trimmed)) {
           let depth = 0;
-          for (let j = i; j < Math.min(i + 40, lines.length); j++) {
+          // Scan until the beat_schedule dict closes (brace depth), not a fixed line
+          // window, so large schedules are not truncated. The upper bound is a safety
+          // cap far above any realistic config; the depth break stops at the close.
+          for (let j = i; j < Math.min(i + 5000, lines.length); j++) {
             const l = lines[j].code;
             for (const ch of l) {
               if (ch === '{') depth++;
@@ -1690,14 +1719,25 @@ export function detectAsync(files, graph, builder, options = {}) {
 
         // APScheduler @scheduler.scheduled_job(...)
         if (hasApSchedulerImport) {
-          const apDecMatch = trimmed.match(/^@([A-Za-z_]\w*)\.scheduled_job\s*\((.*)\)\s*$/);
-          if (apDecMatch && schedulerVars.has(apDecMatch[1])) {
-            const schedArgs = apDecMatch[2].trim();
+          const apHead = trimmed.match(/^@([A-Za-z_]\w*)\.scheduled_job\b/);
+          if (apHead && schedulerVars.has(apHead[1])) {
+            const schedVar = apHead[1];
+            // Capture the full (possibly multiline) argument span with balanced parens.
+            const codeLine = lines[i].code;
+            const headLen = codeLine.match(/^\s*@[A-Za-z_]\w*\.scheduled_job/)[0].length;
+            const oi = codeLine.slice(headLen).indexOf('(');
+            let schedArgs = '';
+            let apEnd = i;
+            if (oi !== -1) ({ args: schedArgs, endLine: apEnd } = scanCallArgs(lines, i, headLen + oi));
+            schedArgs = schedArgs.trim();
             let funcName = 'scheduled_job';
             let targetNode = null;
-            for (let j = i + 1; j < Math.min(i + 6, lines.length); j++) {
+            let j = apEnd + 1;
+            const apLimit = Math.min(apEnd + 60, lines.length);
+            while (j < apLimit) {
               const nc = lines[j].code.trim();
-              if (!nc || nc.startsWith('@')) continue;
+              if (!nc) { j++; continue; }
+              if (nc.startsWith('@')) { j = skipDecoratorLine(lines, j); continue; }
               const dm = nc.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
               if (dm) {
                 funcName = dm[1];
@@ -1724,7 +1764,7 @@ export function detectAsync(files, graph, builder, options = {}) {
               provenance: PROVENANCE.EXTRACTED,
               file,
               line,
-              method: `@${apDecMatch[1]}.scheduled_job`,
+              method: `@${schedVar}.scheduled_job`,
               detail: `Schedules APScheduler job '${funcName}'`,
             });
             if (targetNode) {
@@ -1735,7 +1775,7 @@ export function detectAsync(files, graph, builder, options = {}) {
                 provenance: PROVENANCE.RESOLVED,
                 file,
                 line,
-                method: `@${apDecMatch[1]}.scheduled_job`,
+                method: `@${schedVar}.scheduled_job`,
                 detail: `Triggers ${targetNode.name}`,
               });
             }
