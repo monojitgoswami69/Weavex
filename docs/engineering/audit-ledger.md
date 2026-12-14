@@ -177,7 +177,8 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 - Cycle B corrections: SEC-01 committed (cp19 `d4827ae`); F1–F5 + H1–H2 + package-precedence committed (cp20 `136c83f`); lead-verified FULL SUITE 350/350; flagship re-verified (all stages A–J).
 - Cycle C (fresh read-only review, 3 reviewers): COMPLETE — 3 NEW high; analyzer scope CLEAN (differential A/B over 58 Python/JS cases, cycle B regression-free). C-H2-01 (incomplete H2 regex stripper, statement-position), C-SEC-02 (SSE `connected` unsanitized secret leak), C-CFG-01 (Codex TOML quote-aware corruption). All FIXED checkpoint 22 (`bf8b583`); lead-verified FULL SUITE 370/370. Stale landing docs (`--affected`, false OpenAI claim) also corrected.
 - Cycle D (fresh read-only review, 3 reviewers): COMPLETE — 6 NEW high. D-AN-01 (Python class scope leaks into methods), D-HT-01 (Vite escaped-slash rewrite), D-AN-02 (unaliased dotted imports), D-AS-01 (Celery global task map), D-H2-01 (regex after `export default`), D-CFG-01 (implicit TOML tables). All FIXED checkpoint 24 (`fd682b7`); lead-verified FULL SUITE 433/433. Cycle C fixes confirmed regression-free by the D reviewers.
-- Cycles E–F: pending (run until two consecutive cycles find no new critical/high; B/C/D each found new high, so the clean streak has not started).
+- Cycle E (fresh read-only review, 3 reviewers): COMPLETE — 4 NEW high; surface scope CLEAN (D-CFG-01 regression-free via 20-case adversarial + multiline tomllib batteries). E-H2-01 (template-interpolation regex), E-H2-02 (JSX text as comments), E-DIFF-01 (confident rename suppresses removed-used), E-AS-01 (D-AS-01 Celery over-correction regression). All FIXED checkpoint 26 (`fd4599c`); lead-verified FULL SUITE 472/472. formattingOnly now uses the TypeScript parser to identify true comments (eliminates the hand-rolled-lexer hiding class).
+- Cycles F–G: pending (run until two consecutive cycles find no new critical/high; B/C/D/E each found new high, so the clean streak has not started).
 
 ### Cycle B findings (fresh review; distinct from the 87 cycle-A IDs)
 
@@ -210,6 +211,15 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 | D-AS-01 | high | async.mjs:1241,1335,1388,1462 | global last-wins celeryTasksByName ignored caller imports → cross-app enqueues on name collision | per-file task table + caller import/application-scoped resolution; global map removed | verified (checkpoint 24) |
 | D-H2-01 | high | change-intelligence.mjs KEYWORDS_BEFORE_REGEX | `default` missing → `export default /regex/` lexed as division; inner /* swallows file → strict guard passes breaking change | add `default` keyword + block-comment safety net (unterminated /* emits verbatim) | verified (checkpoint 24) |
 | D-CFG-01 | high | config-editor.mjs findDuplicateTomlTable:715, parseTomlMcpSection:750 | implicit mcp_servers.weavex (dotted/inline) unrecognized → install appends conflicting header (invalid TOML), remove no-ops | recognize implicit defs; install converts implicit→explicit; remove deletes implicit spans; unsafe forms refused | verified (checkpoint 24) |
+
+### Cycle E findings (fresh review)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| E-H2-01 | high | change-intelligence.mjs scanStringLiteral:36-53 | `${}` interpolation scanner not regex-aware; a regex with '}' closes interpolation early → nested template `/*` swallowed as comment → hides breaking change | parser-based true-comment stripping for AST_EXTS (TS parser); regex/template never mistaken for comments | verified (checkpoint 26) |
+| E-H2-02 | high | change-intelligence.mjs stripJsComments:120-130 | JSX text children lexed as JS comments (`/*` text, `//` URL) → over-strips real code | same parser path; JsxText-overlap filter discards misread ranges; ScriptKind JSX/TSX | verified (checkpoint 26) |
+| E-DIFF-01 | high | diff.mjs detectRenames:129; change-intelligence.mjs:455-496,632 | confident same-span rename suppresses removed-used check; un-migrated callers break but reported benign LOW | findUnmigratedRenameConsumers AST old-name reference scan → HIGH removed-used-symbol; migrated renames stay benign | verified (checkpoint 26) |
+| E-AS-01 | high | async.mjs resolveCeleryJob:1374-1402 (D-AS-01 regression) | bare-name binding + same-owner wall dropped cross-owner module-qualified/beat edges; phantom job fabricated | full dotted receiver + module-binding resolution via import-model `allows`; phantom fallback removed | verified (checkpoint 26) |
 
 ## Independent perf verification (lead, isolated WeCertify clone; original untouched)
 
