@@ -18,6 +18,8 @@ import { createFormatter } from './term.mjs';
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const EXPLORER_DIST = resolve(HERE, '../explorer/dist');
 const DELTA_RING_LIMIT = 10;
+// ST-12: commit-revision graphs are immutable; a small LRU bounds memory.
+const GRAPH_CACHE_LIMIT = 8;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -323,10 +325,32 @@ export async function startServer({
   const clients = new Set();
   const graphCache = new Map();
 
+  // ST-02: the WORKTREE graph is re-read/parsed/sanitized only when the store
+  // stamp actually changes; unchanged requests reuse the parsed object.
+  let worktreeCache = { stamp: undefined, graph: null, loaded: false };
   const loadRevision = (revision = 'WORKTREE') => {
-    if (revision !== 'WORKTREE' && graphCache.has(revision)) return graphCache.get(revision);
+    if (revision === 'WORKTREE') {
+      const stamp = store.changeStamp?.();
+      if (stamp !== undefined && worktreeCache.loaded && worktreeCache.stamp === stamp) {
+        return worktreeCache.graph;
+      }
+      const graph = store.load(revision);
+      worktreeCache = { stamp, graph, loaded: true };
+      return graph;
+    }
+    if (graphCache.has(revision)) {
+      const graph = graphCache.get(revision);
+      graphCache.delete(revision);
+      graphCache.set(revision, graph); // LRU touch
+      return graph;
+    }
     const graph = store.load(revision);
-    if (graph && revision !== 'WORKTREE') graphCache.set(revision, graph);
+    if (graph) {
+      graphCache.set(revision, graph);
+      if (graphCache.size > GRAPH_CACHE_LIMIT) {
+        graphCache.delete(graphCache.keys().next().value);
+      }
+    }
     return graph;
   };
 
@@ -620,11 +644,20 @@ export async function startServer({
         const sinceParam = reqUrl.searchParams.get('sinceVersion');
         if (sinceParam !== null) {
           const sinceVersion = Number(sinceParam);
-          if (revision === 'WORKTREE' && Number.isInteger(sinceVersion)) {
-            const deltaPayload = composeDeltasSince(deltaRing, sinceVersion, graphVersion, graph, syncStatus.updatedAt);
-            if (deltaPayload) {
-              sendJson(res, 200, deltaPayload);
-              return;
+          if (revision === 'WORKTREE' && Number.isInteger(sinceVersion) && lastCompleteGraph) {
+            // ST-13: deltas must describe THIS server's published state. When the
+            // DB has moved ahead (another process published a newer worktree),
+            // force a full snapshot instead of mixing newer stats into old deltas.
+            const dbAhead = Boolean(
+              graph.worktreeKey && lastCompleteGraph.worktreeKey &&
+              graph.worktreeKey !== lastCompleteGraph.worktreeKey,
+            );
+            if (!dbAhead) {
+              const deltaPayload = composeDeltasSince(deltaRing, sinceVersion, graphVersion, lastCompleteGraph, syncStatus.updatedAt);
+              if (deltaPayload) {
+                sendJson(res, 200, deltaPayload);
+                return;
+              }
             }
           }
           sendJson(res, 200, {

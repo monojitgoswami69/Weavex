@@ -1,4 +1,4 @@
-import { mkdirSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync, renameSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { sanitizeGraph } from './sanitize.mjs';
@@ -10,13 +10,20 @@ function databasePath(root) {
   return join(resolve(root), STORE_DIRECTORY, DATABASE_FILENAME);
 }
 
-function createSchema(db) {
-  try {
-    db.exec('PRAGMA journal_mode = WAL;');
-    db.exec('PRAGMA synchronous = NORMAL;');
-    db.exec('PRAGMA busy_timeout = 5000;');
-  } catch {
+/**
+ * busy_timeout MUST be installed before any pragma that can contend for a lock
+ * (journal_mode on a non-WAL database takes an exclusive lock while converting).
+ * Each pragma is isolated so one rejection cannot skip the others.
+ */
+export function createSchema(db) {
+  try { db.exec('PRAGMA busy_timeout = 5000;'); } catch {
+    // Unsupported pragma: continue with driver defaults.
+  }
+  try { db.exec('PRAGMA journal_mode = WAL;'); } catch {
     // Some SQLite builds/filesystems may reject WAL; continue safely.
+  }
+  try { db.exec('PRAGMA synchronous = NORMAL;'); } catch {
+    // Non-fatal durability preference.
   }
   db.exec(`
     CREATE TABLE IF NOT EXISTS snapshots (
@@ -43,6 +50,23 @@ function createSchema(db) {
   `);
 }
 
+// SQLite result codes 11 (CORRUPT) and 26 (NOTADB) plus driver messages identify
+// an unusable database file. Other failures (locks, permissions) are NOT corruption.
+function isCorruptionFailure(error) {
+  if (error?.errcode === 11 || error?.errcode === 26) return true;
+  return /file is not a database|database disk image is malformed|database corruption|malformed database schema/i.test(error?.message ?? '');
+}
+
+function corruptionError(error, root) {
+  const wrapped = new Error(
+    `Weavex store in ${resolve(root)} is corrupt (${error?.message ?? 'unknown SQLite error'}). ` +
+    'Recover with recoverStore() or "weavex init" after quarantining the file; no data was modified.',
+  );
+  wrapped.code = 'WEAVEX_STORE_CORRUPT';
+  wrapped.cause = error;
+  return wrapped;
+}
+
 /** Create the local Weavex database if it does not exist yet. */
 export function initStore(root) {
   const file = databasePath(root);
@@ -56,10 +80,42 @@ export function initStore(root) {
   const db = new DatabaseSync(file);
   try {
     createSchema(db);
+  } catch (error) {
+    if (isCorruptionFailure(error)) throw corruptionError(error, root);
+    throw error;
   } finally {
     db.close();
   }
   return file;
+}
+
+/**
+ * Recovery path for a corrupt store (ST-08): quarantines the unreadable database
+ * file beside itself and re-initializes an empty store. Healthy stores are left
+ * untouched. CLI/doctor can catch `code === 'WEAVEX_STORE_CORRUPT'` from
+ * openStore/initStore and call this instead of dead-ending.
+ */
+export function recoverStore(root) {
+  const file = databasePath(root);
+  if (!existsSync(file)) {
+    initStore(root);
+    return { recovered: false, reason: 'missing', backupPath: null };
+  }
+  let probe;
+  try {
+    probe = openStore(root);
+  } catch (error) {
+    if (error?.code !== 'WEAVEX_STORE_CORRUPT') throw error;
+    const backupPath = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    renameSync(file, backupPath);
+    for (const suffix of ['-wal', '-shm']) {
+      try { renameSync(`${file}${suffix}`, `${backupPath}${suffix}`); } catch { /* absent */ }
+    }
+    initStore(root);
+    return { recovered: true, reason: 'corrupt', backupPath };
+  }
+  probe.close();
+  return { recovered: false, reason: 'healthy', backupPath: null };
 }
 
 function validateRevision(revision) {
@@ -95,7 +151,13 @@ export function openStore(root) {
   }
 
   const db = new DatabaseSync(file);
-  createSchema(db);
+  try {
+    createSchema(db);
+  } catch (error) {
+    db.close();
+    if (isCorruptionFailure(error)) throw corruptionError(error, root);
+    throw error;
+  }
   let closed = false;
   const ensureOpen = () => {
     if (closed) throw new Error('Weavex store is closed');
@@ -115,17 +177,6 @@ export function openStore(root) {
     save(revision, graph, expectedStamp) {
       ensureOpen();
       validateRevision(revision);
-      // Never allow an intermediate structural preview to overwrite a completed snapshot.
-      if (graph?.phase === 'structural') {
-        const existingRow = db.prepare('SELECT graph_json FROM snapshots WHERE revision = ?').get(revision);
-        if (existingRow) {
-          try {
-            const parsed = JSON.parse(existingRow.graph_json);
-            if (parsed.phase === 'complete') return revision;
-          } catch {}
-        }
-      }
-
       const graphJson = validateGraph(graph);
       const nodeCount = graph.nodes.length;
       const edgeCount = graph.edges.length;
@@ -138,6 +189,21 @@ export function openStore(root) {
         if (expectedStamp !== undefined && expectedStamp !== changeStamp()) {
           db.exec('ROLLBACK');
           return false;
+        }
+        // Never allow an intermediate structural preview to overwrite a completed
+        // snapshot. Re-check INSIDE the write transaction: a competing writer may
+        // commit 'complete' between any earlier read and this lock (ST-11 TOCTOU).
+        if (graph?.phase === 'structural') {
+          const existingRow = db.prepare('SELECT graph_json FROM snapshots WHERE revision = ?').get(revision);
+          if (existingRow) {
+            try {
+              const parsed = JSON.parse(existingRow.graph_json);
+              if (parsed.phase === 'complete') {
+                db.exec('ROLLBACK');
+                return revision;
+              }
+            } catch {}
+          }
         }
         db.prepare(`
           INSERT INTO snapshots (revision, graph_json)
@@ -164,6 +230,38 @@ export function openStore(root) {
         throw error;
       }
       return revision;
+    },
+
+    /**
+     * Retention policy (ST-09): keep the newest `keep` commit snapshots plus
+     * WORKTREE (never pruned). Oldest-by-insertion commit rows are removed with
+     * their metadata. Returns the pruned revisions.
+     */
+    pruneSnapshots(keep = 20) {
+      ensureOpen();
+      const limit = Number.isFinite(keep) ? Math.max(0, Math.floor(keep)) : 20;
+      db.exec('BEGIN IMMEDIATE');
+      let pruned = [];
+      try {
+        pruned = db.prepare(
+          "SELECT revision FROM snapshots WHERE revision != 'WORKTREE' ORDER BY rowid DESC LIMIT -1 OFFSET ?",
+        ).all(limit).map(({ revision }) => revision);
+        const delSnapshot = db.prepare('DELETE FROM snapshots WHERE revision = ?');
+        const delMeta = db.prepare('DELETE FROM snapshot_meta WHERE revision = ?');
+        for (const revision of pruned) {
+          delSnapshot.run(revision);
+          delMeta.run(revision);
+        }
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      if (pruned.length) {
+        // Best-effort page reclaim; a no-op unless auto_vacuum=INCREMENTAL.
+        try { db.exec('PRAGMA incremental_vacuum;'); } catch {}
+      }
+      return pruned;
     },
 
     load(revision = 'WORKTREE') {

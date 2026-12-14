@@ -3,7 +3,11 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  closeSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
@@ -135,10 +139,13 @@ export function hasJsonComments(input) {
 }
 
 export function parseJsonConfig(rawText, { allowComments = false } = {}) {
-  const text = String(rawText ?? '');
+  // Strip a UTF-8 BOM so Windows-edited configs parse cleanly (ST-15).
+  const text = String(rawText ?? '').replace(/^\uFEFF/, '');
   if (!text.trim()) return { ok: true, value: {}, empty: true };
   try {
     const source = allowComments ? stripJsoncCommentsAndTrailingCommas(text) : text;
+    // A comment-only JSONC file is a valid empty config (ST-15).
+    if (allowComments && !source.trim()) return { ok: true, value: {}, empty: true };
     const parsed = JSON.parse(source);
     if (!isPlainObject(parsed)) {
       return { ok: false, error: 'Root JSON value must be an object' };
@@ -425,7 +432,7 @@ export function computeJsonConfigEdit({
     return { ok: true, changed: false, nextText: currentText ?? '' };
   }
 
-  if (currentText && hasJsonComments(currentText)) {
+  if (currentText && hasJsonComments(currentText) && !parsed.empty) {
     // Comment-preserving minimal splice for JSONC
     const rootBrace = findRootBrace(currentText);
     if (rootBrace < 0) return { ok: false, error: 'Could not locate root JSON object' };
@@ -720,45 +727,190 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
   return { ok: true, changed: nextText !== text, nextText };
 }
 
+// ---------------------------------------------------------------------------
+// Advisory cross-process locking (ST-15). A O_EXCL lock file beside the config
+// serializes writers; crashed holders are taken over after LOCK_STALE_MS.
+// ---------------------------------------------------------------------------
+const LOCK_STALE_MS = 10000;
+const LOCK_TIMEOUT_MS = 3000;
+const TMP_STALE_MS = 60000;
+
+// Synchronous sleep without spinning the event loop.
+const lockSleep = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+
+// Reentrant within this process (nested withConfigLock/writeConfigLock calls);
+// the lock file still serializes across processes.
+const heldLocks = new Map();
+
+function releaseLockDepth(lockPath) {
+  const depth = heldLocks.get(lockPath) ?? 0;
+  if (depth <= 1) {
+    heldLocks.delete(lockPath);
+    try { unlinkSync(lockPath); } catch {}
+  } else {
+    heldLocks.set(lockPath, depth - 1);
+  }
+}
+
+function acquireConfigLock(targetPath) {
+  const lockPath = `${targetPath}.weavex-lock`;
+  const depth = heldLocks.get(lockPath) ?? 0;
+  if (depth > 0) {
+    heldLocks.set(lockPath, depth + 1);
+    return () => releaseLockDepth(lockPath);
+  }
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), { flag: 'wx' });
+      heldLocks.set(lockPath, 1);
+      return () => releaseLockDepth(lockPath);
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) { unlinkSync(lockPath); continue; }
+      } catch { continue; }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for the Weavex config lock on ${targetPath}`);
+      }
+      lockSleep(15 + Math.floor(Math.random() * 25));
+    }
+  }
+}
+
+/**
+ * Run `fn` while holding the advisory config lock. Callers that read-edit-write
+ * a config can wrap the WHOLE cycle so concurrent edits re-read fresh content.
+ */
+export function withConfigLock(targetPath, fn) {
+  mkdirSync(dirname(targetPath), { recursive: true });
+  const release = acquireConfigLock(targetPath);
+  try { return fn(); } finally { release(); }
+}
+
+/** Remove crash-litter temp files from earlier interrupted writes (ST-15). */
+function sweepStaleTmpFiles(dir, base, now = new Date()) {
+  const prefix = `.${base}.weavex-tmp-`;
+  let entries = [];
+  try { entries = readdirSync(dir); } catch { return; }
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue;
+    const full = join(dir, name);
+    try {
+      const st = statSync(full);
+      if (st.isFile() && now.getTime() - st.mtimeMs > TMP_STALE_MS) unlinkSync(full);
+    } catch { /* vanished or unreadable: leave alone */ }
+  }
+}
+
+/**
+ * Three-way merge of clean-JSON config texts: `base` is what the caller read,
+ * `theirs` is the current disk content, `ours` is the caller's edited text.
+ * Disjoint concurrent edits are both preserved; conflicting edits to the same
+ * key keep ours. Returns null when a safe merge is impossible (JSONC comments,
+ * malformed text) so the caller falls back to a locked overwrite.
+ */
+export function mergeJsonConfigTexts(baseText, theirsText, oursText) {
+  if (hasJsonComments(theirsText) || hasJsonComments(oursText)) return null;
+  const base = parseJsonConfig(baseText);
+  const theirs = parseJsonConfig(theirsText);
+  const ours = parseJsonConfig(oursText);
+  if (!base.ok || !theirs.ok || !ours.ok) return null;
+  const merged = mergeJsonObjects(base.value, ours.value, theirs.value);
+  return JSON.stringify(merged, null, 2) + '\n';
+}
+
+function mergeJsonObjects(base, ours, theirs) {
+  const out = { ...theirs };
+  const baseObj = isPlainObject(base) ? base : {};
+  for (const key of Object.keys(ours)) {
+    const o = ours[key];
+    const b = baseObj[key];
+    const t = theirs[key];
+    if (JSON.stringify(o) === JSON.stringify(b)) {
+      // Ours left this key alone: take whatever theirs did (including deletion).
+      if (t === undefined) delete out[key];
+      else out[key] = t;
+    } else if (isPlainObject(o) && isPlainObject(t) && isPlainObject(b)) {
+      out[key] = mergeJsonObjects(b, o, t);
+    } else {
+      out[key] = o;
+    }
+  }
+  // Keys ours deleted: honor the deletion unless theirs concurrently changed them.
+  for (const key of Object.keys(baseObj)) {
+    if (!Object.hasOwn(ours, key) && Object.hasOwn(out, key)) {
+      if (JSON.stringify(theirs[key]) === JSON.stringify(baseObj[key])) delete out[key];
+    }
+  }
+  return out;
+}
+
 /**
  * Safely create a timestamped backup of an existing file and atomically write new contents
- * using a same-directory temp file + rename.
+ * using a same-directory temp file + rename, under an advisory lock, with fsync
+ * of the temp file and directory. Pass `baseText` (the content the edit was
+ * computed from) to merge concurrent disjoint edits instead of losing them.
  */
 export function writeConfigAtomic(targetPath, content, {
   scope = 'project',
   createBackup = true,
   now = new Date(),
+  baseText = undefined,
 } = {}) {
   const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true });
+  const release = acquireConfigLock(targetPath);
+  try {
+    sweepStaleTmpFiles(dir, basename(targetPath), now);
 
-  let existingMode = null;
-  let backupPath = null;
-  if (existsSync(targetPath)) {
-    const st = statSync(targetPath);
-    if (!st.isFile()) {
-      throw new Error(`Target config path exists and is not a file: ${targetPath}`);
-    }
-    existingMode = st.mode & 0o777;
-    if (createBackup) {
-      backupPath = `${targetPath}.bak.${formatBackupTimestamp(now)}`;
-      copyFileSync(targetPath, backupPath);
-      if (existingMode !== null) {
-        try { chmodSync(backupPath, existingMode); } catch {}
+    let nextContent = content;
+    if (baseText !== undefined && existsSync(targetPath)) {
+      const currentText = readFileSync(targetPath, 'utf8');
+      if (currentText !== baseText) {
+        const merged = mergeJsonConfigTexts(baseText, currentText, content);
+        if (merged !== null) nextContent = merged;
       }
     }
-  }
 
-  const mode = existingMode ?? (scope === 'user' ? 0o600 : 0o644);
-  const tmpFile = join(dir, `.${basename(targetPath)}.weavex-tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
-  try {
-    writeFileSync(tmpFile, content, { encoding: 'utf8', mode });
-    try { chmodSync(tmpFile, mode); } catch {}
-    renameSync(tmpFile, targetPath);
-  } catch (err) {
-    try { unlinkSync(tmpFile); } catch {}
-    throw err;
-  }
+    let existingMode = null;
+    let backupPath = null;
+    if (existsSync(targetPath)) {
+      const st = statSync(targetPath);
+      if (!st.isFile()) {
+        throw new Error(`Target config path exists and is not a file: ${targetPath}`);
+      }
+      existingMode = st.mode & 0o777;
+      if (createBackup) {
+        backupPath = `${targetPath}.bak.${formatBackupTimestamp(now)}`;
+        copyFileSync(targetPath, backupPath);
+        if (existingMode !== null) {
+          try { chmodSync(backupPath, existingMode); } catch {}
+        }
+      }
+    }
 
-  return { targetPath, backupPath, mode };
+    const mode = existingMode ?? (scope === 'user' ? 0o600 : 0o644);
+    const tmpFile = join(dir, `.${basename(targetPath)}.weavex-tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
+    try {
+      writeFileSync(tmpFile, nextContent, { encoding: 'utf8', mode });
+      try { chmodSync(tmpFile, mode); } catch {}
+      // Durability: flush the temp file before rename, then the directory entry.
+      const fd = openSync(tmpFile, 'r');
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+      renameSync(tmpFile, targetPath);
+      try {
+        const dirFd = openSync(dir, 'r');
+        try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+      } catch { /* directory fsync unsupported on some platforms */ }
+    } catch (err) {
+      try { unlinkSync(tmpFile); } catch {}
+      throw err;
+    }
+
+    return { targetPath, backupPath, mode };
+  } finally {
+    release();
+  }
 }

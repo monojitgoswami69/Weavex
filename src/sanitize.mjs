@@ -128,6 +128,11 @@ export function sanitizeString(value) {
   return out;
 }
 
+// Structural graph-node metadata fields that share names with OAuth/query secrets.
+// They are preserved ONLY as direct string fields of node-shaped objects (string
+// `id` + string `type`), and still pass through value-level secret redaction.
+const STRUCTURAL_NODE_FIELDS = new Set(['signature', 'code', 'state']);
+
 /** Recursively sanitize a metadata/evidence/diagnostic object in a cycle-safe, bounded way. */
 export function sanitizeValue(value, keyName = '', depth = 0, seen = new WeakSet()) {
   if (value == null) return value;
@@ -144,22 +149,32 @@ export function sanitizeValue(value, keyName = '', depth = 0, seen = new WeakSet
   }
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (typeof value !== 'object') return undefined;
+  // `seen` tracks the current ANCESTOR PATH only: shared (non-cyclic) references
+  // are sanitized again at each occurrence instead of being silently dropped.
   if (seen.has(value)) return undefined;
   seen.add(value);
-
-  if (Array.isArray(value)) {
-    return value.map(item => sanitizeValue(item, keyName, depth + 1, seen));
-  }
-
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (SENSITIVE_CONTAINER_KEYS.has(k) || (SENSITIVE_KEY_RE.test(k) && k !== 'queryKeys' && k !== 'envVars')) {
-      continue;
+  try {
+    if (Array.isArray(value)) {
+      return value.map(item => sanitizeValue(item, keyName, depth + 1, seen));
     }
-    const clean = sanitizeValue(v, k, depth + 1, seen);
-    if (clean !== undefined) out[k] = clean;
+
+    const isGraphNode = typeof value.id === 'string' && typeof value.type === 'string';
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (isGraphNode && STRUCTURAL_NODE_FIELDS.has(k) && typeof v === 'string') {
+        out[k] = sanitizeString(v);
+        continue;
+      }
+      if (SENSITIVE_CONTAINER_KEYS.has(k) || (SENSITIVE_KEY_RE.test(k) && k !== 'queryKeys' && k !== 'envVars')) {
+        continue;
+      }
+      const clean = sanitizeValue(v, k, depth + 1, seen);
+      if (clean !== undefined) out[k] = clean;
+    }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-  return out;
 }
 
 /** Sanitize an entire Weavex graph object before persistence, API response, or export. */

@@ -4,15 +4,47 @@ import { analyze as analyzeRepo } from './analyze.mjs';
 import { computeAnalysisCapability, resolveAnalysisMode } from './analysis-mode.mjs';
 import {
   MAX_EXTRA_BYTES,
+  SKIP_DIRS,
+  clearIntakeCache,
   fingerprintTree,
   isEligibleFile,
   isSourceCodeFile,
   loadIgnoreRules,
   readEligibleWorktreeFiles,
   runGit,
+  runGitAsync,
 } from './intake.mjs';
 
 const cached = new Map();
+
+// ST-01: bounded conflict handling. The first few conflicts retry immediately
+// (one-off edits); beyond that we back off, and after MAX_TOTAL_ATTEMPTS we stop
+// and return the last committed snapshot so continuous edits cannot livelock.
+const MAX_CONSECUTIVE_CONFLICTS = 3;
+const MAX_TOTAL_ATTEMPTS = 8;
+const CONFLICT_BACKOFF_MS = 150;
+const MAX_BACKOFF_MS = 2000;
+const DEBOUNCE_MS = 80;
+const MAX_DEBOUNCE_WAIT_MS = 1500;
+const GIT_POLL_MS = 1000;
+const FALLBACK_POLL_MS = 5000;
+
+/** Snapshot retention (ST-09): newest N commit snapshots are kept; WORKTREE never pruned. */
+export const DEFAULT_SNAPSHOT_RETENTION = 20;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function resolveRetention(value) {
+  const raw = value ?? process.env.WEAVEX_SNAPSHOT_RETENTION;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_SNAPSHOT_RETENTION;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_SNAPSHOT_RETENTION;
+  return Math.floor(parsed);
+}
+
+function pruneSnapshotsSafe(store, keep) {
+  try { store.pruneSnapshots?.(keep); } catch { /* retention is best-effort */ }
+}
 
 export function headRevision(root) {
   try {
@@ -22,13 +54,32 @@ export function headRevision(root) {
   }
 }
 
+async function headRevisionAsync(root) {
+  try {
+    return (await runGitAsync(root, ['rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' })).trim();
+  } catch {
+    return 'UNBORN';
+  }
+}
+
+function filterStatusRecords(raw) {
+  return raw.toString('utf8').split('\0').filter(Boolean).filter((record) => {
+    const relPath = record.slice(3);
+    return !relPath.split('/').some((part) => part === '.weavex' || part.startsWith('.weavex'));
+  }).join('\0');
+}
+
 function statusSignature(root) {
   try {
-    const raw = runGit(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-    return raw.toString('utf8').split('\0').filter(Boolean).filter((record) => {
-      const relPath = record.slice(3);
-      return !relPath.split('/').some((part) => part === '.weavex' || part.startsWith('.weavex'));
-    }).join('\0');
+    return filterStatusRecords(runGit(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']));
+  } catch {
+    return '';
+  }
+}
+
+async function statusSignatureAsync(root) {
+  try {
+    return filterStatusRecords(await runGitAsync(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']));
   } catch {
     return '';
   }
@@ -38,7 +89,8 @@ function ignoredWatchPath(filename) {
   if (!filename) return false;
   const value = filename.toString();
   const parts = value.split(/[\\/]/);
-  if (parts.some((part) => part === '.git' || part === '.weavex' || part.startsWith('.weavex'))) return true;
+  // Mirrors intake eligibility: ignored directories never trigger refresh work.
+  if (parts.some((part) => part === '.git' || part === '.weavex' || part.startsWith('.weavex') || SKIP_DIRS.has(part))) return true;
   const base = parts.at(-1);
   return /^\.env(?:rc)?(?:\.|$)/i.test(base) && !/^\.env\.(?:example|sample|template)$/i.test(base);
 }
@@ -51,17 +103,49 @@ function loadPrevious(store, revision) {
   }
 }
 
+// ST-14: process-local semantic caches are non-enumerable and never persisted.
+// When a DB-loaded snapshot replaces the in-memory one, reattach compatible
+// caches. Every consumer re-validates provenance (per-file hashes, jsKey,
+// configKey, appModel.key), so a stale cache can never leak into a new analysis.
+const SEMANTIC_CACHE_FIELDS = ['_trees', '_apps', '_jsKey', '_jsSnapshot', '_configKey'];
+function reattachSemanticCache(source, target) {
+  if (!source || !target || source === target) return;
+  if (source.pipelineVersion !== target.pipelineVersion) return;
+  for (const field of SEMANTIC_CACHE_FIELDS) {
+    if (Object.hasOwn(source, field) && !Object.hasOwn(target, field)) {
+      Object.defineProperty(target, field, { value: source[field], configurable: true, writable: true, enumerable: false });
+    }
+  }
+  // _python is validated against previous.files hashes, so only reattach it when
+  // both snapshots describe the exact same worktree content.
+  if (source.worktreeKey === target.worktreeKey && Object.hasOwn(source, '_python') && !Object.hasOwn(target, '_python')) {
+    Object.defineProperty(target, '_python', { value: source._python, configurable: true, writable: true, enumerable: false });
+  }
+}
+
 /**
  * Analyze the current tracked and non-ignored untracked worktree.
  * Reuses persisted snapshots across restarts when worktree fingerprint, pipeline version,
  * analysis mode, and runtime capabilities remain compatible.
+ *
+ * Options: `acceptOtherModes` (used by live-watch refreshes) accepts a persisted
+ * snapshot with a matching worktreeKey even when another process published it in
+ * a different analysis mode, preventing cross-process mode ping-pong (ST-06).
+ * One-shot sync keeps strict mode transitions.
+ * Returns the last committed snapshot (or null when none exists) if the worktree
+ * never settles within the conflict budget (ST-01).
  */
 export async function sync(root, store, analyze, onStructure, options = {}) {
   const absRoot = path.resolve(root);
   const forceRefresh = options.forceRefresh ?? (analyze.forceRefresh === true);
+  const acceptOtherModes = options.acceptOtherModes === true;
+  const retention = resolveRetention(options.retention);
+  let conflicts = 0;
+  let attempts = 0;
   // A source edit can land while an analysis pass is running. Re-read
   // the full source snapshot before committing and retry against the newer snapshot.
   for (;;) {
+    attempts += 1;
     const head = headRevision(absRoot);
     const files = readEligibleWorktreeFiles(absRoot);
     const key = fingerprintTree(head, files);
@@ -80,14 +164,14 @@ export async function sync(root, store, analyze, onStructure, options = {}) {
       analysisMode: requestedMode,
       pythonBin,
       pipelineVersion: expectedVersion,
-      bypassCache: true,
     });
     const effectiveMode = cap.mode;
     const versionMatches = graph => expectedVersion == null || graph?.pipelineVersion === expectedVersion;
     const modeMatches = graph => !expectsCapability || graph?.analysis?.mode === effectiveMode;
     const capabilityMatches = graph => !expectsCapability || Boolean(graph?.analysis?.capabilityKey && graph.analysis.capabilityKey === cap.capabilityKey);
     const isCompatible = graph => Boolean(graph) && versionMatches(graph) && modeMatches(graph) && capabilityMatches(graph);
-    const persistedMatches = persisted?.worktreeKey === key && isCompatible(persisted);
+    const persistedMatches = persisted?.worktreeKey === key
+      && (acceptOtherModes ? versionMatches(persisted) : isCompatible(persisted));
     if (!forceRefresh && !persisted && stamp === undefined && prior?.store === store && prior.key === key && isCompatible(prior.graph)) {
       return prior.graph;
     }
@@ -98,20 +182,43 @@ export async function sync(root, store, analyze, onStructure, options = {}) {
     }
 
     const previous = persisted ?? (prior?.store === store ? prior.graph : null);
-    const graph = await analyze(files, previous, onStructure, { analysisMode: effectiveMode, ...(pythonBin !== undefined ? { pythonBin } : {}) });
+    if (persisted && prior?.store === store && prior.graph) reattachSemanticCache(prior.graph, persisted);
+    // ST-01: publish a structural preview only on the first attempt; discarded
+    // retry iterations must not broadcast previews for snapshots never committed.
+    const graph = await analyze(files, previous, conflicts === 0 ? onStructure : undefined, { analysisMode: effectiveMode, ...(pythonBin !== undefined ? { pythonBin } : {}) });
     // Never publish an analysis for a snapshot that ceased to be current while it ran.
     const currentFiles = readEligibleWorktreeFiles(absRoot);
     const currentKey = fingerprintTree(headRevision(absRoot), currentFiles);
-    if (currentKey !== key) continue;
+    if (currentKey !== key) {
+      conflicts += 1;
+      if (attempts >= MAX_TOTAL_ATTEMPTS) break;
+      if (conflicts > MAX_CONSECUTIVE_CONFLICTS) {
+        await sleep(Math.min(MAX_BACKOFF_MS, CONFLICT_BACKOFF_MS * 2 ** (conflicts - MAX_CONSECUTIVE_CONFLICTS - 1)));
+      }
+      continue;
+    }
 
     graph.worktreeKey = key;
     // A writer may have committed even after the filesystem check. Compare
     // under SQLite's write lock and retry against the newer snapshot on conflict.
-    if (store.save('WORKTREE', graph, stamp) === false) continue;
+    if (store.save('WORKTREE', graph, stamp) === false) {
+      conflicts += 1;
+      if (attempts >= MAX_TOTAL_ATTEMPTS) break;
+      if (conflicts > MAX_CONSECUTIVE_CONFLICTS) {
+        await sleep(Math.min(MAX_BACKOFF_MS, CONFLICT_BACKOFF_MS * 2 ** (conflicts - MAX_CONSECUTIVE_CONFLICTS - 1)));
+      }
+      continue;
+    }
     recordHeadTransition(store, absRoot, head);
     cached.set(absRoot, { key, graph, store, stamp: store.changeStamp?.() });
+    pruneSnapshotsSafe(store, retention);
     return graph;
   }
+  // Conflict budget exhausted under continuous edits: return the last COMMITTED
+  // snapshot (never the discarded in-flight analysis). The watcher's debounce
+  // re-enters sync on the next change; null means nothing was ever committed.
+  const prior = cached.get(absRoot);
+  return loadPrevious(store, 'WORKTREE') ?? (prior?.store === store ? prior.graph : null) ?? null;
 }
 
 function recordHeadTransition(store, absRoot, currentHead) {
@@ -226,6 +333,8 @@ export async function watch(root, store, analyze, onUpdate) {
   let running;
   let pending = false;
   let timer;
+  let maxTimer;
+  let fsEventPending = false;
   let lastPublishedGraph = null;
   let lastPublishedIdentity = '';
   const notify = (graph) => {
@@ -242,7 +351,12 @@ export async function watch(root, store, analyze, onUpdate) {
       pending = true;
       return;
     }
-    running = sync(absRoot, store, analyze, notify, { forceRefresh: false })
+    fsEventPending = false;
+    clearTimeout(maxTimer);
+    maxTimer = undefined;
+    // Background refreshes accept a persisted snapshot published by another
+    // process in a different mode when the worktree is unchanged (ST-06).
+    running = sync(absRoot, store, analyze, notify, { forceRefresh: false, acceptOtherModes: true })
       .then(graph => {
         if (!graph) return;
         const nextIdentity = publishedSnapshotIdentity(graph);
@@ -262,8 +376,18 @@ export async function watch(root, store, analyze, onUpdate) {
   notify(await sync(absRoot, store, analyze, notify));
   const schedule = (filename) => {
     if (closed || ignoredWatchPath(filename)) return;
+    fsEventPending = true;
     clearTimeout(timer);
-    timer = setTimeout(refresh, 80);
+    timer = setTimeout(() => { timer = undefined; refresh(); }, DEBOUNCE_MS);
+    // maxWait: continuous activity can no longer starve updates (ST-04).
+    if (!maxTimer) {
+      maxTimer = setTimeout(() => {
+        maxTimer = undefined;
+        clearTimeout(timer);
+        timer = undefined;
+        refresh();
+      }, MAX_DEBOUNCE_WAIT_MS);
+    }
   };
   let fsWatcher;
   try {
@@ -278,27 +402,44 @@ export async function watch(root, store, analyze, onUpdate) {
     }
   }
   let observed = `${headRevision(absRoot)}\0${statusSignature(absRoot)}`;
-  // Git status and refs are polled cheaply; a slower full scan catches missed FS events.
-  const gitPoller = setInterval(() => {
-    const next = `${headRevision(absRoot)}\0${statusSignature(absRoot)}`;
-    if (next !== observed) {
-      observed = next;
-      schedule();
+  // Git status/refs are polled ASYNC so spawns never block the event loop
+  // (ST-03); a refresh is triggered only when the signature actually changes.
+  let polling = false;
+  const gitPoller = setInterval(async () => {
+    if (closed || polling) return;
+    polling = true;
+    try {
+      const next = `${await headRevisionAsync(absRoot)}\0${await statusSignatureAsync(absRoot)}`;
+      if (closed) return;
+      if (next !== observed) {
+        observed = next;
+        schedule();
+      }
+    } finally {
+      polling = false;
     }
-  }, 1000);
-  const fallbackPoller = setInterval(schedule, 5000);
+  }, GIT_POLL_MS);
+  // The slower fallback only re-checks when an FS event fired since the last
+  // refresh; an idle watcher performs no full scans (ST-03).
+  const fallbackPoller = setInterval(() => {
+    if (fsEventPending) schedule();
+  }, FALLBACK_POLL_MS);
   return () => {
     closed = true;
     clearTimeout(timer);
+    clearTimeout(maxTimer);
     clearInterval(gitPoller);
     clearInterval(fallbackPoller);
     fsWatcher?.close();
+    // ST-12: release this root's module-level caches when the watcher closes.
+    cached.delete(absRoot);
+    clearIntakeCache(absRoot);
     return running;
   };
 }
 
 /** Save analyzed snapshots for the newest commits cleanly offline. */
-export async function history(root, store, analyze, limit = 20) {
+export async function history(root, store, analyze, limit = 20, options = {}) {
   const absRoot = path.resolve(root);
   const count = Math.max(0, Math.floor(Number(limit) || 0));
   if (!count) return [];
@@ -324,5 +465,8 @@ export async function history(root, store, analyze, limit = 20) {
     }
     previous = graph;
   }
+  // ST-09: bound snapshot retention (newest N commits + WORKTREE). An explicit
+  // history limit larger than the configured retention is honored for this call.
+  pruneSnapshotsSafe(store, Math.max(resolveRetention(options.retention), count));
   return revisions;
 }

@@ -367,33 +367,46 @@ export function entryReach(files, graph, contexts, edges = graph?.edges) {
     }
   }
   // Each test file belongs to the nearest configuration that declares setup files.
+  // Precompute test -> nearest setup ONCE (ST-07: was re-scanned per visited node).
+  const setupDirs = [...setups.keys()];
   const setupOf = (test) => {
     let best = null;
-    for (const dir of setups.keys()) if (isUnder(dir, test) && (best === null || dir.length > best.length)) best = dir;
+    for (const dir of setupDirs) if (isUnder(dir, test) && (best === null || dir.length > best.length)) best = dir;
     return best === null ? new Set() : setups.get(best);
   };
-  const attachedEntries = (file) => {
-    const found = new Set(preloads.get(file) ?? []);
-    for (const test of tests) if (setupOf(test).has(file)) found.add(test);
-    return found;
-  };
 
-  const memo = new Map();
-  const entriesOf = (file) => {
-    if (memo.has(file)) return memo.get(file);
-    const found = new Set();
-    const seen = new Set([file]);
-    const stack = [file];
-    while (stack.length) {
-      const current = stack.pop();
-      if (roots.has(current)) found.add(current);
-      for (const loader of [...(importers.get(current) ?? []), ...attachedEntries(current)]) {
-        if (!seen.has(loader)) { seen.add(loader); stack.push(loader); }
-      }
+  // file -> entries attached without an import (preloads and test setups), built once.
+  const attached = new Map();
+  for (const [file, entries] of preloads) for (const entry of entries) mapAdd(attached, file, entry);
+  for (const test of tests) for (const setup of setupOf(test)) mapAdd(attached, setup, test);
+
+  // Forward "loader -> loaded" adjacency: imports plus launcher attachments.
+  const loads = new Map();
+  for (const [target, sources] of importers) for (const source of sources) mapAdd(loads, source, target);
+  for (const [file, entries] of attached) for (const entry of entries) mapAdd(loads, entry, file);
+
+  // One reverse propagation from every root computes entriesOf for ALL files at
+  // once: a file's entry set is exactly the roots that can load it (ST-07: was a
+  // per-file DFS with per-node attachment scans, cubic on test-heavy repos).
+  const entriesByFile = new Map();
+  const queue = [];
+  for (const root of roots) {
+    entriesByFile.set(root, new Set([root]));
+    queue.push(root);
+  }
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head];
+    const currentEntries = entriesByFile.get(current);
+    for (const next of loads.get(current) ?? []) {
+      let set = entriesByFile.get(next);
+      let grew = false;
+      if (!set) { set = new Set(); entriesByFile.set(next, set); grew = true; }
+      for (const entry of currentEntries) if (!set.has(entry)) { set.add(entry); grew = true; }
+      if (grew) queue.push(next);
     }
-    memo.set(file, found);
-    return found;
-  };
+  }
+  const emptyEntries = new Set();
+  const entriesOf = (file) => entriesByFile.get(file) ?? emptyEntries;
   return {
     entriesOf,
     unitOf: (file) => ownerOf(model, file),

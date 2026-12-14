@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -23,8 +24,32 @@ export function resolveAnalysisMode(explicit = undefined) {
 
 const runtimeProbeCache = new Map();
 
+// Module availability is stable for the process lifetime; probe once by actually
+// loading the modules (CW-08: no hardcoded true). require() caches make repeats free.
+let moduleCapsCache = null;
+
+function probeModule(specifier, check) {
+  try {
+    const entry = require.resolve(specifier);
+    if (!existsSync(entry)) return false;
+    return Boolean(check(require(specifier)));
+  } catch {
+    return false;
+  }
+}
+
+function probeModuleCapabilities() {
+  if (moduleCapsCache) return moduleCapsCache;
+  const treeSitter = probeModule('web-tree-sitter', (m) => typeof m?.Parser === 'function' && typeof m?.Language === 'function')
+    && probeModule('tree-sitter-wasms/package.json', () => true);
+  const typescript = probeModule('typescript', (m) => typeof m?.createProgram === 'function' && typeof m?.version === 'string');
+  moduleCapsCache = { treeSitter, typescript };
+  return moduleCapsCache;
+}
+
 export function clearRuntimeProbeCache() {
   runtimeProbeCache.clear();
+  moduleCapsCache = null;
 }
 
 /**
@@ -89,9 +114,10 @@ export function detectRuntimeCapabilities({ pythonBin = undefined, bypassCache =
     }
   }
 
+  const moduleCaps = probeModuleCapabilities();
   const caps = {
-    treeSitter: true,
-    typescript: true,
+    treeSitter: moduleCaps.treeSitter,
+    typescript: moduleCaps.typescript,
     pythonAvailable: Boolean(resolvedPython),
     pythonBin: resolvedPython,
     pythonVersion,
