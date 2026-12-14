@@ -31,22 +31,23 @@ paths only, no credentials, no personal machine contents.
 |----|-----|----------|------------|------------|--------|
 | CW-01 | high | cli.mjs:13-17,526,743 | `--flag=value` equals-form silently ignored → wrong CI results | normalize equals-form into two tokens before parsing | verified (checkpoint 2) |
 | CW-02 | high | InstallTabs.tsx:11-20; docsPages.tsx:43,90; Footer.tsx:64 | claims npm publication; package unpublished (E404) | SITE.npmPublished release gate (false); source-first, npm/npx "coming soon" | verified (checkpoint 3) |
-| CW-03 | med | cli.mjs:19-29 | unknown flags silently accepted; `status` has no `--json` | status --json added; unknown-flag rejection pending | partial (status --json verified checkpoint 8) |
+| CW-03 | med | cli.mjs:19-29 | unknown flags silently accepted; `status` has no `--json` | status --json (cp8) + comprehensive unknown-flag allowlist rejection; `--version`/`-V` handler | verified (checkpoint 14) |
 | CW-04 | med | integrations-cli.mjs:564 | `mcp skills remove --json` emits human text when empty | empty-remove emits JSON | verified (checkpoint 10) |
 | CW-05 | med | integrations-cli.mjs:354,431,539,595 | `--json` exits 0 despite result errors | markErrorExit sets exitCode=1 on any error result | verified (checkpoint 10) |
 | CW-06 | med | cli.mjs:19-29,386 | `history -1` bypasses limit validation | treat numeric `-N` as positional limit → validation error | verified (checkpoint 2) |
-| CW-07 | med | cli.mjs:158,671; README:51 | `test --affected` documented no-op | implement or drop from usage/README | reproduced |
+| CW-07 | med | cli.mjs:158,671; README:51 | `test --affected` documented no-op | dropped (test already lists affected tests); now rejected as unknown; README/usage updated | verified (checkpoint 14) |
 | CW-08 | med | analysis-mode.mjs:93 | doctor hardcodes tree-sitter/ts available | real require.resolve+load probes (cached); negative test | verified (checkpoint 12) |
-| CW-09 | med | docsPages.tsx:233,288 | docs overclaim invalid-option exit behavior | align docs with fixed CLI | reproduced |
+| CW-09 | med | docsPages.tsx:233,288 | docs overclaim invalid-option exit behavior | invalid-option exit now matches docs (via CW-03); strict pre-push incomplete hold documented (GG-09) | verified (checkpoint 15) |
 | CW-10 | med | explorer/App.tsx:600 | node detail attaches unrelated unresolved refs (file/name-only match) | match exact source node id; file-scoped only for file nodes | verified (checkpoint 4) |
 | CW-11 | low | cli.mjs:32,386 | `history <dir>` alone parsed as limit | non-numeric first positional → directory, default limit | verified (checkpoint 2) |
 | CW-12 | low | cli.mjs:743 | trailing value-less `--port` binds random port | missing-value error | verified (checkpoint 2) |
-| CW-13 | low | term.mjs | no width-aware wrapping; long paths overflow | wrap/truncate to terminal width | reproduced |
+| CW-13 | low | term.mjs | no width-aware wrapping; long paths overflow | ANSI-aware soft-wrap when stream.columns known; indent preserved; non-TTY unchanged | verified (checkpoint 16) |
 | CW-14 | low | package.json | no `license` field / LICENSE file | MIT LICENSE + NOTICE + license field (provisional; owner confirm) | verified (checkpoint 6) |
-| CW-15 | low | package.json:37 | pyright (35MB) hard runtime dep though optional | move to optionalDependencies | reproduced |
-| CW-16 | low | landing layout.tsx:38 | OG lacks image / twitter card | add openGraph.images + twitter | code-confirmed |
+| CW-15 | low | package.json:37 | pyright (35MB) hard runtime dep though optional | pyright → optionalDependencies (lock synced, optional:true); version → 1.0.0-dev.0 (unpublished) | verified (checkpoint 15) |
+| CW-16 | low | landing layout.tsx:38 | OG lacks image / twitter card | public/og.png (1200x630) + openGraph.images + twitter summary_large_image | verified (checkpoint 15) |
 | CW-17 | low | explorer/App.tsx:453 | edge-label filter stale after live sync adds label | reconcile enabled set on graph update (new labels default enabled) | verified (checkpoint 4) |
 | CW-18 | low | cli.mjs:414; sync.mjs:303 | `history 0` says "no commits" though commits exist | distinguish limit 0 from empty | verified (checkpoint 2) |
+| CW-20 | med | server.mjs:805 | static guard `startsWith(staticDir)` lacks separator (sibling-prefix escape); malformed %URI → 500 | separator-aware containment + decodeURIComponent try/catch → SPA fallback | verified (checkpoint 17) |
 
 ### Frameworks / services (audit-frameworks)
 
@@ -106,7 +107,7 @@ paths only, no credentials, no personal machine contents.
 | MCP-17 | low | mcp.mjs:14 | protocol version pinned | echo supported version + instructions | verified (checkpoint 10) |
 | MCP-18 | low | mcp.mjs:389 | get_node resolution/UX gaps | file resolution + suggestions + revision guidance | verified (checkpoint 10) |
 | MCP-19 | low | mcp.mjs:440,522 | neighborhood noise (contains/self-exposes) | exclude contains; service map excludes self-exposes | verified (checkpoint 10) |
-| MCP-20 | med | cli.mjs:36 | `mcp serve` misroutes | accept as cwd alias for `mcp` | open (lead) |
+| MCP-20 | med | cli.mjs:36 | `mcp serve` misroutes root to cwd/serve | `mcp serve [dir]` alias with correct root resolution | verified (checkpoint 14) |
 
 ### Storage / sync / server (audit-store)
 
@@ -161,9 +162,29 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
   - Checkpoint 10 (`89b1cd9`) = MCP-01..05,07..19 + CW-04/05 + Relio coexistence; README client-config consistency; scoped 28/28.
   - Checkpoint 11 (`cc16c38`) = frameworks FW-01..15 + GG-04 + AN-04; 16 new regressions; scoped 44/44 (worker 76/76).
   - Checkpoint 12 (`8a47ad9`) = store ST-01..15 + MCP-06 + CW-08; 40 new tests; FULL SUITE 294/294; perf verified on isolated clones.
+  - Checkpoint 13 (`4f72a58`) = cli/mcp null-sync + corrupt-store wiring (ST-08 CLI recovery; analyze_repository failed state); cli-parsing 14/14, mcp 13/13.
+  - Checkpoint 14 (`e56b0c2`) = CLI output contract CW-03/MCP-20/CW-07 + `--version`; 7 new tests; FULL SUITE 301/301.
+  - Checkpoint 15 (`7093cab`) = packaging/identity CW-15 (pyright optional, dev version) + CW-16 OG/twitter + CW-09 docs; landing typecheck+build pass.
+  - Checkpoint 16 (`96deb0e`) = CW-13 width-aware wrapping; 5 new tests; FULL SUITE 306/306.
+  - Checkpoint 17 (`ebadb02`) = CW-20 static-file traversal hardening + malformed-URI tolerance; security review (no egress, loopback, MCP root-contained+hash-verified, redaction preserved).
   - Implementation workers (disjoint write scopes, lead integrates/commits): impl-mcp (MCP-01..05,07..19 + CW-04,05 + Relio coexistence), impl-guard (GG-01,02,03,05..10 + Relio hook detection), impl-frameworks (FW-01..15 + GG-04 + AN-04), impl-store (ST-01..15 + MCP-06 + CW-08).
-  - Lead lane: CLI output contract (CW-03, MCP-20), explorer (CW-10,17), identity/docs/packaging (CW-02,07,09,13,14,15,16), AN-08, security, integration, cycles B–E, morning report.
-- Cycles B–E: pending.
+  - Lead lane (done): CLI output contract (CW-03, MCP-20, CW-07), identity/docs/packaging (CW-02,09,13,14,15,16), AN-08, security (CW-20), integration, packaging verification.
+- Cycle B (fresh read-only review): 3 reviewers running (analyzer, store/sync, surface/security) hunting NEW critical/high defects; results pending.
+- Cycles C–E: pending (run until two consecutive cycles find no new critical/high).
+
+## Independent perf verification (lead, isolated WeCertify clone; original untouched)
+
+`git clone --no-hardlinks` of WeCertify into $TMPDIR; auto mode; Node v26.13.1.
+
+| Metric | Baseline (Phase 1) | Verified now | Note |
+|--------|--------------------|--------------|------|
+| Cold sync (auto) | 8591 ms | 2470 ms | ~3.5× faster (confirms store-worker claim) |
+| Files / nodes / edges | 286 / 2372 / 7731 | 286 / 2373 / 8232 | +1 node / +edges from frameworks corrections |
+| Warm node lookup | — | 0.11 ms | find + neighbor edges over loaded graph |
+| Warm search | — | 0.10 ms | substring over node names |
+| Warm graph load (direct store.load, uncached) | — | 54.7 ms | server ST-02 stamp cache avoids re-parse per request |
+
+Packaging: `npm run verify:package` pass — tarball 691.7 kB packed / 2.1 MB unpacked / 62 files, version 1.0.0-dev.0; isolated install + serve + impact (2 results) OK.
 
 ## Verified-working (do not re-audit)
 
