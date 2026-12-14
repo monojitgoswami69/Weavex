@@ -82,6 +82,14 @@ export function planSkillInstall({
 
   const defs = getClientDefinitions(ctx);
   const byId = new Map(defs.map((d) => [d.id, d]));
+  // Some clients share a skill path (e.g. Codex & Antigravity both use .agents/skills/weavex).
+  // Shared paths must render identical content so repeated installs across clients stay idempotent.
+  const pathCounts = new Map();
+  for (const d of defs) {
+    for (const p of [d.skills?.userPath, d.skills?.projectPath]) {
+      if (p) pathCounts.set(p, (pathCounts.get(p) ?? 0) + 1);
+    }
+  }
   const targets = [...new Set(clientIds ?? [])].map((id) => {
     const c = byId.get(id);
     if (!c) {
@@ -106,7 +114,8 @@ export function planSkillInstall({
       }
 
       const targetPath = scope === 'user' ? client.skills.userPath : client.skills.projectPath;
-      const content = renderWeavexSkillMarkdown({ clientName: client.name });
+      const sharedPath = (pathCounts.get(targetPath) ?? 0) > 1;
+      const content = renderWeavexSkillMarkdown({ clientName: sharedPath ? null : client.name });
       let exists = false;
       let current = '';
       try {

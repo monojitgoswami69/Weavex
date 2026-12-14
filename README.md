@@ -154,10 +154,10 @@ Weavex can safely configure MCP connections (tools) and reusable `SKILL.md` work
 |---|---|---|---|---|
 | `codex` | `stdio` (TOML `[mcp_servers.weavex]`) | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` | `.codex/config.toml` (team-committable) | `~/.agents/skills/weavex/SKILL.md` / `.agents/skills/weavex/SKILL.md` |
 | `claude-code` | `stdio` (JSON `mcpServers`) | `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`) | `.mcp.json` (team-committable) | `~/.claude/skills/weavex/SKILL.md` / `.claude/skills/weavex/SKILL.md` |
-| `opencode` | `stdio` via `"type": "local"` (JSON/JSONC `mcp`) | `$XDG_CONFIG_HOME/opencode/opencode.json` (or `~/.config/opencode/opencode.json`; `%USERPROFILE%\.config\opencode\opencode.json` on Windows) | `opencode.json` or `opencode.jsonc` (team-committable) | `~/.config/opencode/skills/weavex/SKILL.md` / `.opencode/skills/weavex/SKILL.md` |
+| `opencode` | `stdio` via `"type": "local"` (JSON/JSONC `mcp.servers`, V2) | `$XDG_CONFIG_HOME/opencode/opencode.json` (or `~/.config/opencode/opencode.json`; `%USERPROFILE%\.config\opencode\opencode.json` on Windows) | `opencode.json` or `opencode.jsonc` (team-committable) | `~/.config/opencode/skills/weavex/SKILL.md` / `.opencode/skills/weavex/SKILL.md` |
 | `cursor` | `stdio` (JSON/JSONC `mcpServers`) | `~/.cursor/mcp.json` (`%USERPROFILE%\.cursor\mcp.json` on Windows) | `.cursor/mcp.json` (team-committable) | `~/.cursor/skills/weavex/SKILL.md` / `.cursor/skills/weavex/SKILL.md` |
-| `antigravity` | `stdio` (JSON `mcpServers`) | `~/.gemini/config/mcp_config.json` | Unsupported (`project` MCP not standalone; use `.agents/skills/`) | `~/.gemini/config/skills/weavex/SKILL.md` / `.agents/skills/weavex/SKILL.md` |
-| `copilot` | `stdio` (`"type": "stdio"`, JSON) | `~/.copilot/mcp-config.json` (`$COPILOT_HOME`, Copilot CLI `mcpServers`) | `.vscode/mcp.json` (VS Code Copilot Workspace `servers`, team-committable) | `~/.copilot/skills/weavex/SKILL.md` / `.github/skills/weavex/SKILL.md` |
+| `antigravity` | `stdio` (JSON `mcpServers`) | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` (team-committable) | `~/.gemini/config/skills/weavex/SKILL.md` / `.agents/skills/weavex/SKILL.md` |
+| `copilot` | `"local"` global (`tools: ["*"]`) / `"stdio"` project (JSON) | `~/.copilot/mcp-config.json` (`$COPILOT_HOME`, Copilot CLI `mcpServers`) | `.vscode/mcp.json` (VS Code Copilot Workspace `servers`, team-committable) | `~/.copilot/skills/weavex/SKILL.md` / `.github/skills/weavex/SKILL.md` |
 
 ### MCP Setup & Skill Commands
 
@@ -200,10 +200,12 @@ enabled = true
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "weavex": {
-      "type": "local",
-      "command": ["weavex", "mcp", "/path/to/repo"],
-      "enabled": true
+    "servers": {
+      "weavex": {
+        "type": "local",
+        "command": ["weavex", "mcp", "/path/to/repo"],
+        "disabled": false
+      }
     }
   }
 }
@@ -215,7 +217,7 @@ enabled = true
     "weavex": {
       "type": "stdio",
       "command": "weavex",
-      "args": ["mcp", "."]
+      "args": ["mcp", "/path/to/repo"]
     }
   }
 }

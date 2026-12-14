@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -120,7 +120,7 @@ export function getClientDefinitions(ctxInput = {}) {
       name: 'Codex',
       transport: 'stdio',
       format: 'toml',
-      restartHint: 'Restart Codex or start a new session to reload [mcp_servers.weavex].',
+      restartHint: 'Restart Codex or start a new session to reload [mcp_servers.weavex]. Project scope also requires trusting the repo: add [projects."<absolute repo path>"] trust_level = "trusted" to ~/.codex/config.toml (Weavex does not auto-trust).',
       installedHints: [codexHome, P.join(homeDir, '.agents')],
       user: {
         supported: true,
@@ -182,12 +182,13 @@ export function getClientDefinitions(ctxInput = {}) {
       name: 'OpenCode',
       transport: 'stdio',
       format: 'jsonc',
-      restartHint: 'Restart OpenCode to pick up changes in opencode.json.',
+      restartHint: 'Restart OpenCode (`opencode service restart`) or start a new session to pick up opencode.json; allow a brief warm-up before the first MCP call so the server is detected.',
       installedHints: [P.join(xdgConfigHome, 'opencode'), P.join(projectRoot, '.opencode')],
       user: {
         supported: true,
         configPath: pickOpencodePath(P, P.join(xdgConfigHome, 'opencode')),
-        containerPath: ['mcp'],
+        containerPath: ['mcp', 'servers'],
+        legacyContainerPath: ['mcp'],
         scaffold: { $schema: 'https://opencode.ai/config.json' },
         teamCommitted: false,
         format: 'jsonc',
@@ -196,7 +197,8 @@ export function getClientDefinitions(ctxInput = {}) {
       project: {
         supported: true,
         configPath: pickOpencodePath(P, projectRoot, true),
-        containerPath: ['mcp'],
+        containerPath: ['mcp', 'servers'],
+        legacyContainerPath: ['mcp'],
         scaffold: { $schema: 'https://opencode.ai/config.json' },
         teamCommitted: true,
         format: 'jsonc',
@@ -209,7 +211,7 @@ export function getClientDefinitions(ctxInput = {}) {
         projectPath: P.join(projectRoot, '.opencode', 'skills', 'weavex', 'SKILL.md'),
       },
       buildEntry({ command, args }) {
-        return { type: 'local', command: [command, ...args], enabled: true };
+        return { type: 'local', command: [command, ...args], disabled: false };
       },
     },
     {
@@ -263,8 +265,12 @@ export function getClientDefinitions(ctxInput = {}) {
         allowComments: false,
       },
       project: {
-        supported: false,
-        reason: 'Antigravity MCP servers are configured globally (~/.gemini/config/mcp_config.json) or via plugins; use "user" scope for MCP and "project" (.agents/skills/weavex/SKILL.md) for skills.',
+        supported: true,
+        configPath: P.join(projectRoot, '.agents', 'mcp_config.json'),
+        containerPath: ['mcpServers'],
+        teamCommitted: true,
+        format: 'json',
+        allowComments: false,
       },
       skills: {
         supported: true,
@@ -308,15 +314,30 @@ export function getClientDefinitions(ctxInput = {}) {
         projectPath: P.join(projectRoot, '.github', 'skills', 'weavex', 'SKILL.md'),
         rulesNote: 'Repo-wide Copilot instructions can also reference .github/copilot-instructions.md.',
       },
-      buildEntry({ command, args }) {
-        return { type: 'stdio', command, args };
+      buildEntry({ command, args, scope }) {
+        // Copilot CLI user scope (~/.copilot/mcp-config.json) uses type:"local" with tools:["*"];
+        // VS Code workspace scope (.vscode/mcp.json) uses type:"stdio".
+        return scope === 'user'
+          ? { type: 'local', command, args, tools: ['*'] }
+          : { type: 'stdio', command, args };
       },
     },
   ];
 }
 
+function inspectJsonContainer(rootValue, containerPath, serverName) {
+  let container = rootValue;
+  for (const seg of containerPath) {
+    if (container[seg] === undefined) return { configured: false, entry: null };
+    if (!isPlainObject(container[seg])) return { error: `Expected "${containerPath.join('.')}" to be an object` };
+    container = container[seg];
+  }
+  if (Object.hasOwn(container, serverName)) return { configured: true, entry: container[serverName] };
+  return { configured: false, entry: null };
+}
+
 function safeInspectConfigFile(configSpec, serverName = 'weavex') {
-  const { configPath, format, containerPath, allowComments } = configSpec;
+  const { configPath, format, containerPath, legacyContainerPath, allowComments } = configSpec;
   const result = {
     exists: false,
     readable: true,
@@ -324,6 +345,7 @@ function safeInspectConfigFile(configSpec, serverName = 'weavex') {
     configured: false,
     entry: null,
     error: null,
+    relio: { configured: false, entry: null },
   };
   try {
     if (!existsSync(configPath)) return result;
@@ -338,23 +360,22 @@ function safeInspectConfigFile(configSpec, serverName = 'weavex') {
       if (!parsed.ok) return { ...result, valid: false, error: parsed.error };
       result.configured = parsed.exists;
       result.entry = parsed.entry;
+      const relioParsed = parseTomlMcpSection(raw, 'relio');
+      if (relioParsed.ok && relioParsed.exists) result.relio = { configured: true, entry: relioParsed.entry };
       return result;
     }
     const parsed = parseJsonConfig(raw, { allowComments });
     if (!parsed.ok) return { ...result, valid: false, error: parsed.error };
-    let container = parsed.value;
-    for (const seg of containerPath) {
-      if (container[seg] === undefined) {
-        return result;
+    const containers = legacyContainerPath ? [containerPath, legacyContainerPath] : [containerPath];
+    for (const cp of containers) {
+      const insp = inspectJsonContainer(parsed.value, cp, serverName);
+      if (insp.error) return { ...result, valid: false, error: insp.error };
+      if (insp.configured && !result.configured) {
+        result.configured = true;
+        result.entry = insp.entry;
       }
-      if (!isPlainObject(container[seg])) {
-        return { ...result, valid: false, error: `Expected "${containerPath.join('.')}" to be an object` };
-      }
-      container = container[seg];
-    }
-    if (Object.hasOwn(container, serverName)) {
-      result.configured = true;
-      result.entry = container[serverName];
+      const relioInsp = inspectJsonContainer(parsed.value, cp, 'relio');
+      if (relioInsp.configured && !result.relio.configured) result.relio = { configured: true, entry: relioInsp.entry };
     }
     return result;
   } catch (err) {
@@ -366,6 +387,40 @@ function safeInspectConfigFile(configSpec, serverName = 'weavex') {
       error: `${err.code || 'ERR'}: ${err.message}`,
     };
   }
+}
+
+/**
+ * Compute the primary config edit and, when a legacy container exists (e.g. OpenCode V1 `mcp`),
+ * compose a cleanup of the legacy `weavex` entry. On write this upgrades V1 -> V2; on removal it
+ * deletes both. Unrelated servers and comments are preserved by the underlying editor.
+ */
+function computeEditWithLegacy(target, { currentText, entry }) {
+  const primary = target.format === 'toml'
+    ? computeTomlMcpEdit({ currentText, serverName: 'weavex', entry })
+    : computeJsonConfigEdit({
+        currentText,
+        containerPath: target.containerPath,
+        entryKey: 'weavex',
+        entryValue: entry,
+        allowComments: Boolean(target.allowComments),
+        scaffold: target.scaffold ?? {},
+      });
+  if (!primary.ok || !target.legacyContainerPath || target.format === 'toml') return primary;
+  const baseText = primary.nextText ?? currentText;
+  const legacy = computeJsonConfigEdit({
+    currentText: baseText,
+    containerPath: target.legacyContainerPath,
+    entryKey: 'weavex',
+    entryValue: null,
+    allowComments: Boolean(target.allowComments),
+  });
+  if (!legacy.ok) return primary;
+  return {
+    ok: true,
+    changed: Boolean(primary.changed || legacy.changed),
+    nextText: legacy.nextText ?? baseText,
+    error: null,
+  };
 }
 
 /**
@@ -395,6 +450,13 @@ export function detectIntegrations(options = {}) {
     let skillProjectInstalled = false;
     try { skillUserInstalled = Boolean(client.skills.userPath && existsSync(client.skills.userPath)); } catch {}
     try { skillProjectInstalled = Boolean(client.skills.projectPath && existsSync(client.skills.projectPath)); } catch {}
+    const relioSkillPath = (p) => (p ? p.replace(/weavex([/\\])SKILL\.md$/, 'relio$1SKILL.md') : null);
+    const relioUserPath = relioSkillPath(client.skills.userPath);
+    const relioProjectPath = relioSkillPath(client.skills.projectPath);
+    let relioUserInstalled = false;
+    let relioProjectInstalled = false;
+    try { relioUserInstalled = Boolean(relioUserPath && existsSync(relioUserPath)); } catch {}
+    try { relioProjectInstalled = Boolean(relioProjectPath && existsSync(relioProjectPath)); } catch {}
 
     return {
       id: client.id,
@@ -429,6 +491,12 @@ export function detectIntegrations(options = {}) {
         projectPath: client.skills.projectPath,
         userInstalled: skillUserInstalled,
         projectInstalled: skillProjectInstalled,
+        relio: {
+          userPath: relioUserPath,
+          projectPath: relioProjectPath,
+          userInstalled: relioUserInstalled,
+          projectInstalled: relioProjectInstalled,
+        },
       },
     };
   });
@@ -546,10 +614,9 @@ export function planIntegrationSetup({
   }
 
   const exe = executableOverride ?? resolveWeavexExecutable({ platform, env });
-  const mcpArgs = scope === 'project' && exe.portable
-    ? ['mcp', '.']
-    : ['mcp', ctx.projectRoot];
-  const fullArgs = [...exe.prefixArgs, ...mcpArgs];
+  // Always write the absolute project root so the written invocation is cwd-independent
+  // and matches exactly what applyIntegrationPlan launch validation verifies.
+  const fullArgs = [...exe.prefixArgs, 'mcp', ctx.projectRoot];
 
   return {
     scope,
@@ -589,17 +656,15 @@ export function planIntegrationSetup({
         };
       }
 
-      const entry = client.buildEntry({ command: exe.command, args: fullArgs });
-      const editResult = target.format === 'toml'
-        ? computeTomlMcpEdit({ currentText, serverName: 'weavex', entry })
-        : computeJsonConfigEdit({
-            currentText,
-            containerPath: target.containerPath,
-            entryKey: 'weavex',
-            entryValue: entry,
-            allowComments: Boolean(target.allowComments),
-            scaffold: target.scaffold ?? {},
-          });
+      const entry = client.buildEntry({ command: exe.command, args: fullArgs, scope });
+      const editResult = computeEditWithLegacy(target, { currentText, entry });
+
+      let trustNote = null;
+      if (client.id === 'codex' && scope === 'project') {
+        let real = ctx.projectRoot;
+        try { real = realpathSync.native(ctx.projectRoot); } catch {}
+        trustNote = `Codex must trust this repo before project MCP loads: add [projects."${real}"] trust_level = "trusted" to ${P.join(ctx.codexHome, 'config.toml')} (Weavex does not auto-trust).`;
+      }
 
       return {
         clientId: client.id,
@@ -618,6 +683,7 @@ export function planIntegrationSetup({
         changed: Boolean(editResult.changed),
         nextText: editResult.nextText ?? null,
         error: editResult.error ?? null,
+        ...(trustNote ? { trustNote } : {}),
       };
     }),
   };
@@ -757,15 +823,7 @@ export function planIntegrationRemoval({
         continue;
       }
 
-      const editResult = target.format === 'toml'
-        ? computeTomlMcpEdit({ currentText, serverName: 'weavex', entry: null })
-        : computeJsonConfigEdit({
-            currentText,
-            containerPath: target.containerPath,
-            entryKey: 'weavex',
-            entryValue: null,
-            allowComments: Boolean(target.allowComments),
-          });
+      const editResult = computeEditWithLegacy(target, { currentText, entry: null });
 
       operations.push({
         clientId: client.id,

@@ -58,7 +58,9 @@ test('cross-platform path resolution across macOS, Linux (XDG), and Windows', ()
   assert.equal(byDarwin.opencode.user.path, '/Users/alex/.config/opencode/opencode.json');
   assert.equal(byDarwin.cursor.user.path, '/Users/alex/.cursor/mcp.json');
   assert.equal(byDarwin.antigravity.user.path, '/Users/alex/.gemini/config/mcp_config.json');
-  assert.equal(byDarwin.antigravity.project.supported, false);
+  // MCP-14: Antigravity project scope is supported via <workspace>/.agents/mcp_config.json.
+  assert.equal(byDarwin.antigravity.project.supported, true);
+  assert.equal(byDarwin.antigravity.project.path, '/Users/alex/work/app/.agents/mcp_config.json');
   assert.equal(byDarwin.copilot.user.path, '/Users/alex/.copilot/mcp-config.json');
   assert.equal(byDarwin.copilot.project.path, '/Users/alex/work/app/.vscode/mcp.json');
 
@@ -161,8 +163,11 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
   const openParsed = parseJsonConfig(openAfter, { allowComments: true });
   assert.equal(openParsed.ok, true);
   assert.equal(openParsed.value.mcp.keepme.type, 'local');
-  assert.equal(openParsed.value.mcp.weavex.type, 'local');
-  assert.deepEqual(openParsed.value.mcp.weavex.command, ['weavex', 'mcp', repo]);
+  // MCP-08: OpenCode now writes V2-native mcp.servers.<name> with `disabled` (not V1 mcp.<name>/enabled).
+  assert.equal(openParsed.value.mcp.weavex, undefined);
+  assert.equal(openParsed.value.mcp.servers.weavex.type, 'local');
+  assert.equal(openParsed.value.mcp.servers.weavex.disabled, false);
+  assert.deepEqual(openParsed.value.mcp.servers.weavex.command, ['weavex', 'mcp', repo]);
 
   const claudeParsed = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8'));
   assert.equal(claudeParsed.theme, 'dark');
@@ -172,14 +177,16 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
   assert.equal(statSync(join(home, '.cursor', 'mcp.json')).mode & 0o777, 0o600);
   assert.equal(JSON.parse(readFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers.weavex.command, 'weavex');
 
-  // 4. Project-level setup for copilot (.vscode/mcp.json uses `servers`) preserves comments; antigravity reports unsupported MCP honestly while installing project skill
+  // 4. Project-level setup for copilot (.vscode/mcp.json uses `servers`) preserves comments; antigravity now writes project MCP (.agents/mcp_config.json) plus project skill
   const setupProj = spawnSync(
     process.execPath,
     [CLI_PATH, 'mcp', 'install', repo, '--agent', 'copilot,antigravity', '--scope', 'project', '--skills', 'yes', '--yes'],
     { env, encoding: 'utf8' },
   );
   assert.equal(setupProj.status, 0, setupProj.stderr);
-  assert.match(setupProj.stdout, /Antigravity.*global/i);
+  const agProj = parseJsonConfig(readFileSync(join(repo, '.agents', 'mcp_config.json'), 'utf8'));
+  assert.equal(agProj.ok, true);
+  assert.equal(agProj.value.mcpServers.weavex.command, 'weavex');
   assert.equal(existsSync(join(repo, '.agents', 'skills', 'weavex', 'SKILL.md')), true);
   const vsText = readFileSync(join(repo, '.vscode', 'mcp.json'), 'utf8');
   assert.match(vsText, /\/\/ Workspace Copilot MCP/);
@@ -187,7 +194,8 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
   assert.equal(vsParsed.ok, true);
   assert.equal(vsParsed.value.servers.existing.command, 'node');
   assert.equal(vsParsed.value.servers.weavex.type, 'stdio');
-  assert.deepEqual(vsParsed.value.servers.weavex.args, ['mcp', '.']);
+  // MCP-16: portable project configs now write the absolute root (cwd-independent, matches launch validation).
+  assert.deepEqual(vsParsed.value.servers.weavex.args, ['mcp', repo]);
 
   // 5. Idempotent repeated setup makes zero changes & writes zero duplicate entries
   const planRepeat = planIntegrationSetup({
@@ -214,6 +222,7 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
   const openRemoved = parseJsonConfig(readFileSync(join(home, '.config', 'opencode', 'opencode.jsonc'), 'utf8'), { allowComments: true });
   assert.equal(openRemoved.value.mcp.keepme.type, 'local');
   assert.equal(openRemoved.value.mcp.weavex, undefined);
+  assert.equal(openRemoved.value.mcp.servers?.weavex, undefined);
 
   const vsRemoved = parseJsonConfig(readFileSync(join(repo, '.vscode', 'mcp.json'), 'utf8'), { allowComments: true });
   assert.equal(vsRemoved.value.servers.existing.command, 'node');

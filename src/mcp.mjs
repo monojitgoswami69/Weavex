@@ -1,19 +1,87 @@
-import { existsSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { resolveAnalysisMode } from './analysis-mode.mjs';
 import { analyzeChangeReport } from './change-intelligence.mjs';
 import { impact, normalizeImpactOptions } from './impact.mjs';
 import { sanitizeValue } from './sanitize.mjs';
-import { canonicalLabel } from './schema.mjs';
+import { NODE_TYPES, canonicalLabel } from './schema.mjs';
 import { databasePath, initStore, openStore } from './store.mjs';
-import { sync } from './sync.mjs';
+import { headRevision, sync } from './sync.mjs';
+import { fingerprintTree, readEligibleWorktreeFiles } from './intake.mjs';
 import { selectAffectedTests } from './test-selector.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
+const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', '2025-06-18']);
 const MAX_ITEMS = 25;
+const MAX_LINKS = 60;
+const MAX_PATHS = 12;
+const REPORT_LIMIT_MAX = 100;
+const SERVER_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version ?? '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+})();
+const SERVER_INSTRUCTIONS = 'Weavex exposes read-only local code-graph tools; results are compact JSON. '
+  + 'Call get_weavex_status first; if uninitialized call initialize_weavex then analyze_repository, and if stale call analyze_repository to refresh. '
+  + 'Large collections are capped: read each collection\'s total/truncated flags and use limit/offset to page. '
+  + 'search_symbols tokenizes natural-language queries and ranks exact name matches first.';
+const NODE_TYPE_SET = new Set(Object.keys(NODE_TYPES));
+const SEARCH_STOPWORDS = new Set([
+  'where', 'is', 'are', 'was', 'were', 'be', 'the', 'a', 'an', 'what', 'which', 'how', 'does', 'do', 'did',
+  'handled', 'located', 'find', 'show', 'me', 'in', 'of', 'for', 'to', 'and', 'or', 'it', 'this', 'that',
+  'these', 'those', 'by', 'with', 'from', 'on', 'at', 'as', 'not', 'no', 'can', 'could', 'should', 'would',
+  'will', 'shall', 'may', 'might', 'must', 'have', 'has', 'had', 'having', 'tell', 'explain', 'describe',
+  'list', 'search', 'look', 'lookup', 'see', 'check', 'get', 'all', 'any', 'some', 'my', 'our', 'your',
+]);
 const mcpAnalysisState = new Map();
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Validate tool arguments against the declared JSON schema (types, ranges, enums, required, closed objects). */
+function validateToolArgs(name, toolSpec, args) {
+  const schema = toolSpec.inputSchema ?? {};
+  const props = schema.properties ?? {};
+  for (const reqField of schema.required ?? []) {
+    if (args[reqField] === undefined || args[reqField] === null || args[reqField] === '') {
+      return `Missing required parameter "${reqField}"`;
+    }
+  }
+  for (const key of Object.keys(args)) {
+    if (!Object.hasOwn(props, key)) return `Unexpected parameter "${key}" for ${name}`;
+  }
+  for (const [key, value] of Object.entries(args)) {
+    if (value === undefined || value === null) continue;
+    const spec = props[key];
+    if (!spec) continue;
+    if (spec.type === 'string') {
+      if (typeof value !== 'string') return `Parameter "${key}" must be a string`;
+      if (Array.isArray(spec.enum) && !spec.enum.includes(value)) {
+        return `Parameter "${key}" must be one of: ${spec.enum.join(', ')}`;
+      }
+    } else if (spec.type === 'integer') {
+      if (typeof value !== 'number' || !Number.isInteger(value)) return `Parameter "${key}" must be an integer`;
+      if (spec.minimum !== undefined && value < spec.minimum) return `Parameter "${key}" must be >= ${spec.minimum}`;
+      if (spec.maximum !== undefined && value > spec.maximum) return `Parameter "${key}" must be <= ${spec.maximum}`;
+    } else if (spec.type === 'boolean') {
+      if (typeof value !== 'boolean') return `Parameter "${key}" must be a boolean`;
+    }
+  }
+  return null;
+}
+
+/** Slice a collection with limit/offset and report its true total and truncation state. */
+function paginate(list, limit, offset = 0) {
+  const arr = Array.isArray(list) ? list : [];
+  const items = arr.slice(offset, offset + limit);
+  return { items, total: arr.length, truncated: offset + items.length < arr.length };
+}
 
 function getAnalysisTracker(absRoot) {
   let entry = mcpAnalysisState.get(absRoot);
@@ -49,32 +117,35 @@ export const MCP_TOOLS = [
   },
   {
     name: 'search_symbols',
-    description: 'Search symbols, files, routes, tables, and services in the indexed graph (bounded to 25 results).',
+    description: 'Search symbols, files, routes, tables, and services in the indexed graph. The query is tokenized (natural-language stopwords dropped) and all tokens must match name/ID/file/path. Results are relevance-ranked (exact name > prefix > substring > path-only) and paginated; returns total/truncated/offset plus did-you-mean suggestions when empty.',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Substring to match against name, ID, file path, or route path.' },
-        type: { type: 'string', description: 'Optional node type filter (function, class, route, table, component, application).' },
+        query: { type: 'string', description: 'Words or substring to match against name, ID, file path, or route path.' },
+        type: { type: 'string', description: 'Optional node type filter; must be a known node type (e.g. function, class, route, table, component, application).' },
         limit: { type: 'integer', minimum: 1, maximum: MAX_ITEMS },
+        offset: { type: 'integer', minimum: 0, description: 'Skip this many ranked matches (pagination).' },
       },
       required: ['query'],
+      additionalProperties: false,
     },
   },
   {
     name: 'get_node',
-    description: 'Fetch details and direct neighborhood counts for a node by exact ID or unique name.',
+    description: 'Fetch details and direct neighborhood counts for a node by exact ID, unique name, route path, or repository-relative file path. Returns suggestions when not found.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string' },
-        revision: { type: 'string' },
+        revision: { type: 'string', description: 'Snapshot revision; defaults to WORKTREE. Other revisions must already be indexed.' },
       },
       required: ['id'],
+      additionalProperties: false,
     },
   },
   {
     name: 'get_dependencies',
-    description: 'List outgoing dependencies of a symbol or file.',
+    description: 'List outgoing dependencies of a symbol or file (structural containment edges excluded). Returns count/total/truncated.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -83,11 +154,12 @@ export const MCP_TOOLS = [
         limit: { type: 'integer', minimum: 1, maximum: MAX_ITEMS },
       },
       required: ['id'],
+      additionalProperties: false,
     },
   },
   {
     name: 'get_dependents',
-    description: 'List incoming dependents/consumers of a symbol, endpoint, or table.',
+    description: 'List incoming dependents/consumers of a symbol, endpoint, or table (structural containment edges excluded). Returns count/total/truncated.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -96,11 +168,12 @@ export const MCP_TOOLS = [
         limit: { type: 'integer', minimum: 1, maximum: MAX_ITEMS },
       },
       required: ['id'],
+      additionalProperties: false,
     },
   },
   {
     name: 'get_blast_radius',
-    description: 'Compute relationship-aware downstream blast radius for a symbol.',
+    description: 'Compute relationship-aware downstream blast radius for a symbol. Each result path is an array of indices into the shared pathRefs ID table (deduplicated). Returns total/truncated.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -110,6 +183,7 @@ export const MCP_TOOLS = [
         tests: { type: 'boolean' },
       },
       required: ['symbol'],
+      additionalProperties: false,
     },
   },
   {
@@ -122,7 +196,10 @@ export const MCP_TOOLS = [
         incoming: { type: 'boolean', description: 'Compare the previous indexed HEAD against the current HEAD.' },
         base: { type: 'string' },
         target: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: REPORT_LIMIT_MAX, description: 'Max items per collection (default 25).' },
+        offset: { type: 'integer', minimum: 0, description: 'Skip this many items per collection (pagination).' },
       },
+      additionalProperties: false,
     },
   },
   {
@@ -135,7 +212,10 @@ export const MCP_TOOLS = [
         incoming: { type: 'boolean' },
         base: { type: 'string' },
         target: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: REPORT_LIMIT_MAX },
+        offset: { type: 'integer', minimum: 0 },
       },
+      additionalProperties: false,
     },
   },
   {
@@ -145,7 +225,10 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         staged: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: REPORT_LIMIT_MAX },
+        offset: { type: 'integer', minimum: 0 },
       },
+      additionalProperties: false,
     },
   },
   {
@@ -156,14 +239,17 @@ export const MCP_TOOLS = [
       properties: {
         from: { type: 'string' },
         to: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: REPORT_LIMIT_MAX },
+        offset: { type: 'integer', minimum: 0 },
       },
       required: ['from', 'to'],
+      additionalProperties: false,
     },
   },
   {
     name: 'get_service_map',
     description: 'Return discovered applications/services/workers and cross-service interactions.',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'trace_request',
@@ -174,26 +260,89 @@ export const MCP_TOOLS = [
         routeOrSymbol: { type: 'string' },
       },
       required: ['routeOrSymbol'],
+      additionalProperties: false,
     },
   },
 ];
 
 function briefNode(n) {
   if (!n) return null;
-  return {
-    id: n.id,
-    name: n.name ?? n.id,
-    type: canonicalLabel(n.type),
-    kind: n.kind ?? null,
-    file: n.file ?? null,
-    line: n.line ?? null,
-    endLine: n.endLine ?? null,
-    method: n.method ?? null,
-    path: n.path ?? null,
-    signature: n.signature ?? null,
-    params: Array.isArray(n.params) ? n.params : null,
-    returnType: n.returnType ?? null,
-  };
+  const out = { id: n.id, name: n.name ?? n.id, type: canonicalLabel(n.type) };
+  if (n.kind != null) out.kind = n.kind;
+  if (n.file != null) out.file = n.file;
+  if (n.line != null) out.line = n.line;
+  if (n.endLine != null) out.endLine = n.endLine;
+  if (n.method != null) out.method = n.method;
+  if (n.path != null) out.path = n.path;
+  if (n.signature != null) out.signature = n.signature;
+  if (Array.isArray(n.params)) out.params = n.params;
+  if (n.returnType != null) out.returnType = n.returnType;
+  return out;
+}
+
+/** Bounded Levenshtein distance for did-you-mean suggestions (early-exit above max). */
+function editDistance(a, b, max = 2) {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (cur[j] < rowMin) rowMin = cur[j];
+    }
+    if (rowMin > max) return max + 1;
+    for (let j = 0; j <= b.length; j++) prev[j] = cur[j];
+  }
+  return prev[b.length];
+}
+
+/** Rank near-matches for a failed lookup so callers get actionable did-you-mean suggestions. */
+function suggestNodes(graph, needle, limit = 5) {
+  const q = String(needle ?? '').toLowerCase();
+  if (!q) return [];
+  const qTokens = new Set(q.split(/[^a-z0-9]+/).filter(Boolean));
+  const scored = [];
+  for (const n of graph?.nodes ?? []) {
+    const name = String(n.name ?? '').toLowerCase();
+    const id = String(n.id ?? '').toLowerCase();
+    let score = 0;
+    if (name === q) score = 100;
+    else if (name.includes(q) || (name && q.includes(name))) score = 60;
+    else if (id.includes(q)) score = 40;
+    else {
+      const overlap = name.split(/[^a-z0-9]+/).filter((t) => t && qTokens.has(t)).length;
+      if (overlap) score = 20 + overlap;
+      else if (q.length >= 3 && Math.abs(name.length - q.length) <= 2) {
+        const dist = editDistance(name, q, 2);
+        if (dist <= 2) score = 30 - dist;
+      }
+    }
+    if (score) scored.push({ score, n });
+  }
+  scored.sort((a, b) => b.score - a.score || String(a.n.id).localeCompare(String(b.n.id)));
+  return scored.slice(0, limit).map(({ n }) => briefNode(n));
+}
+
+/**
+ * Read the analyzed source slice for an inline handler so file-scoped call edges can be
+ * attributed by line range. Returns null when the file is missing, escapes the repository,
+ * or no longer matches the indexed snapshot hash (avoids stale misattribution).
+ */
+function handlerSourceSlice(absRoot, graph, node) {
+  try {
+    const rootAbs = resolve(absRoot);
+    const abs = resolve(rootAbs, node.file);
+    if (abs !== rootAbs && !abs.startsWith(rootAbs + sep)) return null;
+    const text = readFileSync(abs, 'utf8');
+    const expected = graph?.files?.[node.file];
+    if (typeof expected === 'string' && createHash('sha256').update(text).digest('hex') !== expected) return null;
+    return text.split(/\r?\n/).slice(node.line - 1, node.endLine).join('\n');
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -208,17 +357,8 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
   const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
   const toolSpec = MCP_TOOLS.find((t) => t.name === name);
   if (!toolSpec) return { error: `Unknown tool "${name}"` };
-  for (const reqField of toolSpec.inputSchema.required ?? []) {
-    if (args[reqField] === undefined || args[reqField] === null || args[reqField] === '') {
-      return { error: `Missing required parameter "${reqField}"` };
-    }
-  }
-  if (toolSpec.inputSchema.additionalProperties === false) {
-    const allowed = new Set(Object.keys(toolSpec.inputSchema.properties ?? {}));
-    for (const k of Object.keys(args)) {
-      if (!allowed.has(k)) return { error: `Unexpected parameter "${k}" for ${name}` };
-    }
-  }
+  const validationError = validateToolArgs(name, toolSpec, args);
+  if (validationError) return { error: validationError };
 
   const dbFile = databasePath(absRoot);
   const initialized = existsSync(dbFile);
@@ -247,6 +387,15 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
         : tracker.status !== 'idle'
           ? tracker.status
           : (graphAvailable ? 'completed' : 'not-analyzed');
+      let stale = null;
+      if (worktreeGraph) {
+        try {
+          const currentKey = fingerprintTree(headRevision(absRoot), readEligibleWorktreeFiles(absRoot));
+          stale = worktreeGraph.worktreeKey !== currentKey;
+        } catch {
+          stale = null;
+        }
+      }
       return sanitizeValue({
         repository: absRoot,
         initialized: true,
@@ -260,6 +409,8 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
         updatedAt: worktreeMeta?.updatedAt ?? tracker.completedAt ?? null,
         revisionCount: meta.length,
         lastError: tracker.error,
+        stale,
+        ...(stale === true ? { nextStep: 'Worktree changed since the indexed snapshot; call analyze_repository to refresh the graph.' } : {}),
       });
     } finally {
       store.close();
@@ -357,7 +508,7 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
     return {
       initialized: false,
       graphAvailable: false,
-      error: 'Graph unavailable; initialize and analyze first (call initialize_weavex and analyze_repository, or run "weavex init").',
+      error: 'Graph unavailable; initialize and analyze first (call initialize_weavex and analyze_repository).',
     };
   }
 
@@ -378,8 +529,8 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
             initialized: true,
             graphAvailable: false,
             error: revision === 'WORKTREE'
-              ? 'Graph unavailable; initialize and analyze first (call analyze_repository, or run "weavex sync").'
-              : `Graph unavailable for revision "${revision}".`,
+              ? 'Graph unavailable; initialize and analyze first (call analyze_repository).'
+              : `No graph snapshot for revision "${revision}". analyze_repository only builds the WORKTREE snapshot; other revisions must already be indexed (e.g. by the weavex history command). Omit revision to query WORKTREE.`,
           },
         };
       }
@@ -394,30 +545,84 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
         if (byName.length === 1) hit = byName[0];
         else if (byName.length > 1) return { ambiguous: byName.slice(0, 8).map(briefNode) };
       }
+      if (!hit) {
+        const byFile = nodes.filter((n) => n.file === idOrName || n.id === `file:${idOrName}`);
+        if (byFile.length === 1) hit = byFile[0];
+        else if (byFile.length > 1) {
+          const fileNode = byFile.find((n) => canonicalLabel(n.type) === 'file');
+          if (fileNode) hit = fileNode;
+          else return { ambiguous: byFile.slice(0, 8).map(briefNode) };
+        }
+      }
       return hit ? { node: hit } : { notFound: true };
     };
 
     if (name === 'search_symbols') {
       const { graph, err } = requireGraph('WORKTREE');
       if (err) return err;
-      const q = String(args.query).toLowerCase();
+      const q = String(args.query).trim().toLowerCase();
       const typeFilter = args.type ? canonicalLabel(args.type) : null;
-      const limit = Math.min(Math.max(1, Number(args.limit) || MAX_ITEMS), MAX_ITEMS);
-      const matches = [];
+      if (typeFilter && !NODE_TYPE_SET.has(typeFilter)) {
+        return { error: `Unknown node type "${args.type}". Valid types include: function, class, route, table, component, application, file, service.` };
+      }
+      const limit = args.limit ?? MAX_ITEMS;
+      const offset = args.offset ?? 0;
+      const rawTokens = q.split(/[^a-z0-9_$./:-]+/).filter(Boolean);
+      const meaningful = rawTokens.filter((t) => !SEARCH_STOPWORDS.has(t));
+      const tokens = meaningful.length ? meaningful : rawTokens;
+      const scored = [];
       for (const n of graph.nodes ?? []) {
         if (typeFilter && canonicalLabel(n.type) !== typeFilter) continue;
-        const hay = `${n.name ?? ''} ${n.id ?? ''} ${n.file ?? ''} ${n.path ?? ''}`.toLowerCase();
-        if (hay.includes(q)) matches.push(briefNode(n));
-        if (matches.length >= limit) break;
+        const name = String(n.name ?? '').toLowerCase();
+        const id = String(n.id ?? '').toLowerCase();
+        const file = String(n.file ?? '').toLowerCase();
+        const path = String(n.path ?? '').toLowerCase();
+        const hay = `${name} ${id} ${file} ${path}`;
+        if (!tokens.every((t) => hay.includes(t))) continue;
+        let score = 0;
+        if (name === q) score = 100;
+        else if (q && name.startsWith(q)) score = 80;
+        for (const t of tokens) {
+          if (name === t) score = Math.max(score, 90);
+          else if (name.startsWith(t)) score = Math.max(score, 70);
+          else if (name.includes(t)) score = Math.max(score, 60);
+          else if (id.includes(t)) score = Math.max(score, 50);
+          else if (path.includes(t)) score = Math.max(score, 40);
+          else if (file.includes(t)) score = Math.max(score, 30);
+        }
+        scored.push({ score, n });
       }
-      return sanitizeValue({ count: matches.length, results: matches });
+      scored.sort((a, b) => b.score - a.score || String(a.n.name ?? '').localeCompare(String(b.n.name ?? '')) || String(a.n.id).localeCompare(String(b.n.id)));
+      const total = scored.length;
+      const page = scored.slice(offset, offset + limit);
+      const results = page.map(({ n }) => briefNode(n));
+      const payload = { count: results.length, total, truncated: offset + results.length < total, offset, results };
+      if (total === 0) {
+        const seen = new Set();
+        const suggestions = [];
+        for (const term of [q, ...tokens]) {
+          for (const s of suggestNodes(graph, term)) {
+            if (seen.has(s.id)) continue;
+            seen.add(s.id);
+            suggestions.push(s);
+            if (suggestions.length >= 5) break;
+          }
+          if (suggestions.length >= 5) break;
+        }
+        if (suggestions.length) payload.suggestions = suggestions;
+        payload.hint = 'No symbols match all query tokens. Try fewer words, an exact symbol name, or one of the suggestions; call search_symbols with a broader term.';
+      }
+      return sanitizeValue(payload);
     }
 
     if (name === 'get_node') {
       const { graph, err } = requireGraph(args.revision || 'WORKTREE');
       if (err) return err;
       const res = resolveTarget(graph, String(args.id));
-      if (res.notFound) return { error: `Node "${args.id}" not found` };
+      if (res.notFound) {
+        const suggestions = suggestNodes(graph, args.id);
+        return { error: `Node "${args.id}" not found`, ...(suggestions.length ? { suggestions } : {}), hint: 'Call search_symbols to discover valid node IDs, or pass a repository-relative file path.' };
+      }
       if (res.ambiguous) return { error: `Ambiguous symbol "${args.id}"`, candidates: res.ambiguous };
       const edges = graph.edges ?? [];
       return sanitizeValue({
@@ -431,22 +636,28 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
       const { graph, err } = requireGraph('WORKTREE');
       if (err) return err;
       const res = resolveTarget(graph, String(args.id));
-      if (res.notFound) return { error: `Node "${args.id}" not found` };
+      if (res.notFound) {
+        const suggestions = suggestNodes(graph, args.id);
+        return { error: `Node "${args.id}" not found`, ...(suggestions.length ? { suggestions } : {}), hint: 'Call search_symbols to discover valid node IDs.' };
+      }
       if (res.ambiguous) return { error: `Ambiguous symbol "${args.id}"`, candidates: res.ambiguous };
       const byId = new Map((graph.nodes ?? []).map((n) => [n.id, n]));
       const labelFilter = args.label ? canonicalLabel(args.label) : null;
-      const limit = Math.min(Math.max(1, Number(args.limit) || MAX_ITEMS), MAX_ITEMS);
+      const limit = args.limit ?? MAX_ITEMS;
       const out = [];
       for (const e of graph.edges ?? []) {
+        const lbl = canonicalLabel(e.label);
+        if (lbl === 'contains') continue;
         const matchDir = name === 'get_dependencies' ? e.source === res.node.id : e.target === res.node.id;
         if (!matchDir) continue;
-        if (labelFilter && canonicalLabel(e.label) !== labelFilter) continue;
+        if (labelFilter && lbl !== labelFilter) continue;
         const peer = byId.get(name === 'get_dependencies' ? e.target : e.source);
         if (!peer) continue;
-        out.push({ label: canonicalLabel(e.label), provenance: e.provenance, node: briefNode(peer) });
-        if (out.length >= limit) break;
+        out.push({ label: lbl, provenance: e.provenance, node: briefNode(peer) });
       }
-      return sanitizeValue({ id: res.node.id, count: out.length, items: out });
+      const total = out.length;
+      const items = out.slice(0, limit);
+      return sanitizeValue({ id: res.node.id, count: items.length, total, truncated: total > items.length, items });
     }
 
     if (name === 'get_blast_radius') {
@@ -459,20 +670,34 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
           tests: args.tests ?? false,
         });
         const hits = impact(graph, String(args.symbol), opts);
+        const page = hits.slice(0, MAX_ITEMS);
+        const pathRefs = [];
+        const refIndex = new Map();
+        const refFor = (id) => {
+          let idx = refIndex.get(id);
+          if (idx === undefined) {
+            idx = pathRefs.length;
+            pathRefs.push(id);
+            refIndex.set(id, idx);
+          }
+          return idx;
+        };
         return sanitizeValue({
           symbol: String(args.symbol),
           total: hits.length,
-          results: hits.slice(0, MAX_ITEMS).map((h) => ({
+          truncated: hits.length > page.length,
+          pathRefs,
+          results: page.map((h) => ({
             node: briefNode(h.node),
             hops: h.hops,
             crossService: h.crossService,
             confidence: h.confidence,
             context: h.context,
-            path: h.path,
+            path: h.path.map(refFor),
           })),
         });
       } catch (impactErr) {
-        return { error: impactErr.message };
+        return { error: String(impactErr.message).replace(/^--([a-z]+)/i, '$1') };
       }
     }
 
@@ -492,8 +717,21 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
         target = transition.currentHead;
       }
       const report = await analyzeChangeReport({ root: absRoot, store, base, target });
+      const limit = args.limit ?? MAX_ITEMS;
+      const offset = args.offset ?? 0;
+      const truncation = {};
+      const cap = (key, list, lim = limit, off = offset) => {
+        const p = paginate(list, lim, off);
+        truncation[key] = { total: p.total, truncated: p.truncated };
+        return p.items;
+      };
+      const capAffectedTests = (at) => {
+        if (!at || typeof at !== 'object') return at;
+        return { ...at, tests: cap('affectedTests.tests', at.tests), commands: cap('affectedTests.commands', at.commands) };
+      };
       if (name === 'get_affected_tests') {
-        return sanitizeValue({ base: report.base, target: report.target, ...report.affectedTests });
+        const at = capAffectedTests(report.affectedTests);
+        return sanitizeValue({ base: report.base, target: report.target, ...at, truncation, truncated: Object.values(truncation).some((t) => t.truncated) });
       }
       if (name === 'get_breaking_changes') {
         const breaking = report.findings.filter((f) => ['CRITICAL', 'HIGH', 'MEDIUM'].includes(f.severity));
@@ -501,29 +739,85 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
           base: report.base,
           target: report.target,
           breakingCount: breaking.length,
-          findings: breaking.slice(0, MAX_ITEMS),
-          affectedTests: report.affectedTests,
+          findings: cap('findings', breaking),
+          affectedTests: capAffectedTests(report.affectedTests),
+          truncation,
+          truncated: Object.values(truncation).some((t) => t.truncated),
         });
       }
+      const graphDiff = report.graphDiff ?? {};
+      const cappedGraphDiff = {
+        ...graphDiff,
+        addedNodeIds: cap('graphDiff.addedNodeIds', graphDiff.addedNodeIds),
+        removedNodeIds: cap('graphDiff.removedNodeIds', graphDiff.removedNodeIds),
+        modifiedNodeIds: cap('graphDiff.modifiedNodeIds', graphDiff.modifiedNodeIds),
+        renamedNodes: cap('graphDiff.renamedNodes', graphDiff.renamedNodes),
+        removedNodes: cap('graphDiff.removedNodes', graphDiff.removedNodes),
+      };
       return sanitizeValue({
         ...report,
-        findings: report.findings.slice(0, MAX_ITEMS),
-        affectedNodes: report.affectedNodes.slice(0, MAX_ITEMS),
-        paths: report.paths.slice(0, 12),
+        fileChanges: cap('fileChanges', report.fileChanges),
+        changes: cap('changes', report.changes),
+        contractDiffs: cap('contractDiffs', report.contractDiffs),
+        findings: cap('findings', report.findings),
+        affectedNodes: cap('affectedNodes', report.affectedNodes),
+        affectedServices: cap('affectedServices', report.affectedServices),
+        diagnostics: cap('diagnostics', report.diagnostics),
+        paths: cap('paths', report.paths, MAX_PATHS, 0),
+        graphDiff: cappedGraphDiff,
+        affectedTests: capAffectedTests(report.affectedTests),
+        truncation,
+        truncated: Object.values(truncation).some((t) => t.truncated),
       });
     }
 
     if (name === 'get_service_map') {
       const { graph, err } = requireGraph('WORKTREE');
       if (err) return err;
-      const services = (graph.nodes ?? [])
-        .filter((n) => ['application', 'service'].includes(canonicalLabel(n.type)))
-        .map(briefNode);
-      const links = (graph.edges ?? [])
-        .filter((e) => ['depends_on', 'imports_from', 'calls_service', 'exposes'].includes(canonicalLabel(e.label)))
-        .slice(0, 60)
+      const nodes = graph.nodes ?? [];
+      const edges = graph.edges ?? [];
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const isApp = (n) => ['application', 'service'].includes(canonicalLabel(n?.type));
+      const services = nodes.filter(isApp).map(briefNode);
+      const apps = nodes.filter(isApp);
+      const ownersByFile = new Map();
+      for (const e of edges) {
+        if (canonicalLabel(e.label) !== 'belongs_to' || !String(e.target).startsWith('file:')) continue;
+        const owner = byId.get(e.source);
+        if (!isApp(owner)) continue;
+        const f = e.target.slice(5);
+        const list = ownersByFile.get(f) ?? [];
+        if (!list.includes(e.source)) list.push(e.source);
+        ownersByFile.set(f, list);
+      }
+      const ownersForNode = (n) => {
+        if (!n) return [];
+        if (isApp(n)) return [n.id];
+        if (!n.file) return [];
+        const direct = ownersByFile.get(n.file);
+        if (direct?.length) return direct;
+        const out = [];
+        for (const a of apps) {
+          const root = String(a.metadata?.root ?? a.metadata?.path ?? '').replace(/\/$/, '');
+          const base = root === '.' ? '' : root;
+          if (!base || n.file === base || n.file.startsWith(`${base}/`)) out.push(a.id);
+        }
+        return out;
+      };
+      const linkEdges = edges.filter((e) => {
+        const lbl = canonicalLabel(e.label);
+        if (!['depends_on', 'imports_from', 'calls_service', 'exposes'].includes(lbl)) return false;
+        if (lbl === 'exposes') {
+          const srcOwners = ownersForNode(byId.get(e.source));
+          const tgtOwners = ownersForNode(byId.get(e.target));
+          const self = srcOwners.length && tgtOwners.length && srcOwners.some((s) => tgtOwners.includes(s));
+          if (self) return false;
+        }
+        return true;
+      });
+      const links = linkEdges.slice(0, MAX_LINKS)
         .map((e) => ({ source: e.source, target: e.target, label: canonicalLabel(e.label) }));
-      return sanitizeValue({ serviceCount: services.length, services, links });
+      return sanitizeValue({ serviceCount: services.length, services, links, linkTotal: linkEdges.length, truncated: linkEdges.length > links.length });
     }
 
     if (name === 'trace_request') {
@@ -545,7 +839,11 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
           .filter((e) => e.target === r.id && ['fetches', 'submits_to', 'requests'].includes(canonicalLabel(e.label)))
           .map((e) => {
             const src = byId.get(e.source);
-            return src ? { ...briefNode(src), line: e.line ?? src.line ?? null } : null;
+            if (!src) return null;
+            const brief = briefNode(src);
+            const ln = e.line ?? src.line;
+            if (ln != null) brief.line = ln;
+            return brief;
           })
           .filter(Boolean);
         const handlers = (graph.edges ?? [])
@@ -555,15 +853,44 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
         const handlerIds = new Set(handlers.map((h) => h.id));
         const seenDownstream = new Set();
         const downstream = [];
+        const pushDownstream = (tgt, lbl) => {
+          if (!tgt || seenDownstream.has(tgt.id)) return;
+          seenDownstream.add(tgt.id);
+          downstream.push({ ...briefNode(tgt), via: lbl });
+        };
         for (const e of graph.edges ?? []) {
           if (!handlerIds.has(e.source)) continue;
           const lbl = canonicalLabel(e.label);
           if (!downstreamLabels.has(lbl)) continue;
-          const tgt = byId.get(e.target);
-          if (!tgt || seenDownstream.has(tgt.id)) continue;
-          seenDownstream.add(tgt.id);
-          downstream.push({ ...briefNode(tgt), via: lbl });
+          pushDownstream(byId.get(e.target), lbl);
           if (downstream.length >= MAX_ITEMS) break;
+        }
+        // Inline Express/anonymous handlers have no outgoing call edges of their own: the
+        // analyzer attributes those calls to the FILE node. Recover file-scoped call edges
+        // whose call site falls inside the handler's line range, verified against the indexed
+        // source snapshot so stale files are never misattributed.
+        if (downstream.length < MAX_ITEMS) {
+          for (const handlerId of handlerIds) {
+            const h = byId.get(handlerId);
+            if (!h || !h.file || !Number.isInteger(h.line) || !Number.isInteger(h.endLine) || h.endLine < h.line) continue;
+            const hasOutgoing = (graph.edges ?? []).some((e) => e.source === h.id && downstreamLabels.has(canonicalLabel(e.label)));
+            if (hasOutgoing) continue;
+            const slice = handlerSourceSlice(absRoot, graph, h);
+            if (!slice) continue;
+            const fileKey = `file:${h.file}`;
+            for (const e of graph.edges ?? []) {
+              if (e.source !== fileKey) continue;
+              const lbl = canonicalLabel(e.label);
+              if (!downstreamLabels.has(lbl)) continue;
+              const tgt = byId.get(e.target);
+              if (!tgt || seenDownstream.has(tgt.id)) continue;
+              const targetName = String(tgt.name ?? '');
+              if (!targetName || !new RegExp(`\\b${escapeRegExp(targetName)}\\s*\\(`).test(slice)) continue;
+              pushDownstream(tgt, lbl);
+              if (downstream.length >= MAX_ITEMS) break;
+            }
+            if (downstream.length >= MAX_ITEMS) break;
+          }
         }
         return { route: briefNode(r), callers, handlers, downstream };
       });
@@ -587,6 +914,49 @@ export async function startMcpServer(root = process.cwd()) {
     process.stdout.write(`${JSON.stringify(obj)}\n`);
   };
 
+  // Dispatch requests concurrently but emit responses strictly in request order.
+  // Each task starts immediately; a promise chain serializes only the writes, so a
+  // long analyze_repository no longer blocks status/ping processing. runningPromise
+  // dedup and per-call store handles are preserved inside executeMcpTool.
+  let tail = Promise.resolve();
+  const enqueue = (task) => {
+    tail = tail.then(async () => {
+      const msg = await task;
+      if (msg) send(msg);
+    }).catch((err) => {
+      process.stderr.write(`weavex mcp dispatch error: ${err.message}\n`);
+    });
+  };
+
+  const handleRequest = async (req) => {
+    const { id, method, params } = req;
+    if (method === 'initialize') {
+      const requested = params?.protocolVersion;
+      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSION;
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: 'weavex', version: SERVER_VERSION },
+          instructions: SERVER_INSTRUCTIONS,
+        },
+      };
+    }
+    if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
+    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
+    if (method === 'tools/call') {
+      const output = await executeMcpTool(absRoot, params?.name, params?.arguments ?? {});
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { isError: Boolean(output?.error), content: [{ type: 'text', text: JSON.stringify(output) }] },
+      };
+    }
+    return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
+  };
+
   for await (const rawLine of rl) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -594,51 +964,23 @@ export async function startMcpServer(root = process.cwd()) {
     try {
       req = JSON.parse(line);
     } catch (err) {
-      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${err.message}` } });
+      enqueue(Promise.resolve({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Parse error: ${err.message}` } }));
       continue;
     }
     if (!req || typeof req !== 'object' || Array.isArray(req)) {
-      send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: expected JSON-RPC object' } });
+      enqueue(Promise.resolve({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: expected JSON-RPC object' } }));
       continue;
     }
-
-    const { id, method, params } = req;
+    const { id, method } = req;
     if (method === 'notifications/initialized' || id === undefined) continue;
-
-    try {
-      if (method === 'initialize') {
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            protocolVersion: PROTOCOL_VERSION,
-            capabilities: { tools: {} },
-            serverInfo: { name: 'weavex', version: '1.0.0' },
-          },
-        });
-      } else if (method === 'ping') {
-        send({ jsonrpc: '2.0', id, result: {} });
-      } else if (method === 'tools/list') {
-        send({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } });
-      } else if (method === 'tools/call') {
-        const toolName = params?.name;
-        const toolArgs = params?.arguments ?? {};
-        const output = await executeMcpTool(absRoot, toolName, toolArgs);
-        const isErr = Boolean(output?.error);
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            isError: isErr,
-            content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
-          },
-        });
-      } else {
-        send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+    enqueue((async () => {
+      try {
+        return await handleRequest(req);
+      } catch (err) {
+        process.stderr.write(`weavex mcp error (${method}): ${err.message}\n`);
+        return { jsonrpc: '2.0', id, error: { code: -32603, message: err.message } };
       }
-    } catch (err) {
-      process.stderr.write(`weavex mcp error (${method}): ${err.message}\n`);
-      send({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message } });
-    }
+    })());
   }
+  await tail;
 }

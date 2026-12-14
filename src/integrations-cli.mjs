@@ -72,6 +72,11 @@ function scopeDisplay(internalScope) {
   return 'project';
 }
 
+/** JSON output must still signal failure: exit non-zero when any result carries an error. */
+function markErrorExit(results) {
+  if ((results ?? []).some((r) => r?.status === 'error')) process.exitCode = 1;
+}
+
 function parseSkillsFlag(args) {
   if (args.includes('--no-skills')) return false;
   const raw = getFlagValue(args, '--skills');
@@ -118,6 +123,15 @@ function printMcpList(detected, fmt) {
     const skGlobal = c.skills.userInstalled ? fmt.ok('installed') : fmt.dim('no');
     const skProject = c.skills.projectInstalled ? fmt.ok('installed') : fmt.dim('no');
     lines.push(`    skills  : global=${skGlobal} (${c.skills.userPath}), project=${skProject} (${c.skills.projectPath})`);
+    const relioScopes = [];
+    if (c.user?.relio?.configured) relioScopes.push('global');
+    if (c.project?.relio?.configured) relioScopes.push('project');
+    if (relioScopes.length) {
+      lines.push(`    ${fmt.warn('legacy "relio" MCP entry present')} (${relioScopes.join(', ')}) — report only, not auto-migrated. Re-run install to add "weavex"; remove "relio" manually if desired.`);
+    }
+    if (c.skills.relio?.userInstalled || c.skills.relio?.projectInstalled) {
+      lines.push(`    ${fmt.warn('legacy "relio" skill dir present')} — report only, not auto-migrated.`);
+    }
   }
   fmt.print(lines);
 }
@@ -353,6 +367,8 @@ export async function runMcpCommand({
 
     if (jsonOut) {
       console.log(JSON.stringify(payload, null, 2));
+      markErrorExit(appliedMcp.results);
+      markErrorExit(appliedSkills?.results);
     } else if (dryRun) {
       printSetupPreview(plan, skillPlan, fmt);
       fmt.blank();
@@ -430,6 +446,7 @@ export async function runMcpCommand({
     const applied = applyRemovalPlan(plan, { dryRun });
     if (jsonOut) {
       console.log(JSON.stringify(applied, null, 2));
+      markErrorExit(applied.results);
     } else if (dryRun) {
       fmt.print('Dry-run complete. No files were modified.');
     } else {
@@ -483,6 +500,9 @@ async function runMcpSkillsCommand({
         lines.push(`  ${fmt.bold(c.id.padEnd(12))}  ${c.name}`);
         lines.push(`    global  : ${c.skills.userPath} [${c.skills.userInstalled ? fmt.ok('installed') : fmt.dim('not installed')}]`);
         lines.push(`    project : ${c.skills.projectPath} [${c.skills.projectInstalled ? fmt.ok('installed') : fmt.dim('not installed')}]`);
+        if (c.skills.relio?.userInstalled || c.skills.relio?.projectInstalled) {
+          lines.push(`    ${fmt.warn('legacy "relio" skill dir present')} (${c.skills.relio.userInstalled ? c.skills.relio.userPath : c.skills.relio.projectPath}) — report only, not auto-migrated.`);
+        }
       }
       lines.push('');
       lines.push('Tip: Run "weavex mcp skills print" or "weavex mcp skills print --generic" to view instructions without writing files.');
@@ -538,6 +558,7 @@ async function runMcpSkillsCommand({
     const applied = applySkillInstallPlan(plan, { dryRun });
     if (jsonOut) {
       console.log(JSON.stringify(applied, null, 2));
+      markErrorExit(applied.results);
     } else if (dryRun) {
       const lines = ['Planned Weavex agent skill files (dry-run — no files written):'];
       for (const r of applied.results) lines.push(`  • ${r.clientName} [${scopeDisplay(r.scope)}]: ${r.targetPath ?? r.reason} (${r.status})`);
@@ -564,7 +585,8 @@ async function runMcpSkillsCommand({
     if (!clientIds.length) {
       const detected = detectIntegrations({ projectRoot: root, platform, homeDir, env }).filter((c) => c.skills.userInstalled || c.skills.projectInstalled);
       if (!detected.length) {
-        fmt.print('No Weavex skill files are currently installed.');
+        if (jsonOut) console.log(JSON.stringify({ projectRoot: root, dryRun, results: [] }, null, 2));
+        else fmt.print('No Weavex skill files are currently installed.');
         return;
       }
       if (selectClientsFn) clientIds = await selectClientsFn(detected);
@@ -594,6 +616,7 @@ async function runMcpSkillsCommand({
     const applied = dryRun ? preview : removeSkill({ clientIds, scope, projectRoot: root, platform, homeDir, env, dryRun: false });
     if (jsonOut) {
       console.log(JSON.stringify(applied, null, 2));
+      markErrorExit(applied.results);
     } else if (dryRun) {
       fmt.print('Dry-run complete. No files were modified.');
     } else {
