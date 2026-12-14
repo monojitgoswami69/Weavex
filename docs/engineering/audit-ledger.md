@@ -179,7 +179,8 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 - Cycle D (fresh read-only review, 3 reviewers): COMPLETE — 6 NEW high. D-AN-01 (Python class scope leaks into methods), D-HT-01 (Vite escaped-slash rewrite), D-AN-02 (unaliased dotted imports), D-AS-01 (Celery global task map), D-H2-01 (regex after `export default`), D-CFG-01 (implicit TOML tables). All FIXED checkpoint 24 (`fd682b7`); lead-verified FULL SUITE 433/433. Cycle C fixes confirmed regression-free by the D reviewers.
 - Cycle E (fresh read-only review, 3 reviewers): COMPLETE — 4 NEW high; surface scope CLEAN (D-CFG-01 regression-free via 20-case adversarial + multiline tomllib batteries). E-H2-01 (template-interpolation regex), E-H2-02 (JSX text as comments), E-DIFF-01 (confident rename suppresses removed-used), E-AS-01 (D-AS-01 Celery over-correction regression). All FIXED checkpoint 26 (`fd4599c`); lead-verified FULL SUITE 472/472. formattingOnly now uses the TypeScript parser to identify true comments (eliminates the hand-rolled-lexer hiding class).
 - Cycle F (fresh read-only review, 3 reviewers): COMPLETE — 4 NEW high. F-AS-01 (beat `name=` custom-task full-name match), F-AS-02 (module-qualified priority over own task), F-DIFF-01 (rename check fabricates for member accesses), F-CFG-01 (TOML multiline escaped-quote phantom swallows tables). All FIXED checkpoint 28 (`43be515`); lead-verified FULL SUITE 527/527. E-H2 parser-based formattingOnly confirmed robust (16-case adversarial, 0 hidden). Disclosed below-bar limits: namespace-member access of a renamed export; nested-scope shadowing; TOML line-ending backslash parity across continuation lines (safety net refuses).
-- Cycles G–H: pending (run until two consecutive cycles find no new critical/high; B/C/D/E/F each found new high, so the clean streak has not started).
+- Cycle G (fresh read-only review, 3 reviewers): COMPLETE — 5 NEW high; surface scope CLEAN (F-CFG-01 regression-free across ~30 tomllib fixtures). G-AS-01..04 (Celery delay/beat conflation: re-export edges, .delay full-key mis-target, multiline decorators, beat module mapping), G-DIFF-01 (aliased-export local-vs-public name). All FIXED checkpoint 30 (`4abd9d1`); lead-verified FULL SUITE 558/558. Celery now cleanly separated into resolveCeleryFunction (delay) + resolveCeleryTaskName (beat). Bonus medium fixed: app-manifests tomlValueComplete dead escape branch (no graph impact).
+- Cycles H–I: pending (run until two consecutive cycles find no new critical/high; B/C/D/E/F/G each found new high, so the clean streak has not started).
 
 ### Cycle B findings (fresh review; distinct from the 87 cycle-A IDs)
 
@@ -230,6 +231,17 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 | F-AS-02 | high | async.mjs:1423-1443 | module-qualified step-1 result overridden by own-file merge + inApp tiebreak | module-qualified resolves exclusively; own-file fallback only for unqualified bare names | verified (checkpoint 28) |
 | F-DIFF-01 | high | change-intelligence.mjs findUnmigratedRenameConsumers:450 (E-DIFF-01 regression) | flagged any matching Identifier incl. member-access/JSX-attr/qualified-name → fabricated HIGH break | isNonReferencePosition excludes non-reference positions + local-binding shadowing guard | verified (checkpoint 28) |
 | F-CFG-01 | high | config-editor.mjs scanTomlLines:543 | multiline close indexOf ignores backslash escapes → phantom multiline swallows tables → install/remove deletes unrelated tables | escape-aware findTomlBasicStringClose + findDroppedUnrelatedTomlTable safety net on all 4 write paths | verified (checkpoint 28) |
+
+### Cycle G findings (fresh review)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| G-AS-01 | high | async.mjs:1437 (F-AS-02 regression) | exclusive module-qualified return null on re-export package → producer→job edges lost | resolveCeleryFunction follows re-export binding then allows-gated fallback | verified (checkpoint 30) |
+| G-AS-02 | high | async.mjs:1429 (F-AS-01 over-application) | full-key priority applied to .delay function chains → mis-target | delay path function-name only; full-key reserved for beat | verified (checkpoint 30) |
+| G-AS-03 | high | async.mjs:1327 | single-line decorator regex misses multiline @app.task(...) → task never registered | balanced-paren quote-aware multiline span scan | verified (checkpoint 30) |
+| G-AS-04 | high | async.mjs:1457-1472,1575 | beat default dotted name unbound prefix → alphabetical last-segment pick → wrong target | resolveCeleryTaskName mapModulePath respects qualifier; no own-task override | verified (checkpoint 30) |
+| G-DIFF-01 | high | change-intelligence.mjs:323 | aliased export recorded by local name (propertyName) not public (name) → hides removed alias / fabricates benign-alias break | record el.name.text | verified (checkpoint 30) |
+| G bonus | medium | app-manifests.mjs tomlValueComplete:70 | dead escape branch → escaped quote swallows following manifest lines (no graph impact) | handle backslash escapes before close check | verified (checkpoint 30) |
 
 ## Independent perf verification (lead, isolated WeCertify clone; original untouched)
 
