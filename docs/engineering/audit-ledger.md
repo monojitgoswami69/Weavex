@@ -180,7 +180,8 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 - Cycle E (fresh read-only review, 3 reviewers): COMPLETE — 4 NEW high; surface scope CLEAN (D-CFG-01 regression-free via 20-case adversarial + multiline tomllib batteries). E-H2-01 (template-interpolation regex), E-H2-02 (JSX text as comments), E-DIFF-01 (confident rename suppresses removed-used), E-AS-01 (D-AS-01 Celery over-correction regression). All FIXED checkpoint 26 (`fd4599c`); lead-verified FULL SUITE 472/472. formattingOnly now uses the TypeScript parser to identify true comments (eliminates the hand-rolled-lexer hiding class).
 - Cycle F (fresh read-only review, 3 reviewers): COMPLETE — 4 NEW high. F-AS-01 (beat `name=` custom-task full-name match), F-AS-02 (module-qualified priority over own task), F-DIFF-01 (rename check fabricates for member accesses), F-CFG-01 (TOML multiline escaped-quote phantom swallows tables). All FIXED checkpoint 28 (`43be515`); lead-verified FULL SUITE 527/527. E-H2 parser-based formattingOnly confirmed robust (16-case adversarial, 0 hidden). Disclosed below-bar limits: namespace-member access of a renamed export; nested-scope shadowing; TOML line-ending backslash parity across continuation lines (safety net refuses).
 - Cycle G (fresh read-only review, 3 reviewers): COMPLETE — 5 NEW high; surface scope CLEAN (F-CFG-01 regression-free across ~30 tomllib fixtures). G-AS-01..04 (Celery delay/beat conflation: re-export edges, .delay full-key mis-target, multiline decorators, beat module mapping), G-DIFF-01 (aliased-export local-vs-public name). All FIXED checkpoint 30 (`4abd9d1`); lead-verified FULL SUITE 558/558. Celery now cleanly separated into resolveCeleryFunction (delay) + resolveCeleryTaskName (beat). Bonus medium fixed: app-manifests tomlValueComplete dead escape branch (no graph impact).
-- Cycles H–I: pending (run until two consecutive cycles find no new critical/high; B/C/D/E/F/G each found new high, so the clean streak has not started).
+- Cycle H (fresh read-only review, 3 reviewers): COMPLETE — 3 NEW high; surface scope CLEAN (~900 probes; 730 TOML + 88 JSONC ops 0 corruption; MCP 40/40). H-AS-01 (Celery shared-map namespace conflation — root cause beneath D/E/F/G collisions), H-DIFF-01 (default-export hiding), H-DIFF-02 (default-export fabrication, G-DIFF-01 regression). All FIXED checkpoint 32 (`a79bdf2`); lead-verified FULL SUITE 588/588. Celery now uses separate {funcs,names} namespaces; default exports record public name 'default'. Flagship re-verified PASS A–J after cycle G.
+- Cycles I–J: pending (run until two consecutive cycles find no new critical/high; B/C/D/E/F/G/H each found new high, so the clean streak has not started).
 
 ### Cycle B findings (fresh review; distinct from the 87 cycle-A IDs)
 
@@ -242,6 +243,14 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 | G-AS-04 | high | async.mjs:1457-1472,1575 | beat default dotted name unbound prefix → alphabetical last-segment pick → wrong target | resolveCeleryTaskName mapModulePath respects qualifier; no own-task override | verified (checkpoint 30) |
 | G-DIFF-01 | high | change-intelligence.mjs:323 | aliased export recorded by local name (propertyName) not public (name) → hides removed alias / fabricates benign-alias break | record el.name.text | verified (checkpoint 30) |
 | G bonus | medium | app-manifests.mjs tomlValueComplete:70 | dead escape branch → escaped quote swallows following manifest lines (no graph impact) | handle backslash escapes before close check | verified (checkpoint 30) |
+
+### Cycle H findings (fresh review)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| H-AS-01 | high | async.mjs:1403-1406 | per-file task map conflated funcName + custom name= keys in one namespace → clobber; delay/beat semantics leak | celeryTasksByFile → {funcs,names}; delay reads funcs only, beat step-1 names only | verified (checkpoint 32) |
+| H-DIFF-01 | high | change-intelligence.mjs:314-321 | default export recorded by local name; ExportAssignment unhandled → removed default export invisible | record 'default' for DefaultKeyword decls + ExportAssignment | verified (checkpoint 32) |
+| H-DIFF-02 | high | change-intelligence.mjs:326 vs 314-321 (G-DIFF-01 regression) | named-export side records 'default' but default-decl side records local → benign default rewrite fabricates HIGH | same default-name normalization (both sides agree on 'default') | verified (checkpoint 32) |
 
 ## Independent perf verification (lead, isolated WeCertify clone; original untouched)
 
