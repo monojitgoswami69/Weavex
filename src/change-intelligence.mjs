@@ -10,6 +10,7 @@ import { detectGitRenames, readStagedFiles } from './git-guard.mjs';
 import { impact } from './impact.mjs';
 import { fingerprintTree, isSourceCodeFile, readEligibleWorktreeFiles } from './intake.mjs';
 import { canonicalLabel } from './schema.mjs';
+import { resolveJsModuleTarget } from './structural-js.mjs';
 import { headRevision, treeFiles } from './sync.mjs';
 import { createFormatter, formatCount } from './term.mjs';
 import { selectAffectedTests } from './test-selector.mjs';
@@ -519,6 +520,32 @@ function enclosingDeclarationNode(graph, file, line, declarationTypes) {
 }
 
 /**
+ * J-2: resolve a Python import entry to the file it targets, so an un-migrated
+ * rename consumer is only blamed when it imports the OLD name FROM the renamed
+ * module (import binding/ownership), never an unrelated same-named symbol in a
+ * different module. Handles absolute (`from mod import x`, `from pkg.mod import x`)
+ * and relative (`from .mod import x`, `from ..pkg.mod import x`) imports.
+ */
+function pyImportTargetsFile(imp, importerFile, targetFile) {
+  const targetNoExt = String(targetFile).replace(/\.py$/i, '');
+  const level = imp.level ?? 0;
+  const modPath = String(imp.module ?? '').replace(/\./g, '/');
+  let baseDir;
+  if (level === 0) {
+    baseDir = '';
+  } else {
+    const impDir = path.posix.dirname(importerFile);
+    baseDir = impDir === '.' ? '' : impDir;
+    for (let i = 1; i < level; i++) {
+      baseDir = baseDir ? path.posix.dirname(baseDir) : '';
+      if (baseDir === '.') baseDir = '';
+    }
+  }
+  const resolved = path.posix.normalize(path.posix.join(baseDir, modPath));
+  return resolved === targetNoExt;
+}
+
+/**
  * E-DIFF-01: find surviving consumers that still reference a renamed-away OLD name.
  *
  * A confident rename (diff.mjs detectRenames) was previously treated as fully benign:
@@ -539,29 +566,59 @@ function enclosingDeclarationNode(graph, file, line, declarationTypes) {
 function findUnmigratedRenameConsumers(rename, afterGraph, afterFiles, getSf, declarationTypes) {
   const oldName = rename.fromName;
   if (!oldName || oldName === rename.toName) return [];
+  const renamedFile = clean(rename.file);
+  const renamedBase = path.posix.basename(renamedFile).replace(/\.py$/i, '');
   const consumers = [];
   const seen = new Set();
+  const pushConsumer = (file, line) => {
+    const owner = enclosingDeclarationNode(afterGraph, file, line, declarationTypes);
+    const consumer = owner
+      ? { id: owner.id, name: owner.name ?? owner.id, file, line: owner.line ?? line }
+      : { id: `file:${file}`, name: file, file, line };
+    if (!seen.has(consumer.id)) { seen.add(consumer.id); consumers.push(consumer); }
+  };
   for (const [file, text] of Object.entries(afterFiles ?? {})) {
     if (typeof text !== 'string' || !text.includes(oldName)) continue; // cheap pre-filter; AST confirms exact identifiers
     const ext = path.posix.extname(file).toLowerCase();
-    if (!AST_EXTS.has(ext) || file.endsWith('.d.ts')) continue;
-    const sf = getSf(file);
-    if (!sf) continue;
-    // Skip files where the old name is a LOCAL binding (import or top-level declaration):
-    // references there resolve to that binding, not to the renamed-away symbol.
-    if (importsBindingNamed(sf, oldName) || declaresTopLevelBindingNamed(sf, oldName)) continue;
-    const visit = (node) => {
-      if (ts.isIdentifier(node) && node.text === oldName && !isBindingDeclarationName(node) && !isNonReferencePosition(node)) {
-        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-        const owner = enclosingDeclarationNode(afterGraph, file, line, declarationTypes);
-        const consumer = owner
-          ? { id: owner.id, name: owner.name ?? owner.id, file, line: owner.line ?? line }
-          : { id: `file:${file}`, name: file, file, line };
-        if (!seen.has(consumer.id)) { seen.add(consumer.id); consumers.push(consumer); }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
+    if (file.endsWith('.d.ts')) continue;
+    if (AST_EXTS.has(ext)) {
+      const sf = getSf(file);
+      if (!sf) continue;
+      // Skip files where the old name is a LOCAL binding (import or top-level declaration):
+      // references there resolve to that binding, not to the renamed-away symbol.
+      if (importsBindingNamed(sf, oldName) || declaresTopLevelBindingNamed(sf, oldName)) continue;
+      const visit = (node) => {
+        if (ts.isIdentifier(node) && node.text === oldName && !isBindingDeclarationName(node) && !isNonReferencePosition(node)) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          pushConsumer(file, line);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+    } else if (ext === '.py' && file !== renamedFile) {
+      // J-2: a confident Python rename pairs the old function out of `removed`, so the
+      // removed-used check never runs and the consumer scan was JS/TS-only. A surviving
+      // module that still imports/calls the OLD name FROM the renamed module is an
+      // un-migrated consumer (ImportError / NameError at runtime).
+      const py = afterGraph?._fileFacts?.[file]?.py ?? afterGraph?._pythonMeta?.[file];
+      if (!py) continue;
+      // A file declaring its OWN top-level oldName is a different symbol, not a consumer.
+      if ((py.functions ?? []).some((fn) => fn.name === oldName && !fn.scope) ||
+          (py.classes ?? []).some((cl) => cl.name === oldName)) continue;
+      // Ownership gate: the file must actually import the renamed module (analyzer-resolved).
+      const importsRenamed = (afterGraph?.edges ?? []).some((e) =>
+        canonicalLabel(e.label) === 'imports' && e.source === `file:${file}` && e.target === `file:${renamedFile}`);
+      if (!importsRenamed) continue;
+      const targetsRenamed = (imp) =>
+        pyImportTargetsFile(imp, file, renamedFile) || String(imp.module ?? '').split('.').at(-1) === renamedBase;
+      // `from <renamed> import <oldName>` — the imported binding no longer exists.
+      const fromImport = (py.imports ?? []).find((imp) => imp.kind === 'from' && targetsRenamed(imp) &&
+        (imp.names ?? []).some((n) => n.name === oldName || n.asname === oldName));
+      if (fromImport) { pushConsumer(file, fromImport.line ?? 1); continue; }
+      // `import <renamed>` + `<renamed>.<oldName>` attribute call.
+      const attrCall = (py.calls ?? []).find((c) => Array.isArray(c.callee) && c.callee[0] === renamedBase && c.callee[1] === oldName);
+      if (attrCall) pushConsumer(file, attrCall.line ?? 1);
+    }
   }
   return consumers;
 }
@@ -934,6 +991,52 @@ export function buildChangeReport({
         }
       }
     }
+  }
+
+  // J-3: whole-module deletion — even a declaration-less module (only a `file:` node,
+  // e.g. `export default {…}`) breaks surviving importers (runtime module-not-found).
+  // The removed-export check above requires the file to SURVIVE and relies on AFTER
+  // import edges, which vanish once the target is deleted. Resolve each surviving
+  // importer's AFTER specifier against the BEFORE file set (which still contains the
+  // deleted module) using the recorded import surface (I-DIFF-01) instead.
+  const beforeFileSet = new Set(Object.keys(beforeFileMap).map(clean));
+  for (const rawFile of Object.keys(beforeFileMap)) {
+    const file = clean(rawFile);
+    if (Object.hasOwn(afterFileMap, file)) continue;   // module survives
+    if (renamedByOld.has(file)) continue;              // file rename, not a deletion
+    const importers = [];
+    const seenImporters = new Set();
+    for (const [impFile, impList] of afterSigs.importedNamesByFile) {
+      if (impFile === file || !Object.hasOwn(afterFileMap, impFile)) continue;
+      for (const item of impList) {
+        if (resolveJsModuleTarget(impFile, item.source, beforeFileSet) !== file) continue;
+        if (!seenImporters.has(impFile)) {
+          seenImporters.add(impFile);
+          importers.push({ id: `file:${impFile}`, name: impFile, file: impFile, line: item.line, imported: item.imported, context: contextOf(afterGraph, impFile)?.category ?? 'production' });
+        }
+        break;
+      }
+    }
+    if (!importers.length) continue;                   // nobody imports it: benign deletion
+    // Modules WITH declarations already break via removed-used/removed-export; don't double-count.
+    if (findings.some((f) => f.file === file || (f.nodeIds ?? []).includes(`file:${file}`))) continue;
+    const fid = `module:removed:${file}`;
+    if (findings.some((f) => f.id === fid)) continue;
+    findings.push({
+      id: fid,
+      category: 'removed-export',
+      severity: importers.some((i) => i.context === 'production') ? 'HIGH' : 'MEDIUM',
+      confidence: 'confirmed',
+      title: `Removed module "${file}" still has surviving import(s)`,
+      explanation: `Module \`${file}\` was deleted while ${importers.length} surviving file(s) still import it (runtime module-not-found).`,
+      file,
+      line: null,
+      before: { file, exports: [...(beforeSigs.exportedNamesByFile.get(file) ?? [])] },
+      after: null,
+      nodeIds: [`file:${file}`, ...importers.map((i) => i.id)],
+      consumers: importers,
+      remediation: `Restore \`${file}\` or migrate its importers to a replacement module.`,
+    });
   }
 
   // E-DIFF-01: a confident rename must NOT hide un-migrated callers still referencing the OLD name.

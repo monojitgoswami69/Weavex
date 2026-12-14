@@ -328,6 +328,44 @@ function skipDecoratorLine(lines, j) {
   return oi !== -1 ? scanCallArgs(lines, j, headLen + oi).endLine + 1 : j + 1;
 }
 
+// Count {/} in a Python code line while IGNORING braces inside string literals.
+// `state` carries an open string across lines (null when outside a string):
+//   { q: "'" | '"', triple: boolean }. Handles single/double/triple quotes, raw/byte
+//   prefixes (the prefix letters are ordinary code; the backslash still escapes the
+//   next char so an escaped quote does not close the literal), and backslash escapes.
+// Returns { delta, state, stateAtProbe }: `delta` is the net brace change outside
+// strings, `state` is the outgoing string state, and `stateAtProbe` is the string
+// state at column `probePos` (null when outside a string there; -1 disables probing).
+function scanBracesQuoteAware(line, state, probePos = -1) {
+  let delta = 0;
+  let stateAtProbe = null;
+  let probeCaptured = probePos < 0;
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    if (!probeCaptured && i >= probePos) { stateAtProbe = state; probeCaptured = true; }
+    const ch = line[i];
+    if (state) {
+      if (ch === '\\') { i += 2; continue; } // escape: skip next char (raw strings too)
+      if (state.triple) {
+        if (ch === state.q && line[i + 1] === state.q && line[i + 2] === state.q) { state = null; i += 3; continue; }
+        i++; continue;
+      }
+      if (ch === state.q) state = null;
+      i++; continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (line[i + 1] === ch && line[i + 2] === ch) { state = { q: ch, triple: true }; i += 3; continue; }
+      state = { q: ch, triple: false }; i++; continue;
+    }
+    if (ch === '{') delta++;
+    else if (ch === '}') delta--;
+    i++;
+  }
+  if (!probeCaptured) stateAtProbe = state;
+  return { delta, state, stateAtProbe };
+}
+
 function getOrCreateSummary() {
   return {
     events: 0,
@@ -1661,17 +1699,23 @@ export function detectAsync(files, graph, builder, options = {}) {
         // Celery beat_schedule entries
         if (/\bbeat_schedule\s*=/.test(trimmed)) {
           let depth = 0;
+          let strState = null; // open string literal carried across lines (quote-aware)
           // Scan until the beat_schedule dict closes (brace depth), not a fixed line
           // window, so large schedules are not truncated. The upper bound is a safety
           // cap far above any realistic config; the depth break stops at the close.
+          // Brace counting is QUOTE-AWARE: braces inside string literals (e.g. r"\{"
+          // or ("}",)) must not corrupt depth, which would either run the scan past the
+          // real schedule (phantom entries) or close it early (truncation).
           for (let j = i; j < Math.min(i + 5000, lines.length); j++) {
             const l = lines[j].code;
-            for (const ch of l) {
-              if (ch === '{') depth++;
-              else if (ch === '}') depth--;
-            }
             const taskMatch = l.match(/['"]task['"]\s*:\s*['"]([^'"]+)['"]/);
-            if (taskMatch) {
+            const probe = taskMatch ? taskMatch.index : -1;
+            const scanned = scanBracesQuoteAware(l, strState, probe);
+            depth += scanned.delta;
+            strState = scanned.state;
+            // Only treat 'task': as an entry key when it starts OUTSIDE a string literal
+            // (a 'task' substring embedded in a value string is not a real entry).
+            if (taskMatch && scanned.stateAtProbe === null) {
               const taskRef = taskMatch[1];
               const shortName = taskRef.split('.').at(-1);
               const schedId = `scheduled_task:${file}:${lines[j].line}:${shortName}`;

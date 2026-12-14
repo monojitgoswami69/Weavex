@@ -128,56 +128,84 @@ export function sanitizeString(value) {
   return out;
 }
 
+// Specifier redaction deliberately EXCLUDES SECRET_VALUE_PATTERNS[0], the
+// mid-string Bearer/Basic/Token auth-HEADER pattern: it is meant for header
+// values and false-positives on legitimate path specifiers such as
+// './Basic Setup.js' (J-1). Token-literal, connection-string, query-value and
+// encoded-query redaction still apply. sanitizeString keeps the full list.
+const SPECIFIER_VALUE_PATTERNS = SECRET_VALUE_PATTERNS.slice(1);
+
 /**
  * Sanitize a module specifier (import / re-export / require / dynamic-import).
  *
- * Specifiers are URL-like references, so we strip userinfo exactly like
- * sanitizeUrl (covering BOTH `user:pass@` and username-only `user@`, which
- * sanitizeString alone does not redact), then run the value-level secret
- * redaction so embedded tokens and query-parameter values are masked just as
- * elsewhere. Legitimate specifiers (relative paths, package names, bare URLs
- * without secrets) are returned byte-identical. Idempotent.
+ * Strips URL userinfo exactly like sanitizeUrl for BOTH scheme-anchored
+ * (`https://user:pass@`, username-only `https://user@`) and protocol-relative
+ * (`//user:pass@`) forms, then redacts embedded token literals and query
+ * parameter values. A header-style specifier ("Bearer <token>") is redacted
+ * only when the keyword LEADS the string, so ordinary paths whose segments
+ * contain "Basic"/"Token"/"Bearer" (e.g. './Basic Setup.js') stay byte-identical.
+ * Legitimate specifiers (relative paths, package names, bare URLs without
+ * secrets) are returned unchanged. Idempotent.
  */
 export function sanitizeSpecifier(value) {
   if (typeof value !== 'string') return value;
-  const withoutUserinfo = value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/i, '$1');
-  return sanitizeString(withoutUserinfo);
+  let out = value
+    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/i, '$1')
+    .replace(/^\/\/[^/\s@]+@/, '//');
+  out = out.replace(/^(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/-]{8,}=*/i, '$1 [REDACTED]');
+  for (const [pattern, replacement] of SPECIFIER_VALUE_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
 }
 
 /**
  * Sanitize the structural facts cache (`graph._fileFacts`) IN PLACE.
  *
- * Every string value (module specifiers under `imports[].specifier`,
+ * Redacts ONLY module-specifier string values — `imports[].specifier`,
  * `js.imports[].source`, `js.reexports[].source`, `js.callSites[].source`,
- * `js.jsxCalls[].source`, and any other nested string) is passed through
- * sanitizeSpecifier. Keys, object/array shapes, and non-string values are
- * preserved so the analyzer/resolvers keep consuming the same structure.
+ * `js.jsxCalls[].source`, and the Python equivalent `py.imports[].module`.
+ * Structural identifiers (id / file / name / _parent / type / line / etc.) are
+ * NEVER touched: blanket redaction corrupts definition file paths whose segments
+ * look like auth headers ("Basic Auth/") and crashes validateAndReconcile (J-1).
  *
  * In-place mutation preserves shared references (DAG-safe) and object identity;
- * a WeakSet of visited objects cuts cycles. sanitizeSpecifier is idempotent, so
- * repeated calls are stable.
+ * a WeakSet of visited objects/arrays cuts cycles. sanitizeSpecifier is
+ * idempotent, so repeated calls are stable and legitimate specifiers survive
+ * byte-identical for the analyzer/resolvers.
  */
 export function sanitizeFileFacts(facts) {
   if (!facts || typeof facts !== 'object') return facts;
   const seen = new WeakSet();
-  const walk = (obj) => {
-    if (!obj || typeof obj !== 'object' || seen.has(obj)) return;
-    seen.add(obj);
-    if (Array.isArray(obj)) {
-      for (let i = 0; i < obj.length; i++) {
-        const item = obj[i];
-        if (typeof item === 'string') obj[i] = sanitizeSpecifier(item);
-        else walk(item);
+  const redactSpecifiers = (entries, key) => {
+    if (!Array.isArray(entries) || seen.has(entries)) return;
+    seen.add(entries);
+    for (const entry of entries) {
+      if (entry && typeof entry === 'object' && typeof entry[key] === 'string') {
+        entry[key] = sanitizeSpecifier(entry[key]);
       }
-      return;
-    }
-    for (const key of Object.keys(obj)) {
-      const item = obj[key];
-      if (typeof item === 'string') obj[key] = sanitizeSpecifier(item);
-      else walk(item);
     }
   };
-  walk(facts);
+  const walkFile = (fileFacts) => {
+    if (!fileFacts || typeof fileFacts !== 'object' || seen.has(fileFacts)) return;
+    seen.add(fileFacts);
+    // Structural imports: JS relative/package/URL specifiers + Python dotted modules.
+    redactSpecifiers(fileFacts.imports, 'specifier');
+    const js = fileFacts.js;
+    if (js && typeof js === 'object' && !seen.has(js)) {
+      seen.add(js);
+      redactSpecifiers(js.imports, 'source');
+      redactSpecifiers(js.reexports, 'source');
+      redactSpecifiers(js.callSites, 'source');
+      redactSpecifiers(js.jsxCalls, 'source');
+    }
+    const py = fileFacts.py;
+    if (py && typeof py === 'object' && !seen.has(py)) {
+      seen.add(py);
+      redactSpecifiers(py.imports, 'module');
+    }
+  };
+  for (const key of Object.keys(facts)) walkFile(facts[key]);
   return facts;
 }
 
