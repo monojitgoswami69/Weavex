@@ -36,7 +36,7 @@ paths only, no credentials, no personal machine contents.
 | CW-05 | med | integrations-cli.mjs:354,431,539,595 | `--json` exits 0 despite result errors | markErrorExit sets exitCode=1 on any error result | verified (checkpoint 10) |
 | CW-06 | med | cli.mjs:19-29,386 | `history -1` bypasses limit validation | treat numeric `-N` as positional limit → validation error | verified (checkpoint 2) |
 | CW-07 | med | cli.mjs:158,671; README:51 | `test --affected` documented no-op | implement or drop from usage/README | reproduced |
-| CW-08 | med | analysis-mode.mjs:93 | doctor hardcodes tree-sitter/ts available | real load/probe check | code-confirmed |
+| CW-08 | med | analysis-mode.mjs:93 | doctor hardcodes tree-sitter/ts available | real require.resolve+load probes (cached); negative test | verified (checkpoint 12) |
 | CW-09 | med | docsPages.tsx:233,288 | docs overclaim invalid-option exit behavior | align docs with fixed CLI | reproduced |
 | CW-10 | med | explorer/App.tsx:600 | node detail attaches unrelated unresolved refs (file/name-only match) | match exact source node id; file-scoped only for file nodes | verified (checkpoint 4) |
 | CW-11 | low | cli.mjs:32,386 | `history <dir>` alone parsed as limit | non-numeric first positional → directory, default limit | verified (checkpoint 2) |
@@ -92,7 +92,7 @@ paths only, no credentials, no personal machine contents.
 | MCP-03 | high | mcp.mjs:555 | trace_request downstream empty for inline handlers | sha-verified file-scoped line-range call fallback | verified (checkpoint 10) |
 | MCP-04 | med | mcp.mjs:400 | literal-substring search, no NL tokenization | tokenize query, drop stopwords, AND-match | verified (checkpoint 10) |
 | MCP-05 | med | mcp.mjs:405 | iteration-order ranking + silent truncation | relevance ranking + total/truncated/offset | verified (checkpoint 10) |
-| MCP-06 | med | sanitize.mjs:39 | sanitizer strips signature/code/state from nodes | whitelist structural fields, preserve redaction | in progress (store) |
+| MCP-06 | med | sanitize.mjs:39 | sanitizer strips signature/code/state from nodes | node-shaped objects keep signature/code/state via sanitizeString (redaction preserved) | verified (checkpoint 12) |
 | MCP-07 | med | mcp.mjs:227 | status never signals staleness | live fingerprint vs worktreeKey → stale + nextStep | verified (checkpoint 10) |
 | MCP-08 | high | integrations.mjs:190 | OpenCode V1 format + cold-service race | V2 mcp.servers/disabled; V1 auto-upgrade + dual removal | verified (checkpoint 10) |
 | MCP-09 | med | integrations.mjs:123 | Codex project scope needs trust | trust note + realpath; no auto-trust | verified (checkpoint 10) |
@@ -112,21 +112,21 @@ paths only, no credentials, no personal machine contents.
 
 | ID | Sev | Evidence | Root cause | Correction | Status |
 |----|-----|----------|------------|------------|--------|
-| ST-01 | high | sync.mjs:64,101; analyze.mjs:152 | sync() livelock + preview storm | coalesce/dedupe concurrent sync; single preview | in progress (store) |
-| ST-02 | med | server.mjs:326 | re-reads/re-sanitizes full snapshot per request (~25ms) | cache sanitized snapshot keyed by revision | in progress (store) |
-| ST-03 | med | sync.mjs:282 | idle watcher constant work (52 spawns/20s) | event-driven / backoff idle polling | in progress (store) |
-| ST-04 | med | sync.mjs:263 | debounce has no maxWait | add maxWait cap | in progress (store) |
-| ST-05 | high | sanitize.mjs:132 | sanitizeValue WeakSet drops shared DAG refs | preserve shared refs (map-based memo) | in progress (store) |
-| ST-06 | med | sync.mjs:77 | mode ping-pong re-analysis | stable mode selection / hysteresis | in progress (store) |
-| ST-07 | med | contexts.mjs:375 | entryReach ~cubic | memoized reachability | in progress (store) |
-| ST-08 | high | store.mjs:91 | corrupt DB dead-end + handle leak | detect corruption, expose recovery signal, close handle | in progress (store) |
-| ST-09 | med | sync.mjs:301 | unbounded snapshot retention (~298KB/commit) | bounded retention / prune | in progress (store) |
-| ST-10 | med | store.mjs:14 | pragma ordering defeats busy_timeout | set busy_timeout before WAL/other pragmas | in progress (store) |
-| ST-11 | med | store.mjs:118 | structural-over-complete TOCTOU | atomic compare-and-set revision guard | in progress (store) |
-| ST-12 | med | server.mjs:324 | unbounded graph caches | LRU/bounded cache | in progress (store) |
-| ST-13 | med | server.mjs:615 | sinceVersion mixes newer stats | version-consistent stat snapshot | in progress (store) |
-| ST-14 | med | analyze.mjs:93 | semantic reuse lost after restart | persist/reuse semantic cache | in progress (store) |
-| ST-15 | med | config-editor.mjs:727 | lost update / tmp litter / BOM / no fsync | atomic write + fsync + cleanup + BOM-safe | in progress (store) |
+| ST-01 | high | sync.mjs:64,101; analyze.mjs:152 | sync() livelock + preview storm | bounded retries+backoff; preview once; returns last committed (or null) | verified (checkpoint 12) |
+| ST-02 | med | server.mjs:326 | re-reads/re-sanitizes full snapshot per request (~25ms) | stamp-keyed WORKTREE cache | verified (checkpoint 12; skip-sanitize + adjacency-cache deferred) |
+| ST-03 | med | sync.mjs:282 | idle watcher constant work (52 spawns/20s) | async overlap-guarded pollers; event-driven; stat/fingerprint/probe caches | verified (checkpoint 12) |
+| ST-04 | med | sync.mjs:263 | debounce has no maxWait | debounce 80ms + maxWait 1500ms; ignored dirs filtered | verified (checkpoint 12) |
+| ST-05 | high | sanitize.mjs:132 | sanitizeValue WeakSet drops shared DAG refs | ancestor-path-only cycle detection (try/finally delete) | verified (checkpoint 12) |
+| ST-06 | med | sync.mjs:77 | mode ping-pong re-analysis | watch acceptOtherModes; one-shot transitions stay strict | verified (checkpoint 12) |
+| ST-07 | med | contexts.mjs:375 | entryReach ~cubic | precomputed attachments + single worklist (oracle-equivalent) | verified (checkpoint 12) |
+| ST-08 | high | store.mjs:91 | corrupt DB dead-end + handle leak | WEAVEX_STORE_CORRUPT code; handle closed; recoverStore quarantine | verified (checkpoint 12) |
+| ST-09 | med | sync.mjs:301 | unbounded snapshot retention (~298KB/commit) | pruneSnapshots retention 20 (WORKTREE never pruned); env override | verified (checkpoint 12) |
+| ST-10 | med | store.mjs:14 | pragma ordering defeats busy_timeout | busy_timeout first; isolated pragma try/catch | verified (checkpoint 12) |
+| ST-11 | med | store.mjs:118 | structural-over-complete TOCTOU | guard inside BEGIN IMMEDIATE (ROLLBACK+return) | verified (checkpoint 12) |
+| ST-12 | med | server.mjs:324 | unbounded graph caches | commit-graph LRU cap 8; watcher stop evicts | verified (checkpoint 12) |
+| ST-13 | med | server.mjs:615 | sinceVersion mixes newer stats | dbAhead forces full; deltas from published lastCompleteGraph | verified (checkpoint 12) |
+| ST-14 | med | analyze.mjs:93 | semantic reuse lost after restart | reattachSemanticCache copies non-enumerable TS program keys | verified (checkpoint 12) |
+| ST-15 | med | config-editor.mjs:727 | lost update / tmp litter / BOM / no fsync | BOM strip; reentrant lock; baseText 3-way merge; tmp sweep; fsync | verified (checkpoint 12) |
 
 ## Baseline measurements (Phase 1, isolated clones; originals untouched)
 
@@ -160,6 +160,7 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
   - Checkpoint 9 (`205a487`) = guard GG-01/02/03/05/06/07/08/09/10 + Relio hook coexistence; GG-09 CLI wiring; scoped 40/40.
   - Checkpoint 10 (`89b1cd9`) = MCP-01..05,07..19 + CW-04/05 + Relio coexistence; README client-config consistency; scoped 28/28.
   - Checkpoint 11 (`cc16c38`) = frameworks FW-01..15 + GG-04 + AN-04; 16 new regressions; scoped 44/44 (worker 76/76).
+  - Checkpoint 12 (`8a47ad9`) = store ST-01..15 + MCP-06 + CW-08; 40 new tests; FULL SUITE 294/294; perf verified on isolated clones.
   - Implementation workers (disjoint write scopes, lead integrates/commits): impl-mcp (MCP-01..05,07..19 + CW-04,05 + Relio coexistence), impl-guard (GG-01,02,03,05..10 + Relio hook detection), impl-frameworks (FW-01..15 + GG-04 + AN-04), impl-store (ST-01..15 + MCP-06 + CW-08).
   - Lead lane: CLI output contract (CW-03, MCP-20), explorer (CW-10,17), identity/docs/packaging (CW-02,07,09,13,14,15,16), AN-08, security, integration, cycles B–E, morning report.
 - Cycles B–E: pending.
