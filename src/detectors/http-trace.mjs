@@ -2363,6 +2363,15 @@ export function detectHttpTraces(files, graph, builder) {
       const base = assign.kwargs?.base_url;
       if (assign.target && typeof base === 'string' && base) baseUrlByVar.set(String(assign.target).toLowerCase(), base);
     }
+    // N-HT-01: map import-aliased HTTP modules (import httpx as hx / import requests as r)
+    // back to their canonical receiver so the member-call gate recognizes hx.get / r.get.
+    const httpModuleAlias = new Map();
+    for (const imp of meta.imports ?? []) {
+      if (imp.kind !== 'import') continue;
+      const mod = String(imp.module ?? '');
+      if (mod !== 'requests' && mod !== 'httpx') continue;
+      for (const n of imp.names ?? []) httpModuleAlias.set(String(n.asname ?? n.name).toLowerCase(), mod);
+    }
     for (const mc of meta.memberCalls ?? []) {
       const op = String(mc.chain?.at(-1) ?? '').toLowerCase();
       // `requests.request(method, url)` / `session.request(method, url)` take
@@ -2370,8 +2379,9 @@ export function detectHttpTraces(files, graph, builder) {
       const genericRequest = op === 'request';
       if (!genericRequest && !['get', 'post', 'put', 'patch', 'delete', 'head', 'options'].includes(op)) continue;
       const recv = String(mc.chain?.[0] ?? '').toLowerCase();
+      const canonicalRecv = httpModuleAlias.get(recv) ?? recv;
       const clientBase = baseUrlByVar.get(recv);
-      if (!['requests', 'httpx', 'client', 'session', 'http'].includes(recv) && !recv.includes('client') && !clientBase) continue;
+      if (!['requests', 'httpx', 'client', 'session', 'http'].includes(canonicalRecv) && !recv.includes('client') && !clientBase) continue;
       let method = op.toUpperCase();
       let rawUrl;
       if (genericRequest) {
@@ -2398,7 +2408,31 @@ export function detectHttpTraces(files, graph, builder) {
   for (const [file, source] of Object.entries(input)) {
     if (!file.endsWith('.py')) continue;
     if (!/\b(requests|httpx)\b/.test(source)) continue;
-    for (const m of source.matchAll(/\b(?:requests|httpx)\.(get|post|put|patch|delete|head|options)\s*\(\s*f?['"]([^'"]+)['"]/g)) {
+    // N-HT-01: consult the import bindings so an import-aliased HTTP module (hx.get /
+    // r.get) and a BARE from-imported HTTP verb (from requests import get -> get(...))
+    // are recognized, not silently dropped. Only names actually bound to requests/httpx
+    // are treated as HTTP, so a non-HTTP bare verb never fabricates an edge.
+    const fmeta = pyMeta[file] ?? {};
+    const recvSet = new Set(['requests', 'httpx']);
+    const bareVerbMethod = new Map(); // local name -> HTTP method
+    const bareGeneric = new Set(); // local name bound to requests/httpx.request
+    for (const imp of fmeta.imports ?? []) {
+      const mod = String(imp.module ?? '');
+      if (mod !== 'requests' && mod !== 'httpx') continue;
+      for (const n of imp.names ?? []) {
+        const local = String(n.asname ?? n.name);
+        if (imp.kind === 'import') {
+          recvSet.add(local);
+        } else if (imp.kind === 'from') {
+          const canonical = String(n.name);
+          if (['get', 'post', 'put', 'patch', 'delete', 'head', 'options'].includes(canonical)) bareVerbMethod.set(local, canonical.toUpperCase());
+          else if (canonical === 'request') bareGeneric.add(local);
+        }
+      }
+    }
+    const recvAlt = [...recvSet].join('|');
+    const verbRe = new RegExp(`\\b(?:${recvAlt})\\.(get|post|put|patch|delete|head|options)\\s*\\(\\s*f?['"]([^'"]+)['"]`, 'g');
+    for (const m of source.matchAll(verbRe)) {
       const method = m[1].toUpperCase();
       const rawUrl = m[2].replace(/\{[^}]+\}/g, '${}');
       const line = source.slice(0, m.index).split('\n').length;
@@ -2406,13 +2440,39 @@ export function detectHttpTraces(files, graph, builder) {
       emitRequest(file, line, method, rawUrl, 'python-http', false);
     }
     // Generic client API fallback: requests.request('GET', '/users').
-    for (const m of source.matchAll(/\b(?:requests|httpx)\.request\s*\(\s*f?['"]([A-Za-z]+)['"]\s*,\s*f?['"]([^'"]+)['"]/g)) {
+    const genericRe = new RegExp(`\\b(?:${recvAlt})\\.request\\s*\\(\\s*f?['"]([A-Za-z]+)['"]\\s*,\\s*f?['"]([^'"]+)['"]`, 'g');
+    for (const m of source.matchAll(genericRe)) {
       const method = m[1].toUpperCase();
       if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(method)) continue;
       const rawUrl = m[2].replace(/\{[^}]+\}/g, '${}');
       const line = source.slice(0, m.index).split('\n').length;
       if (seenPyCalls.has(`${file}:${line}`)) continue;
       emitRequest(file, line, method, rawUrl, 'python-http', false);
+    }
+    // Bare from-imported HTTP verb: get("http://...") — the lookbehind excludes a dotted
+    // receiver (requests.get / session.get) and a longer identifier (myget).
+    for (const [local, method] of bareVerbMethod) {
+      const bareRe = new RegExp(`(?<![\\w.])${local}\\s*\\(\\s*f?['"]([^'"]+)['"]`, 'g');
+      for (const m of source.matchAll(bareRe)) {
+        const rawUrl = m[1].replace(/\{[^}]+\}/g, '${}');
+        if (!(/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith('/'))) continue;
+        const line = source.slice(0, m.index).split('\n').length;
+        if (seenPyCalls.has(`${file}:${line}`)) continue;
+        emitRequest(file, line, method, rawUrl, 'python-http', false);
+      }
+    }
+    // Bare from-imported generic request: request('GET', '/users').
+    for (const local of bareGeneric) {
+      const bareGenRe = new RegExp(`(?<![\\w.])${local}\\s*\\(\\s*f?['"]([A-Za-z]+)['"]\\s*,\\s*f?['"]([^'"]+)['"]`, 'g');
+      for (const m of source.matchAll(bareGenRe)) {
+        const method = m[1].toUpperCase();
+        if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(method)) continue;
+        const rawUrl = m[2].replace(/\{[^}]+\}/g, '${}');
+        if (!(/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith('/'))) continue;
+        const line = source.slice(0, m.index).split('\n').length;
+        if (seenPyCalls.has(`${file}:${line}`)) continue;
+        emitRequest(file, line, method, rawUrl, 'python-http', false);
+      }
     }
   }
 

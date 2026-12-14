@@ -1608,6 +1608,15 @@ export function detectAsync(files, graph, builder, options = {}) {
       if (binding && binding.symbol !== '*') {
         const j = celeryTasksByFile.get(binding.file)?.funcs.get(binding.symbol);
         if (j) return j;
+        // The bound module RE-EXPORTS the function (e.g. a package __init__ doing
+        // `from .tasks import send_email`): follow the re-export to the defining module,
+        // mirroring the module-qualified branch, rather than falling through to an
+        // alphabetical pick that could bind an unrelated same-named task.
+        const reexport = pyImportBindings.get(binding.file)?.get(binding.symbol);
+        if (reexport && reexport.symbol !== '*') {
+          const rj = celeryTasksByFile.get(reexport.file)?.funcs.get(reexport.symbol);
+          if (rj) return rj;
+        }
       }
       const own = celeryTasksByFile.get(callerFile)?.funcs.get(funcName);
       if (own) return own;

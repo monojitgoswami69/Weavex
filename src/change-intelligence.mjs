@@ -545,6 +545,18 @@ function pyImportTargetsFile(imp, importerFile, targetFile) {
   return resolved === targetNoExt;
 }
 
+// N-ST-02: does a Python module STILL provide `name` via a top-level assignment alias
+// (`load = fetch` / `load = other.fetch`)? Analyzer ground truth: _pythonMeta[file].varAssignments
+// (target===name, top-level scope) / callableAliases. A removed/renamed function whose name is
+// still assigned at module scope is a valid compat migration — consumers resolve at runtime.
+// Returns false for non-Python files (no Python meta), so JS paths are unaffected.
+function pyProvidesNameViaAlias(graph, file, name) {
+  const meta = graph?._pythonMeta?.[file] ?? graph?._fileFacts?.[file]?.py;
+  if (!meta) return false;
+  return (meta.varAssignments ?? []).some((a) => a.target === name && !a.scope) ||
+    (meta.callableAliases != null && Object.hasOwn(meta.callableAliases, name));
+}
+
 /**
  * E-DIFF-01: find surviving consumers that still reference a renamed-away OLD name.
  *
@@ -956,8 +968,14 @@ export function buildChangeReport({
 
     // Check removed declaration with surviving consumers
     if (isRemoved && canonicalLabel(originNode.type) !== 'route') {
+      // N-ST-02: a removed PYTHON function whose name is still provided via a top-level assignment
+      // alias is a valid compat migration (consumers still resolve) — NOT a removed-used break.
+      // Python only: a .js file has no Python meta, so JS removed-used is byte-for-byte unchanged.
+      const removedFile = clean(originNode.file);
+      const providedViaAlias = path.posix.extname(removedFile).toLowerCase() === '.py' &&
+        pyProvidesNameViaAlias(afterGraph, removedFile, originNode.name);
       const prodHits = validHits.filter((h) => h.hops <= 2 && ((h.context?.category ?? h.context) === 'production'));
-      if (prodHits.length) {
+      if (prodHits.length && !providedViaAlias) {
         findings.push({
           id: `symbol:removed-used:${originNode.id}`,
           category: 'removed-used-symbol',
@@ -1073,6 +1091,25 @@ export function buildChangeReport({
         // K-3 / L-1: benign only if a surviving alternative resolves AND provides the binding.
         if (survives(afterTarget) && survivorProvides(afterTarget, item.imported)) continue;
         addImporter(impFile, item.line, item.imported);
+        break;
+      }
+    }
+    // N-ST-01: CJS require() importers via BEFORE resolved imports edges + _fileFacts.js.imports
+    // (cjs:true). extractJsDeclSignatureMap records only ESM import declarations, so require() of a
+    // deleted declaration-less module was invisible to the strict guard (runtime Cannot find module).
+    // The BEFORE edge confirms the importer targeted the deleted module; require() binds the whole
+    // module.exports, so a surviving alternative module satisfies it (existence, not a named binding).
+    for (const e of beforeGraph?.edges ?? []) {
+      if (canonicalLabel(e.label) !== 'imports' || e.target !== `file:${file}` || !e.source.startsWith('file:')) continue;
+      const impFile = clean(e.source.slice(5));
+      if (!AST_EXTS.has(path.posix.extname(impFile).toLowerCase()) || !Object.hasOwn(afterFileMap, impFile)) continue;
+      const jsImports = afterGraph?._fileFacts?.[impFile]?.js?.imports ?? [];
+      for (const imp of jsImports) {
+        if (!imp.cjs || typeof imp.source !== 'string') continue;
+        if (resolveJsModuleTarget(impFile, imp.source, beforeFileSet) !== file) continue;
+        const afterTarget = resolveJsModuleTarget(impFile, imp.source, afterFileSet);
+        if (survives(afterTarget)) continue;            // require() resolves to a survivor -> benign
+        addImporter(impFile, imp.line, imp.imported ?? 'default');
         break;
       }
     }
