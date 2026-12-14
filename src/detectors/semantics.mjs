@@ -950,10 +950,24 @@ function analyzePython(input, graph, builder, counts, emitEdge, indexes) {
   const meta = graph._pythonMeta;
   const classes = [];
   const functions = [];
+  const decoratorNames = (decorators) => (Array.isArray(decorators) ? decorators : [])
+    .map((d) => (typeof d === 'string' ? d : d?.name))
+    .filter((d) => typeof d === 'string' && d);
+
+  // AN-04: _pythonMeta is a per-file map of AST-extracted classes/functions. Prefer it over a
+  // line scan, which misreads decorators inside string literals and resolves names globally.
+  const perFileEntries = meta && typeof meta === 'object' && !Array.isArray(meta)
+    ? Object.entries(meta).filter(([, m]) => m && typeof m === 'object' && (Array.isArray(m.classes) || Array.isArray(m.functions)))
+    : [];
 
   if (meta && (Array.isArray(meta.classes) || Array.isArray(meta.functions))) {
-    for (const cls of meta.classes ?? []) classes.push(cls);
-    for (const fn of meta.functions ?? []) functions.push(fn);
+    for (const cls of meta.classes ?? []) classes.push({ ...cls, decorators: decoratorNames(cls.decorators) });
+    for (const fn of meta.functions ?? []) functions.push({ ...fn, decorators: decoratorNames(fn.decorators) });
+  } else if (perFileEntries.length) {
+    for (const [file, m] of perFileEntries) {
+      for (const cls of m.classes ?? []) classes.push({ ...cls, file: cls.file ?? file, decorators: decoratorNames(cls.decorators) });
+      for (const fn of m.functions ?? []) functions.push({ ...fn, file: fn.file ?? file, decorators: decoratorNames(fn.decorators) });
+    }
   } else {
     // Lightweight line-scan fallback ONLY when _pythonMeta is absent (no Python execution).
     for (const [file, source] of Object.entries(input)) {
@@ -1020,12 +1034,27 @@ function analyzePython(input, graph, builder, counts, emitEdge, indexes) {
 
   const emitPyDecorators = (sourceId, decorators, file, line) => {
     if (!sourceId || !Array.isArray(decorators)) return;
+    // AN-04: resolve a decorator to a definition in the SAME file, or in a file this file
+    // imports that name from — never to an unrelated same-named definition in another file.
+    const importedFilesFor = (name, prefix) => {
+      const out = new Set();
+      for (const imp of meta?.[file]?.imports ?? []) {
+        const names = Array.isArray(imp.names) ? imp.names : [];
+        const direct = names.some((n) => (n.asname ?? n.name) === name || n.name === name);
+        const qualified = Boolean(prefix) && names.some((n) => (n.asname ?? n.name) === prefix);
+        if ((direct || qualified) && imp.resolvedFile) out.add(clean(imp.resolvedFile));
+      }
+      return out;
+    };
     for (const raw of decorators) {
-      const name = String(raw).split('(')[0].split('.').at(-1)?.trim();
+      const dotted = (typeof raw === 'string' ? raw : String(raw?.name ?? '')).split('(')[0].trim();
+      const name = dotted.split('.').at(-1)?.trim();
       if (!name) continue;
-      const fnCandidates = functionByName.get(name) ?? [];
-      const clsCandidates = classByName.get(name) ?? [];
-      const target = fnCandidates[0] ?? clsCandidates[0];
+      const prefix = dotted.includes('.') ? dotted.split('.').slice(0, -1).join('.') : null;
+      const candidates = [...(functionByName.get(name) ?? []), ...(classByName.get(name) ?? [])];
+      const importedFiles = importedFilesFor(name, prefix);
+      const target = candidates.find((n) => clean(n.file) === file)
+        ?? candidates.find((n) => importedFiles.has(clean(n.file)));
       if (!target) continue;
       const decFile = clean(target.file);
       const decId = `decorator:${decFile}:${name}`;

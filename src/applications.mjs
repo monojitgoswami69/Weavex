@@ -395,6 +395,25 @@ function collectPorts(text, patterns) {
   return [...ports].sort((a, b) => a - b);
 }
 
+// FW-13: the generic `port:` pattern must not claim a database/cache client connection
+// port (e.g. Redis 6379) as the application's own listen port.
+const CLIENT_PORT_CONTEXT_RE = /(?:redis|mongo|mysql|postgres|postgre|amqp|memcach|elasticsearch|createClient|createConnection|new\s+(?:Redis|Client|Pool|MongoClient)|\.connect\s*\()/i;
+function collectJsPorts(text) {
+  const ports = new Set();
+  for (let i = 0; i < JS_PORT_PATTERNS.length; i++) {
+    for (const match of text.matchAll(JS_PORT_PATTERNS[i])) {
+      const port = Number(match[1]);
+      if (!Number.isInteger(port) || port <= 0 || port >= 65536) continue;
+      if (i === JS_PORT_PATTERNS.length - 1) {
+        const before = text.slice(Math.max(0, match.index - 80), match.index);
+        if (CLIENT_PORT_CONTEXT_RE.test(before)) continue;
+      }
+      ports.add(port);
+    }
+  }
+  return [...ports].sort((a, b) => a - b);
+}
+
 function jsSignals(text, specifiers) {
   const frameworks = [];
   let queueImport = false;
@@ -427,7 +446,7 @@ function jsSignals(text, specifiers) {
   if (queueImport && /\.(?:process|work)\s*\(\s*(?:async\s*)?[\w(]/.test(text)) worker += 2;
   if (/\bnew\s+(?:Worker|QueueWorker)\s*\(/.test(text) && (queueImport || /\bworker_threads\b/.test(text))) worker += 2;
   const cli = /^#![^\n]*\b(?:node|bun|deno)\b/.test(text) || cliImport;
-  return { frameworks, server, ports: collectPorts(text, JS_PORT_PATTERNS), worker, cli };
+  return { frameworks, server, ports: collectJsPorts(text), worker, cli };
 }
 
 function pySignals(text, specifiers) {
@@ -651,7 +670,7 @@ function boundary(ctx, root) {
   if (!record) {
     ctx.boundaries.set(root, record = {
       root, manifest: null, ecosystem: null, name: null, frameworks: new Map(), scripts: [],
-      evidence: [], units: [], configs: {}, deps: new Set(), deployments: [], infraPorts: new Set(), launch: [],
+      evidence: [], units: [], configs: {}, deps: new Set(), deployments: [], infraPorts: new Set(), internalPorts: new Set(), launch: [],
     });
     for (const entry of ctx.configFiles) {
       if (entry.dir === root && record.configs[entry.kind] === undefined) record.configs[entry.kind] = entry.file;
@@ -806,11 +825,13 @@ function subunitRole(script, target, signal) {
   return null;
 }
 
-const isEntryFile = (dir, file) => {
+const isEntryFile = (dir, file, hasServerInit = false) => {
   const parts = relativeTo(dir, file).split('/');
   if (parts.length > 2) return false;
   if (parts.length === 2 && !SRC_DIR_NAMES.has(parts[0])) return false;
-  return JS_ENTRY_NAME_RE.test(stemOf(file));
+  // GG-04: a strong server initializer identifies an entry by content, even when the
+  // filename (e.g. "my server.js") does not match the conventional entry-name regex.
+  return hasServerInit || JS_ENTRY_NAME_RE.test(stemOf(file));
 };
 
 // A manifest inside a test or fixture directory describes test input, not a runtime
@@ -877,15 +898,23 @@ function binTargets(ctx, record) {
 
 function nextEntryFiles(ctx, dir, next) {
   const entries = [];
-  for (const name of filesIn(ctx, dir, /^(?:middleware|proxy)\.[cm]?[jt]sx?$/i)) entries.push({ file: joinDir(dir, name), role: 'proxy' });
+  // FW-04: filesIn already returns directory-qualified paths; joining dir again would
+  // double-prefix them (e.g. frontend/frontend/middleware.ts).
+  for (const file of filesIn(ctx, dir, /^(?:middleware|proxy)\.[cm]?[jt]sx?$/i)) entries.push({ file, role: 'proxy' });
   const routerDir = next?.appDir ?? next?.pagesDir ?? null;
   const srcDir = routerDir && SRC_DIR_NAMES.has(baseOf(dirOf(routerDir))) ? dirOf(dirOf(routerDir)) : null;
   if (srcDir && srcDir !== dir) {
-    for (const name of filesIn(ctx, srcDir, /^(?:middleware|proxy)\.[cm]?[jt]sx?$/i)) entries.push({ file: joinDir(srcDir, name), role: 'proxy' });
+    for (const file of filesIn(ctx, srcDir, /^(?:middleware|proxy)\.[cm]?[jt]sx?$/i)) entries.push({ file, role: 'proxy' });
   }
   if (next?.appDir) {
     for (const file of sorted(ctx.childFiles.get(next.appDir) ?? [])) {
       if (/^(?:layout|page)\./.test(file)) entries.push({ file: `${next.appDir}/${file}`, role: stemOf(file) });
+    }
+  }
+  // FW-15: a pages-router Next app starts from pages/index and pages/_app.
+  if (next?.pagesDir) {
+    for (const file of sorted(ctx.childFiles.get(next.pagesDir) ?? [])) {
+      if (/^(?:index|_app)\./.test(file)) entries.push({ file: `${next.pagesDir}/${file}`, role: stemOf(file) });
     }
   }
   return entries;
@@ -908,7 +937,7 @@ function decideNpm(ctx, dir, record, own = () => true) {
   const configFramework = record.configs.next ? 'nextjs' : record.configs.vite ? 'vite' : null;
   const libraryEvidence = Boolean(data.main || data.exports || data.types || ctx.workspaces.some((item) => item.members.includes(dir)));
   const launched = new Set(targetLaunch.flatMap((script) => script.targets));
-  const serverEntries = sorted(serverInits).filter((file) => isEntryFile(dir, file) || launched.has(file));
+  const serverEntries = sorted(serverInits).filter((file) => isEntryFile(dir, file, true) || launched.has(file));
 
   const evidence = [];
   if (next?.files.length) evidence.push({ file: next.files[0], kind: 'router-convention', detail: `Next.js router directory ${next.appDir ?? next.pagesDir}` });
@@ -1077,11 +1106,15 @@ const CODE_DIR_NAMES = new Set([
 ]);
 
 /** The nested project directory of an entry file inside a package, when it is one. */
-function nestedProjectDir(manifestDir, file) {
+function nestedProjectDir(manifestDir, file, hasStrongServer = false) {
   const dir = dirOf(file);
   const project = SRC_DIR_NAMES.has(baseOf(dir)) ? dirOf(dir) : dir;
   if (project === '' || project === manifestDir) return null;
-  return relativeTo(manifestDir, project).split('/').some((part) => CODE_DIR_NAMES.has(part)) ? null : project;
+  const underCodeDir = relativeTo(manifestDir, project).split('/').some((part) => CODE_DIR_NAMES.has(part));
+  // FW-12: a directory that itself initializes a server is a separate runnable unit even
+  // when it lives under a conventional source directory such as services/.
+  if (underCodeDir && !hasStrongServer) return null;
+  return project;
 }
 
 function projectRootForServer(ctx, file) {
@@ -1113,8 +1146,10 @@ function passJsCodeEvidence(ctx) {
     // Inside a package, an entry-like file in a dedicated nested directory is a
     // separate process unless one of the package's own scripts already starts it.
     const launched = boundary(ctx, manifestDir).scripts.some((script) => usableScript(script) && script.targets.includes(file));
-    if (launched || !JS_ENTRY_NAME_RE.test(stemOf(file))) continue;
-    const project = nestedProjectDir(manifestDir, file);
+    // GG-04: a strong server initializer is an entry by content even with an unconventional
+    // filename (e.g. a space); worker-only files still need an entry-like name.
+    if (launched || (!server && !JS_ENTRY_NAME_RE.test(stemOf(file)))) continue;
+    const project = nestedProjectDir(manifestDir, file, server);
     if (project !== null && !ctx.npmManifests.has(project)) add(project, file, server ? 'server' : 'worker');
   }
   for (const [root, entries] of [...roots].sort((a, b) => sortByText(a[0], b[0]))) {
@@ -1252,13 +1287,34 @@ function passPython(ctx) {
         ...web.slice(0, 6).map(([file, item]) => ({ file, line: item.line, kind: 'web-initialization', detail: `${item.framework} application` })),
         ...sorted(entry.django).slice(0, 4).map((file) => ({ file, kind: baseOf(file) === 'manage.py' ? 'manage-py' : 'django-settings', detail: 'Django project' })),
       ];
-      makeUnit(record, { role, kind: djangoOnly ? 'application' : 'service', appType: djangoOnly ? 'web-app' : 'api',
-        framework, language: 'python', runtime: 'python',
-        entryFiles: [
-          ...sorted(entry.django).map((file) => ({ file, role: 'project' })),
-          ...web.map(([file]) => ({ file, role: 'server' })),
-        ], evidence, confidence: record.pythonManifest && !record.pythonManifest.requirementsOnly ? 0.95 : declared ? 0.9 : 0.75,
-        name: role === 'primary' ? undefined : unitName('service', web[0]?.[0] ?? [...entry.django][0]) });
+      const confidence = record.pythonManifest && !record.pythonManifest.requirementsOnly ? 0.95 : declared ? 0.9 : 0.75;
+      if (djangoOnly || web.length <= 1) {
+        makeUnit(record, { role, kind: djangoOnly ? 'application' : 'service', appType: djangoOnly ? 'web-app' : 'api',
+          framework, language: 'python', runtime: 'python',
+          entryFiles: [
+            ...sorted(entry.django).map((file) => ({ file, role: 'project' })),
+            ...web.map(([file]) => ({ file, role: 'server' })),
+          ], evidence, confidence,
+          name: role === 'primary' ? undefined : unitName('service', web[0]?.[0] ?? [...entry.django][0]) });
+      } else {
+        // FW-11: distinct web-initializer files under one root manifest are separate
+        // services, not a single merged application. The first inherits the boundary
+        // role; each additional initializer becomes its own service process.
+        for (let i = 0; i < web.length; i++) {
+          const [file, item] = web[i];
+          const unitRole = i === 0 ? role : 'service';
+          const fw = item.framework;
+          const decl = record.frameworks.get(fw)?.via.has('dependency') ?? false;
+          makeUnit(record, { role: unitRole, kind: 'service', appType: 'api', framework: fw, language: 'python', runtime: 'python',
+            entryFiles: [
+              ...(i === 0 ? sorted(entry.django).map((d) => ({ file: d, role: 'project' })) : []),
+              { file, role: 'server' },
+            ],
+            evidence: [{ file, line: item.line, kind: 'web-initialization', detail: `${item.framework} application` }],
+            confidence: record.pythonManifest && !record.pythonManifest.requirementsOnly ? 0.95 : decl ? 0.9 : 0.75,
+            name: unitRole === 'primary' ? undefined : unitName('service', file) });
+        }
+      }
     }
     for (const file of sorted(entry.celery)) {
       if (taken(file)) continue;
@@ -1315,11 +1371,12 @@ function passDeploymentDefinitions(ctx) {
     return best;
   };
   const hasUnits = (root) => root !== null && (ctx.boundaries.get(root)?.units.length ?? 0) > 0;
-  const attach = (root, deployment, ports = [], launch = null) => {
+  const attach = (root, deployment, ports = [], launch = null, internalPorts = []) => {
     if (!hasUnits(root)) return;
     const record = boundary(ctx, root);
     if (!record.deployments.some((item) => item.file === deployment.file && item.name === deployment.name)) record.deployments.push(deployment);
     for (const port of ports) record.infraPorts.add(port);
+    for (const port of internalPorts) record.internalPorts.add(port);
     if (launch) record.launch.push(launch);
   };
   const launchFromCommand = (root, command) => {
@@ -1371,7 +1428,13 @@ function passDeploymentDefinitions(ctx) {
           unitFromLaunch(contextDir, launch, [{ file: entry.file, kind: 'compose-command', detail: safeCommand(service.command) }], 'compose-command', 0.55);
           root = boundaryRootFor(contextDir);
         }
-        attach(root, { file: entry.file, kind: 'compose', name: service.name }, service.ports, launch);
+        // FW-03: only PUBLISHED host ports are host-visible (localhost matching); the
+        // container ports stay internal so they cannot collide with another service's
+        // published/listen port.
+        const bindings = service.portBindings ?? [];
+        const publishedPorts = bindings.filter((b) => b.published != null).map((b) => b.published);
+        const containerPorts = bindings.map((b) => b.container);
+        attach(root, { file: entry.file, kind: 'compose', name: service.name }, publishedPorts, launch, containerPorts);
       }
     } else if (entry.kind === 'procfile') {
       for (const processType of parseProcfile(source)) {
@@ -1439,6 +1502,14 @@ function finalize(ctx) {
       for (const script of own) for (const port of script.ports) ports.add(port);
       if (primary) {
         for (const port of record.infraPorts) ports.add(port);
+        // FW-14: framework-runner scripts (e.g. `next dev -p 3000`) carry a listen port
+        // even though they have no file target and so are not part of `own`.
+        for (const script of record.scripts) {
+          if (usableScript(script) && (script.class === 'start' || script.class === 'dev') &&
+              script.segments.some((segment) => segment.category === 'framework')) {
+            for (const port of script.ports) ports.add(port);
+          }
+        }
         for (const f of filesIn(ctx, root, /^(?:config|settings|main|server|app|index|run)\.(?:[cm]?[jt]s|py)$/i)) {
           for (const port of ctx.signals[f]?.ports ?? []) ports.add(port);
         }
@@ -1465,6 +1536,7 @@ function finalize(ctx) {
           startCommand: commandFor('start'),
           devCommand: commandFor('dev'),
           ports: [...ports].sort((a, b) => a - b),
+          ...(primary && record.internalPorts.size ? { internalPorts: [...record.internalPorts].sort((a, b) => a - b) } : {}),
           deployments: primary ? record.deployments.slice(0, 12) : [],
           confidence: Math.round(unit.confidence * 100) / 100,
           evidence,

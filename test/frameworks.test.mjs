@@ -34,7 +34,10 @@ app.get('/inline', (req, res) => {});
   assert.equal(routes.length, 4);
   assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/api.ts:listUsers'));
   assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/api.ts:createUser'));
-  assert.ok(handleEdges(graph).some((edge) => edge.target === 'function:src/api.ts:middleware'));
+  // FW-07: a preceding Express middleware callback is NOT the route handler; only the
+  // final callback earns a `handles` edge (middleware is linked by backend.mjs instead).
+  assert.ok(!handleEdges(graph).some((edge) => edge.target === 'function:src/api.ts:middleware'));
+  assert.ok(handleEdges(graph).some((edge) => edge.source === 'route:src/api.ts:POST:%2Fusers' && edge.target === 'function:src/api.ts:createUser'));
 });
 
 test('extracts Next.js App Router named method exports and maps the file route path', async () => {

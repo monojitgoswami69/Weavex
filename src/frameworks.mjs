@@ -114,7 +114,9 @@ export function addFrameworks(files, graph) {
   };
   const routeRecords = new Map();
   const addRoute = (file, method, routePath, sourceNode, handlers, ownerKey = '', version = '', explicitTargets = null) => {
-    const targets = explicitTargets ?? [...new Set(handlers.map((handler) => {
+    // Only the FINAL callback is the route handler; preceding callbacks are
+    // Express middleware and must not be mislabelled as `handles` targets.
+    const targets = explicitTargets ?? [...new Set(handlers.slice(-1).map((handler) => {
       if (ts.isMethodDeclaration(handler) || ts.isFunctionDeclaration(handler)) return graphFunction(handler);
       return symbolFunction(handler);
     }).filter(Boolean).map((node) => node.id))];

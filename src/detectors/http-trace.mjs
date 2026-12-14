@@ -116,6 +116,77 @@ function concatTemplateParts(left, right) {
   return `${left}${right}`;
 }
 
+// FW-10: brace-balanced extraction so object-form dev-server proxies with nested
+// objects (headers, configure callbacks, rewrite arrows) are not truncated at the
+// first inner `}` the way a lazy `[^}]*` regex would.
+function balancedBraceBlock(text, start) {
+  let depth = 0;
+  let quote = null;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+    if (ch === '/' && text[i + 1] === '/') { while (i < text.length && text[i] !== '\n') i++; continue; }
+    if (ch === '/' && text[i + 1] === '*') { i += 2; while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++; i++; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return text.slice(start, i + 1); }
+  }
+  return null;
+}
+
+function splitTopLevelCommas(text) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+    if (ch === '{' || ch === '[' || ch === '(') depth++;
+    else if (ch === '}' || ch === ']' || ch === ')') depth--;
+    else if (ch === ',' && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; }
+  }
+  parts.push(text.slice(start));
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+function parseViteProxyEntries(content) {
+  const marker = content.match(/\bproxy\s*:\s*\{/);
+  if (!marker) return [];
+  const block = balancedBraceBlock(content, content.indexOf('{', marker.index));
+  if (!block) return [];
+  const out = [];
+  for (const part of splitTopLevelCommas(block.slice(1, -1))) {
+    const key = part.match(/^(['"`])([^'"`]+)\1\s*:\s*([\s\S]*)$/);
+    if (!key) continue;
+    const value = key[3].trim();
+    let target = null;
+    let rewrite = null;
+    if (value.startsWith('{')) {
+      const obj = balancedBraceBlock(value, 0);
+      if (!obj) continue;
+      const tm = obj.match(/\btarget\s*:\s*(['"`])([^'"`]+)\1/);
+      if (tm) target = tm[2];
+      const rm = obj.match(/\brewrite\s*:[\s\S]*?\.replace\s*\(\s*\/([^/]+)\/[gimsuy]*\s*,\s*(['"`])([^'"`]*)\2\s*\)/);
+      if (rm) rewrite = { from: rm[1], to: rm[3] };
+    } else {
+      const sm = value.match(/^(['"`])([^'"`]+)\1/);
+      if (sm) target = sm[2];
+    }
+    if (target) out.push({ prefix: key[2], target, rewrite });
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Path matching (Express optional `:id?`, Next.js `[...slug]` & `[[...slug]]`,
 // dynamic `:id` / `[id]` / `{id}` / `<type:id>`, wildcards `*` / `:path*`)
@@ -985,6 +1056,7 @@ export function detectHttpTraces(files, graph, builder) {
       proxies.push({
         prefix: normalizeServerPattern(node.metadata.prefix),
         target: node.metadata.target,
+        pathRewrite: node.metadata.pathRewrite ?? null,
         node,
       });
     }
@@ -1011,6 +1083,11 @@ export function detectHttpTraces(files, graph, builder) {
         addToMapSet(portsByAppId, app.id, p);
         addToMapSet(internalPortsByAppId, app.id, p);
       }
+    }
+    // FW-03: container-only ports are internal; they must never become host-visible
+    // (portsByAppId) or they collide with another service's published/listen port.
+    if (Array.isArray(app.metadata?.internalPorts)) {
+      for (const p of app.metadata.internalPorts) addToMapSet(internalPortsByAppId, app.id, p);
     }
     if (app.name && /^[a-z0-9][a-z0-9._-]*$/i.test(app.name)) {
       addToMapSet(appsByHostSlug, app.name.toLowerCase(), app.id);
@@ -1053,7 +1130,6 @@ export function detectHttpTraces(files, graph, builder) {
             addToMapSet(publishedPortsByAppId, app.id, binding.published);
           }
           if (binding.container != null) {
-            addToMapSet(portsByAppId, app.id, binding.container);
             addToMapSet(internalPortsByAppId, app.id, binding.container);
           }
         }
@@ -1072,22 +1148,24 @@ export function detectHttpTraces(files, graph, builder) {
         rewrites.push({ source: normalizeServerPattern('/api/:path*'), destination: `${pkg.proxy.replace(/\/+$/, '')}/api/:path*`, node: builder.getNode(id), baseFile: file });
       }
     } else if (/^vite\.config\.[cm]?[jt]s$/i.test(base)) {
-      const proxyBlock = content.match(/\bproxy\s*:\s*\{([\s\S]{0,1200}?)\}/);
-      if (proxyBlock) {
-        for (const m of proxyBlock[1].matchAll(/['"]([^'"]+)['"]\s*:\s*(?:\{[^}]*?\btarget\s*:\s*['"]([^'"]+)['"][^}]*?\}|['"]([^'"]+)['"])/g)) {
-          const prefix = normalizeServerPattern(m[1]);
-          const target = m[2] ?? m[3];
-          if (!target) continue;
-          const id = `proxy:${file}:${prefix}`;
-          const destBase = target.replace(/\/+$/, '');
-          builder.addNode({ id, name: `${prefix} -> ${sanitizeUrl(target)}`, type: 'proxy', file, metadata: { prefix, target: sanitizeUrl(target) } });
-          rewrites.push({
-            source: prefix === '/' ? '/:path*' : `${prefix}/:path*`,
-            destination: prefix === '/' ? `${destBase}/:path*` : `${destBase}${prefix}/:path*`,
-            node: builder.getNode(id),
-            baseFile: file,
-          });
+      for (const entry of parseViteProxyEntries(content)) {
+        const prefix = normalizeServerPattern(entry.prefix);
+        const target = entry.target;
+        const id = `proxy:${file}:${prefix}`;
+        const destBase = target.replace(/\/+$/, '');
+        builder.addNode({ id, name: `${prefix} -> ${sanitizeUrl(target)}`, type: 'proxy', file, metadata: { prefix, target: sanitizeUrl(target) } });
+        // A rewrite that strips the matched prefix forwards the bare remainder.
+        let stripsPrefix = false;
+        if (entry.rewrite && entry.rewrite.to === '') {
+          try { stripsPrefix = new RegExp(entry.rewrite.from).test(prefix); } catch { /* ignore */ }
         }
+        const destPath = stripsPrefix || prefix === '/' ? '/:path*' : `${prefix}/:path*`;
+        rewrites.push({
+          source: prefix === '/' ? '/:path*' : `${prefix}/:path*`,
+          destination: `${destBase}${destPath}`,
+          node: builder.getNode(id),
+          baseFile: file,
+        });
       }
     }
   }
@@ -1486,6 +1564,24 @@ export function detectHttpTraces(files, graph, builder) {
         const targetInfo = classifyUrl(px.target);
         if (targetInfo.originKind === 'external' && targetInfo.origin) {
           return { kind: 'external', origin: targetInfo.origin, rewrittenTo: targetInfo.cleanUrl, ruleId: px.node.id };
+        }
+        // FW-09: a loopback / internal-service / relative proxy target is an internal
+        // destination. Apply pathRewrite to the forwarded path, then trace it to a route.
+        if (targetInfo.originKind === 'localhost' || targetInfo.originKind === 'internal-service' || targetInfo.originKind === 'relative') {
+          let forwarded = norm;
+          if (px.pathRewrite) {
+            for (const [from, to] of Object.entries(px.pathRewrite)) {
+              try { forwarded = forwarded.replace(new RegExp(from), to); } catch { /* ignore invalid pattern */ }
+            }
+          }
+          const destInfo = classifyUrl(joinBaseAndUrl(px.target, forwarded));
+          const destRes = findMatchingRoutes(method, destInfo, px.node.file ?? callerFile);
+          if (destRes.status === 'matched') {
+            return { kind: 'route', route: destRes.matches[0], captures: destRes.captures, rewrittenTo: destInfo.cleanUrl, ruleId: px.node.id };
+          }
+          if (destRes.status === 'ambiguous') {
+            return { kind: 'ambiguous', candidates: destRes.matches, rewrittenTo: destInfo.cleanUrl, ruleId: px.node.id };
+          }
         }
       }
     }
@@ -2183,15 +2279,34 @@ export function detectHttpTraces(files, graph, builder) {
   for (const [file, meta] of Object.entries(pyMeta)) {
     const importsHttp = (meta.imports ?? []).some((i) => /^(?:requests|httpx)(?:\.|$)/.test(String(i.module ?? '')));
     if (!importsHttp) continue;
+    // FW-08: bind each httpx Client/AsyncClient variable to its configured base_url so a
+    // relative request path resolves against that destination, not the caller's own service.
+    // base_url is a URL literal, which the Python signal shrink drops from kwargs, so read
+    // it from the source text as well as from any captured assignment kwargs.
+    const baseUrlByVar = new Map();
+    const pySource = input[file] ?? '';
+    for (const am of pySource.matchAll(/\b([A-Za-z_]\w*)\s*=\s*(?:httpx\.)?(?:Async)?Client\s*\(([^)]*)\)/g)) {
+      const bm = am[2].match(/\bbase_url\s*=\s*(['"])([^'"]+)\1/);
+      if (bm) baseUrlByVar.set(am[1].toLowerCase(), bm[2]);
+    }
+    for (const assign of meta.assignments ?? []) {
+      const cn = String(assign.callName ?? '');
+      if (!/(?:^|\.)(?:Client|AsyncClient)$/.test(cn)) continue;
+      const base = assign.kwargs?.base_url;
+      if (assign.target && typeof base === 'string' && base) baseUrlByVar.set(String(assign.target).toLowerCase(), base);
+    }
     for (const mc of meta.memberCalls ?? []) {
       const op = String(mc.chain?.at(-1) ?? '').toLowerCase();
       if (!['get', 'post', 'put', 'patch', 'delete', 'head', 'options'].includes(op)) continue;
       const recv = String(mc.chain?.[0] ?? '').toLowerCase();
-      if (!['requests', 'httpx', 'client', 'session', 'http'].includes(recv) && !recv.includes('client')) continue;
-      const rawUrl = typeof mc.args?.[0] === 'string'
+      const clientBase = baseUrlByVar.get(recv);
+      if (!['requests', 'httpx', 'client', 'session', 'http'].includes(recv) && !recv.includes('client') && !clientBase) continue;
+      let rawUrl = typeof mc.args?.[0] === 'string'
         ? mc.args[0]
         : (typeof mc.kwargs?.url === 'string' ? mc.kwargs.url : null);
-      if (!rawUrl || !(/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith('/'))) continue;
+      if (!rawUrl) continue;
+      if (clientBase) rawUrl = joinBaseAndUrl(clientBase, rawUrl);
+      if (!(/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith('/'))) continue;
       seenPyCalls.add(`${file}:${mc.line}`);
       emitRequest(file, mc.line, op.toUpperCase(), rawUrl.replace(/\{[^}]+\}/g, '${}'), 'python-http', false);
     }

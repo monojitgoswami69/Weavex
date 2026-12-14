@@ -4,6 +4,7 @@ import { syntaxProgramFor } from '../typescript.mjs';
 import { sanitizeUrl } from '../sanitize.mjs';
 import { detectPythonBackend } from './backend-python.mjs';
 import { extractRouteParams, joinRoutePaths, normalizeRoutePath } from './route-paths.mjs';
+import { applicationModel, ownerOf } from '../applications.mjs';
 
 export { normalizeRoutePath, joinRoutePaths } from './route-paths.mjs';
 
@@ -87,6 +88,7 @@ export function detectBackend(files, graph, builder) {
   const program = syntaxProgramFor(input, graph);
   const checker = program?.getTypeChecker?.() ?? null;
   const jsStruct = graph?._jsStructural ?? null;
+  const appModel = applicationModel(input, graph);
 
   const declIndex = new Map();
   for (const node of builder.nodes.values()) {
@@ -158,20 +160,24 @@ export function detectBackend(files, graph, builder) {
   }
 
   const mountedPrefixesByFile = new Map();
-  let nextBasePath = '';
   const globalPrefixes = [];
   const nextMiddlewareNodes = [];
 
+  // FW-02: basePath belongs to each Next application's own next.config. Read it from
+  // the application model so one app's basePath never leaks onto another app's routes.
+  const nextBasePathByApp = new Map();
+  for (const app of appModel?.nextApps ?? []) {
+    if (app.basePath) nextBasePathByApp.set(app.id, app.basePath);
+  }
+
   if (program) {
-    // Pass 1: discover global prefixes (`next.config.*` basePath, Nest `setGlobalPrefix`)
+    // Pass 1: discover global prefixes (Nest `setGlobalPrefix`) and Next config rules.
     for (const file of Object.keys(input)) {
       if (!JS_EXTS.has(path.posix.extname(file).toLowerCase())) continue;
       const sf = program.getSourceFile(path.resolve(cwd, file));
       if (!sf) continue;
       const base = path.posix.basename(file);
       if (/^next\.config\.[cm]?[jt]s$/i.test(base)) {
-        const bp = extractNextBasePath(sf);
-        if (bp) nextBasePath = bp;
         detectNextConfigRules(sf, file, builder, counts);
       }
       if (/^(?:src\/)?main\.[cm]?[jt]s$/i.test(file)) {
@@ -180,14 +186,16 @@ export function detectBackend(files, graph, builder) {
       }
     }
 
-    // Apply Next.js basePath if configured
-    if (nextBasePath) {
+    // Apply each Next app's own basePath only to the routes/pages that app owns.
+    if (nextBasePathByApp.size) {
       for (const node of builder.nodes.values()) {
         if ((node.type === 'route' || node.type === 'page') && node.file && /(?:^|\/)(?:app|pages)\//.test(node.file)) {
+          const basePath = nextBasePathByApp.get(ownerOf(appModel, node.file));
+          if (!basePath) continue;
           const raw = node.type === 'route' ? node.path : (node.metadata?.routePath ?? node.name);
-          if (raw && !raw.startsWith(nextBasePath)) {
-            const full = joinRoutePaths(nextBasePath, raw);
-            node.metadata = { ...(node.metadata ?? {}), basePath: nextBasePath, fullPaths: [...new Set([...(node.metadata?.fullPaths ?? []), full])] };
+          if (raw && !raw.startsWith(basePath)) {
+            const full = joinRoutePaths(basePath, raw);
+            node.metadata = { ...(node.metadata ?? {}), basePath, fullPaths: [...new Set([...(node.metadata?.fullPaths ?? []), full])] };
           }
         }
       }
@@ -237,11 +245,14 @@ export function detectBackend(files, graph, builder) {
 
     // Reconcile Next.js middleware/proxy interceptions across BOTH routes AND pages!
     for (const mw of nextMiddlewareNodes) {
+      const mwOwner = ownerOf(appModel, mw.file);
       for (const node of builder.nodes.values()) {
         let nodePath = null;
         if (node.type === 'route' && node.path) nodePath = node.path;
         else if (node.type === 'page') nodePath = String(node.metadata?.routePath ?? node.name ?? '');
         if (!nodePath) continue;
+        // FW-01: a Next middleware/proxy only intercepts routes & pages of its OWN app.
+        if (node.file === mw.file || ownerOf(appModel, node.file) !== mwOwner) continue;
 
         if (matchesNextMiddleware(nodePath, mw.matchers)) {
           builder.addEdge({
@@ -264,7 +275,9 @@ export function detectBackend(files, graph, builder) {
       for (const prefix of prefixes) {
         if (!prefix || prefix === '/') continue;
         for (const route of fileRoutes) {
-          if (route.path.startsWith(prefix)) continue;
+          // FW-06: only skip when the route path is the prefix itself or a real sub-path;
+          // '/apiary' must NOT be treated as already mounted under '/api'.
+          if (route.path === prefix || route.path.startsWith(prefix + '/')) continue;
           const fullPath = joinRoutePaths(prefix, route.path);
           route.metadata = {
             ...(route.metadata ?? {}),
@@ -313,20 +326,6 @@ function extractNextMatchers(sf) {
   };
   visit(sf);
   return matchers;
-}
-
-function extractNextBasePath(sf) {
-  let found = null;
-  const visit = (node) => {
-    if (found) return;
-    if (ts.isPropertyAssignment(node) && node.name.getText(sf).replace(/^['"]|['"]$/g, '') === 'basePath') {
-      const val = literalString(node.initializer);
-      if (val) found = normalizeRoutePath(val);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-  return found;
 }
 
 function extractNestGlobalPrefix(sf) {
@@ -638,6 +637,16 @@ function detectExpressArchitecture(sf, file, input, builder, counts, mountedPref
           if (/createProxyMiddleware|httpProxy/i.test(argText)) {
             const targetMatch = argText.match(/target\s*:\s*['"`](https?:\/\/[^'"`]+)['"`]/);
             const proxyId = `proxy:${file}:${prefix ?? '/'}:${line}`;
+            // FW-09: capture http-proxy-middleware pathRewrite (object form) so the forwarded
+            // path can be rewritten before matching the destination route.
+            const pathRewrite = {};
+            const prBlock = argText.match(/pathRewrite\s*:\s*\{([\s\S]*?)\}/);
+            if (prBlock) {
+              for (const pair of prBlock[1].matchAll(/['"`]([^'"`]+)['"`]\s*:\s*['"`]([^'"`]*)['"`]/g)) {
+                pathRewrite[pair[1]] = pair[2];
+              }
+            }
+            const target = targetMatch?.[1] ? sanitizeUrl(targetMatch[1]) : null;
             builder.addNode({
               id: proxyId,
               name: `PROXY ${prefix ?? '/'}`,
@@ -645,12 +654,17 @@ function detectExpressArchitecture(sf, file, input, builder, counts, mountedPref
               file,
               line,
               endLine: line,
-              metadata: { framework: 'express', prefix: prefix ?? '/', target: targetMatch?.[1] ? sanitizeUrl(targetMatch[1]) : null },
+              metadata: { framework: 'express', prefix: prefix ?? '/', target, ...(Object.keys(pathRewrite).length ? { pathRewrite } : {}) },
             });
             builder.addEdge({ source: routerId, target: proxyId, label: 'mounts', provenance: 'EXTRACTED', detector: 'backend', file, line, metadata: { order } });
             if (targetMatch?.[1]) {
               const origin = safeOrigin(targetMatch[1]);
-              if (origin) {
+              let targetHost = null;
+              try { targetHost = new URL(targetMatch[1]).hostname.toLowerCase(); } catch { /* ignore */ }
+              const loopback = targetHost === 'localhost' || targetHost === '127.0.0.1' || targetHost === '0.0.0.0' || targetHost === '::1' || targetHost === '[::1]';
+              // FW-09: a loopback target is an internal destination traced by http-trace;
+              // it must not be misclassified as an external API.
+              if (origin && !loopback) {
                 const extId = `external_api:${origin}`;
                 builder.addNode({ id: extId, name: origin, type: 'external_api', metadata: { origin } });
                 builder.addEdge({ source: proxyId, target: extId, label: 'forwards_to', provenance: 'EXTRACTED', detector: 'backend', file, line });

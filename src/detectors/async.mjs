@@ -393,6 +393,19 @@ export function detectAsync(files, graph, builder, options = {}) {
       importsByFile.set(file, imports);
       fileState.set(file, state);
 
+      // FW-05: resolve the async-resource kind of a local variable for any export form.
+      const exportKindFor = (name) => {
+        if (state.eventEmitterVars.has(name)) return { kind: 'event_emitter' };
+        if (state.bullQueueVars.has(name)) return { kind: 'bull_queue', queueName: state.bullQueueVars.get(name) };
+        if (state.socketIoVars.has(name)) return { kind: 'socket_io' };
+        if (state.redisVars.has(name)) return { kind: 'redis' };
+        if (state.kafkaProducers.has(name)) return { kind: 'kafka_producer' };
+        if (state.kafkaConsumers.has(name)) return { kind: 'kafka_consumer' };
+        if (state.amqpChannels.has(name)) return { kind: 'amqp_channel' };
+        if (state.eventEmitterClasses.has(name)) return { kind: 'event_emitter_class' };
+        return null;
+      };
+
       const recordImport = (localName, specifier, imported) => {
         const localFile = resolveLocalModule(file, specifier, allFiles);
         imports.set(localName, { pkg: specifier, imported, localFile });
@@ -571,11 +584,14 @@ export function detectAsync(files, graph, builder, options = {}) {
 
         // Track exports
         if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) {
-          const name = node.expression.text;
-          if (state.eventEmitterVars.has(name)) state.exports.set('default', { kind: 'event_emitter' });
-          else if (state.bullQueueVars.has(name)) state.exports.set('default', { kind: 'bull_queue', queueName: state.bullQueueVars.get(name) });
-          else if (state.socketIoVars.has(name)) state.exports.set('default', { kind: 'socket_io' });
-          else if (state.redisVars.has(name)) state.exports.set('default', { kind: 'redis' });
+          const exp = exportKindFor(node.expression.text);
+          if (exp) state.exports.set('default', exp);
+        } else if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
+          // FW-05: `export { emailQueue }` / `export { queue as emailQueue }` re-exports a member.
+          for (const el of node.exportClause.elements) {
+            const exp = exportKindFor((el.propertyName ?? el.name).text);
+            if (exp) state.exports.set(el.name.text, exp);
+          }
         } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
           const left = node.left;
           const right = node.right;
@@ -583,12 +599,23 @@ export function detectAsync(files, graph, builder, options = {}) {
             ts.isPropertyAccessExpression(left) &&
             ts.isIdentifier(left.expression) &&
             left.expression.text === 'module' &&
-            left.name.text === 'exports' &&
-            ts.isIdentifier(right)
+            left.name.text === 'exports'
           ) {
-            if (state.eventEmitterVars.has(right.text)) state.exports.set('default', { kind: 'event_emitter' });
-            else if (state.bullQueueVars.has(right.text)) state.exports.set('default', { kind: 'bull_queue', queueName: state.bullQueueVars.get(right.text) });
-            else if (state.redisVars.has(right.text)) state.exports.set('default', { kind: 'redis' });
+            if (ts.isIdentifier(right)) {
+              const exp = exportKindFor(right.text);
+              if (exp) state.exports.set('default', exp);
+            } else if (ts.isObjectLiteralExpression(right)) {
+              // FW-05: `module.exports = { emailQueue }` exports each known member by key.
+              for (const prop of right.properties) {
+                if (ts.isShorthandPropertyAssignment(prop)) {
+                  const exp = exportKindFor(prop.name.text);
+                  if (exp) state.exports.set(prop.name.text, exp);
+                } else if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && ts.isIdentifier(prop.initializer)) {
+                  const exp = exportKindFor(prop.initializer.text);
+                  if (exp) state.exports.set(prop.name.text, exp);
+                }
+              }
+            }
           }
         }
 
