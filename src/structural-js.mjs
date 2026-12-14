@@ -139,6 +139,7 @@ export function extractJsStructural(file, source, rootNode, _language) {
   const callSites = [];
   const jsxCalls = [];
   const topLevelDecls = Object.create(null); // localName -> { kind, line }
+  let cjsSurface = false; // file assigns module.exports / exports.* (a CJS export surface)
 
   const isTypeOnlyImport = (stmt) => /^\s*import\s+type\b/.test(stmt.text);
   const isTypeOnlyExport = (stmt) => /^\s*export\s+type\b/.test(stmt.text);
@@ -331,14 +332,17 @@ export function extractJsStructural(file, source, rootNode, _language) {
           const obj = left.childForFieldName('object')?.text;
           const prop = left.childForFieldName('property')?.text;
           if (obj === 'module' && prop === 'exports' && right) {
+            cjsSurface = true;
             if (right.type === 'call_expression' && right.childForFieldName('function')?.text === 'require') {
               const reqMod = unquote(right.childForFieldName('arguments')?.namedChild(0));
               if (reqMod) reexports.push({ source: reqMod, items: '*', line });
             } else if (right.type === 'identifier') {
               const ref = topLevelDecls[right.text];
               exportsMap.default = { localName: right.text, kind: ref?.kind ?? 'var', line: ref?.line ?? line };
-            } else if (right.type === 'function_expression' || right.type === 'arrow_function') {
-              exportsMap.default = { localName: 'default', kind: 'function', line: right.startPosition.row + 1 };
+            } else if (right.type === 'function_expression' || right.type === 'arrow_function' || right.type === 'generator_function') {
+              // The syntax extractor names this declaration by the assignment's
+              // last segment: `module.exports = function impl(){}` -> node `exports`.
+              exportsMap.default = { localName: 'exports', kind: 'function', line: right.startPosition.row + 1 };
             } else if (right.type === 'object') {
               for (let k = 0; k < right.namedChildCount; k++) {
                 const pair = right.namedChild(k);
@@ -346,28 +350,42 @@ export function extractJsStructural(file, source, rootNode, _language) {
                   const ref = topLevelDecls[pair.text];
                   exportsMap[pair.text] = { localName: pair.text, kind: ref?.kind ?? 'var', line: ref?.line ?? line };
                 } else if (pair.type === 'pair') {
-                  const keyName = pair.childForFieldName('key')?.text;
+                  const keyNode = pair.childForFieldName('key');
+                  const keyName = keyNode?.type === 'string' ? unquote(keyNode) : keyNode?.text;
                   const val = unwrapExpr(pair.childForFieldName('value'));
                   if (keyName && val?.type === 'identifier') {
                     const ref = topLevelDecls[val.text];
                     exportsMap[keyName] = { localName: val.text, kind: ref?.kind ?? 'var', line: ref?.line ?? line };
+                  } else if (keyName && (val?.type === 'function_expression' || val?.type === 'arrow_function' || val?.type === 'generator_function')) {
+                    // Inline function value: an exported function the syntax
+                    // extractor does not emit a declaration node for. Mark it so
+                    // the resolver can materialize the symbol at the pair's line.
+                    exportsMap[keyName] = {
+                      localName: keyName, kind: 'function',
+                      line: pair.startPosition.row + 1, endLine: val.endPosition.row + 1, inline: true,
+                    };
                   }
+                } else if (pair.type === 'method_definition') {
+                  const mName = pair.childForFieldName('name')?.text;
+                  if (mName) exportsMap[mName] = { localName: mName, kind: 'function', line: pair.startPosition.row + 1 };
                 }
               }
             }
           } else if (obj === 'exports' && prop && right) {
+            cjsSurface = true;
             if (right.type === 'identifier') {
               const ref = topLevelDecls[right.text];
               exportsMap[prop] = { localName: right.text, kind: ref?.kind ?? 'var', line: ref?.line ?? line };
-            } else if (right.type === 'function_expression' || right.type === 'arrow_function') {
+            } else if (right.type === 'function_expression' || right.type === 'arrow_function' || right.type === 'generator_function') {
               exportsMap[prop] = { localName: `exports.${prop}`, kind: 'function', line: right.startPosition.row + 1 };
             }
           } else if (obj === 'module.exports' && prop && right) {
             // `module.exports.foo = impl` / `module.exports.bar = function(){}`
+            cjsSurface = true;
             if (right.type === 'identifier') {
               const ref = topLevelDecls[right.text];
               exportsMap[prop] = { localName: right.text, kind: ref?.kind ?? 'var', line: ref?.line ?? line };
-            } else if (right.type === 'function_expression' || right.type === 'arrow_function') {
+            } else if (right.type === 'function_expression' || right.type === 'arrow_function' || right.type === 'generator_function') {
               exportsMap[prop] = { localName: `module.exports.${prop}`, kind: 'function', line: right.startPosition.row + 1 };
             }
           }
@@ -540,7 +558,7 @@ export function extractJsStructural(file, source, rootNode, _language) {
           ) {
             const modStr = unquote(valNode.childForFieldName('arguments')?.namedChild(0));
             if (modStr) {
-              targetScope.bindings.set(nameNode.text, { kind: 'namespace', source: modStr, imported: '*', initializedAt: initAt, writes: [] });
+              targetScope.bindings.set(nameNode.text, { kind: 'namespace', source: modStr, imported: '*', cjs: true, initializedAt: initAt, writes: [] });
               imports.push({ local: nameNode.text, imported: '*', source: modStr, line: vd.startPosition.row + 1, isTypeOnly: false, cjs: true });
             } else {
               targetScope.bindings.set(nameNode.text, null);
@@ -626,6 +644,18 @@ export function extractJsStructural(file, source, rootNode, _language) {
             source: b.source,
             imported: b.imported,
           });
+        } else if (b?.kind === 'namespace' && b.cjs) {
+          // `const lib = require('./lib'); lib()` calls the module's default
+          // export (module.exports itself). ESM namespaces are not callable.
+          callSites.push({
+            callerName: caller.name,
+            callerLine: caller.line,
+            callerClassName: caller.className,
+            callLine,
+            kind: 'import',
+            source: b.source,
+            imported: 'default',
+          });
         } else if (!b && !isBoundInScope(scope, callee.text) && topLevelDecls[callee.text]?.kind === 'function') {
           // Hoisted top-level function declaration not shadowed
           callSites.push({
@@ -671,6 +701,21 @@ export function extractJsStructural(file, source, rootNode, _language) {
               callLine,
               kind: 'newMethod',
               className: b.className,
+              memberName: prop,
+            });
+          } else if (b?.kind === 'import' && prop) {
+            // Member call on an imported binding: a default import of a CJS
+            // module (`import lib from './lib.cjs'; lib.foo()`) or a named
+            // import of a re-exported namespace (`import { ns } from './barrel';
+            // ns.foo()`). Resolution stays conservative about the target shape.
+            callSites.push({
+              callerName: caller.name,
+              callerLine: caller.line,
+              callerClassName: caller.className,
+              callLine,
+              kind: 'importMember',
+              source: b.source,
+              imported: b.imported,
               memberName: prop,
             });
           }
@@ -736,6 +781,7 @@ export function extractJsStructural(file, source, rootNode, _language) {
     classes,
     callSites,
     jsxCalls,
+    cjsSurface,
   };
 }
 
@@ -894,6 +940,29 @@ export function resolveStructuralJs(jsFiles, graph, appModel = null, configs = {
     edgeMap.set(key, prior ? mergeEdge(prior, edge) : edge);
   };
 
+  // The syntax extractor emits no declaration node for inline function values
+  // inside CJS export object literals (`module.exports = { foo: function(){} }`).
+  // Materialize those real declarations so the export surface can resolve.
+  {
+    const existingIds = new Set(graph.nodes.map((n) => n.id));
+    const existingLocs = new Set(graph.nodes.filter((n) => n.type === 'function' && n.file && n.name && n.line)
+      .map((n) => `${clean(n.file)}\0${n.line}\0${n.name}`));
+    for (const file of paths) {
+      const js = facts[file]?.js;
+      if (!js?.exports) continue;
+      for (const [name, exp] of Object.entries(js.exports)) {
+        if (!exp?.inline || exp.kind !== 'function' || !exp.line) continue;
+        if (existingLocs.has(`${file}\0${exp.line}\0${name}`)) continue;
+        let id = `function:${file}:${name}`;
+        for (let count = 2; existingIds.has(id); count++) id = `function:${file}:${name}#${count}`;
+        existingIds.add(id);
+        existingLocs.add(`${file}\0${exp.line}\0${name}`);
+        graph.nodes.push({ id, name, type: 'function', file, line: exp.line, endLine: exp.endLine ?? exp.line });
+        addEdge({ source: `file:${file}`, target: id, label: 'contains', provenance: 'EXTRACTED' });
+      }
+    }
+  }
+
   // Index existing declarations by (file, line, name) and (file, name)
   const nodesByLoc = new Map();
   const nodesByFileName = new Map();
@@ -1004,7 +1073,13 @@ export function resolveStructuralJs(jsFiles, graph, appModel = null, configs = {
     const direct = js.exports?.[exportedName];
     if (direct) {
       // Check if localName actually comes from an import in the same file (`import { x } from './other'; export { x };`)
-      const node = findDeclNode(cleanF, direct.localName, direct.line, null, direct.kind === 'class' ? 'class' : 'function');
+      // `exports.foo = function(){}` records localName `exports.foo` while the
+      // extracted declaration is named `foo`: fall back to the exported name.
+      const preferredKind = direct.kind === 'class' ? 'class' : 'function';
+      const node = findDeclNode(cleanF, direct.localName, direct.line, null, preferredKind)
+        ?? (direct.localName !== exportedName
+          ? findDeclNode(cleanF, exportedName, direct.line, null, preferredKind)
+          : null);
       if (node) return { file: cleanF, node, line: node.line, name: node.name };
       const reImp = (js.imports ?? []).find((im) => !im.isTypeOnly && im.local === direct.localName);
       if (reImp) {
@@ -1105,6 +1180,29 @@ export function resolveStructuralJs(jsFiles, graph, appModel = null, configs = {
           if (c.imported === '*') continue;
           const hit = resolveExportedSymbol(modTarget, c.imported);
           target = hit?.node ?? null;
+          if (!target) {
+            // AN-02-style fallback: a same-name declaration when the target
+            // file actually exports the symbol (never for non-exported names).
+            const targetExports = facts[modTarget]?.js?.exports ?? {};
+            if (targetExports[c.imported]) target = findDeclNode(modTarget, c.imported);
+          }
+        }
+      } else if (c.kind === 'importMember') {
+        const modTarget = resolveModule(file, c.source);
+        if (modTarget) {
+          if (c.imported === 'default') {
+            // A default import exposes members only when the target is a CJS
+            // module surface (module.exports / exports.*); an ESM default
+            // export's shape is unknown, so stay unresolved there.
+            if (facts[modTarget]?.js?.cjsSurface) {
+              target = resolveExportedSymbol(modTarget, c.memberName)?.node ?? null;
+            }
+          } else {
+            const hit = resolveExportedSymbol(modTarget, c.imported);
+            if (hit?.kind === 'namespace') {
+              target = resolveExportedSymbol(hit.file, c.memberName)?.node ?? null;
+            }
+          }
         }
       } else if (c.kind === 'thisMethod') {
         target = resolveClassMethod(file, c.className, c.memberName);

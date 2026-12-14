@@ -176,6 +176,8 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
       const parent = decl.parent;
       if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
       if (ts.isPropertyDeclaration(parent) && parent.initializer === decl && ts.isIdentifier(parent.name)) return parent.name.text;
+      if (ts.isPropertyAssignment(parent) && parent.initializer === decl &&
+        (ts.isIdentifier(parent.name) || ts.isStringLiteral(parent.name))) return parent.name.text;
       if (ts.isBinaryExpression(parent) && parent.right === decl && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
         const left = parent.left;
         if (ts.isPropertyAccessExpression(left)) return left.name.text;
@@ -196,7 +198,9 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     }
     if (!name) return null;
     const mappedDecl = (ts.isFunctionExpression(decl) || ts.isArrowFunction(decl)) &&
-      (ts.isVariableDeclaration(decl.parent) || ts.isPropertyDeclaration(decl.parent) || (ts.isBinaryExpression(decl.parent) && decl.parent.right === decl))
+      (ts.isVariableDeclaration(decl.parent) || ts.isPropertyDeclaration(decl.parent) ||
+        (ts.isPropertyAssignment(decl.parent) && decl.parent.initializer === decl) ||
+        (ts.isBinaryExpression(decl.parent) && decl.parent.right === decl))
       ? decl.parent : decl;
     const line = sf.getLineAndCharacterOfPosition(mappedDecl.getStart(sf)).line + 1;
     let candidates = graphDecls.get(`${fileName}\0${line}\0${name}`) ?? [];
@@ -365,6 +369,24 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
         const targetFile = localFileForSpecifier(sf.fileName, node.initializer.arguments[0].text);
         if (binding && targetFile) commonJsModuleByBinding.set(binding, targetFile);
       }
+      // Destructured require (`const { foo } = require('./lib')`) binds each
+      // element to the named export of the required module.
+      if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer &&
+        ts.isCallExpression(node.initializer) && ts.isIdentifier(node.initializer.expression) &&
+        node.initializer.expression.text === 'require' && node.initializer.arguments.length === 1 &&
+        ts.isStringLiteral(node.initializer.arguments[0])) {
+        const targetFile = localFileForSpecifier(sf.fileName, node.initializer.arguments[0].text);
+        if (targetFile) {
+          for (const element of node.name.elements) {
+            if (!ts.isBindingElement(element) || !ts.isIdentifier(element.name)) continue;
+            const binding = checker.getSymbolAtLocation(element.name);
+            const importedName = element.propertyName
+              ? (ts.isIdentifier(element.propertyName) || ts.isStringLiteral(element.propertyName) ? element.propertyName.text : null)
+              : element.name.text;
+            if (binding && importedName) commonJsExportByBinding.set(binding, { file: targetFile, name: importedName });
+          }
+        }
+      }
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
         ts.isPropertyAccessExpression(node.initializer) && ts.isCallExpression(node.initializer.expression) &&
         ts.isIdentifier(node.initializer.expression.expression) && node.initializer.expression.expression.text === 'require' &&
@@ -394,6 +416,32 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
           const owner = node.left.expression;
           const isExported = exportObject(owner, aliases);
           if (isExported) addExport(sf.fileName, node.left.name.text, target);
+        }
+        // Object-literal export surface: `module.exports = { foo: function(){},
+        // bar: () => {}, baz }` exports each member under its key.
+        if (ts.isObjectLiteralExpression(node.right) &&
+          (moduleExportsExpression(node.left) || exportObject(node.left, aliases))) {
+          for (const property of node.right.properties) {
+            if (ts.isPropertyAssignment(property)) {
+              const key = property.name;
+              const propName = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : null;
+              if (!propName) continue;
+              const init = property.initializer;
+              const memberTarget = (ts.isFunctionExpression(init) || ts.isArrowFunction(init))
+                ? nodeForDeclaration(init)
+                : ts.isIdentifier(init)
+                  ? nodeForDeclaration(checker.getSymbolAtLocation(init)?.valueDeclaration)
+                  : null;
+              addExport(sf.fileName, propName, memberTarget);
+            } else if (ts.isShorthandPropertyAssignment(property)) {
+              const symbol = checker.getSymbolAtLocation(property.name);
+              addExport(sf.fileName, property.name.text, nodeForDeclaration(symbol?.valueDeclaration));
+            } else if (ts.isMethodDeclaration(property)) {
+              const key = property.name;
+              const propName = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : null;
+              if (propName) addExport(sf.fileName, propName, nodeForDeclaration(property));
+            }
+          }
         }
       }
       ts.forEachChild(node, scan);

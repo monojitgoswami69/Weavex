@@ -57,6 +57,68 @@ function scanStringLiteral(text, start) {
   return n;
 }
 
+// Keywords after which a '/' begins a regex literal (an expression follows),
+// not division. Plain identifiers/numbers instead end an expression (division).
+const KEYWORDS_BEFORE_REGEX = new Set([
+  'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void',
+  'throw', 'case', 'do', 'else', 'yield', 'await',
+]);
+
+/**
+ * Decide whether the last significant token emitted to `out` can END an
+ * expression. If it can, a following '/' is division; otherwise it starts a
+ * regex literal. Comments/whitespace do not count as significant tokens.
+ * Heuristic per the JS lexer: identifiers/numbers/')'/']'/string/regex ends are
+ * expression ends; operators, '(', ',', '=', '{', '}', and keywords like
+ * `return` are not. Biasing ambiguous cases toward "regex" is safe: a regex is
+ * emitted verbatim (content preserved), whereas a misread comment would DROP
+ * code and could hide a real breaking change (H2).
+ */
+function prevEndsExpression(out) {
+  let j = out.length - 1;
+  while (j >= 0 && /\s/.test(out[j])) j--;
+  if (j < 0) return false; // start of input -> regex
+  const c = out[j];
+  if (c === ')' || c === ']') return true;
+  if (c === '"' || c === "'" || c === '`') return true; // string literal end
+  if (c === '/') return true; // a regex literal emitted verbatim ends in '/'
+  if (/[A-Za-z0-9_$]/.test(c)) {
+    let k = j;
+    while (k >= 0 && /[A-Za-z0-9_$]/.test(out[k])) k--;
+    const word = out.slice(k + 1, j + 1);
+    return !KEYWORDS_BEFORE_REGEX.has(word);
+  }
+  return false; // operators / punctuators that cannot end an expression -> regex
+}
+
+/**
+ * Scan a regex literal starting at `start` (the opening '/'). Returns the index
+ * just past its closing '/' and flags, or -1 if it is not a well-formed literal
+ * (e.g. a raw newline before the close). Character classes `[...]` are tracked
+ * so a '/' inside a class does not terminate the literal, and escapes are
+ * skipped so `\/` and `\]` are handled. This keeps `/[/*]/` and `/\/\//` from
+ * being mistaken for comments that swallow the rest of the file (H2).
+ */
+function scanRegexLiteral(text, start) {
+  const n = text.length;
+  let i = start + 1;
+  let inClass = false;
+  while (i < n) {
+    const c = text[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === '\n') return -1; // regex literals cannot span a raw newline
+    if (c === '[') { inClass = true; i++; continue; }
+    if (c === ']') { inClass = false; i++; continue; }
+    if (c === '/' && !inClass) {
+      i++;
+      while (i < n && /[A-Za-z]/.test(text[i])) i++; // flags
+      return i;
+    }
+    i++;
+  }
+  return -1; // unterminated
+}
+
 /**
  * Strip JS/TS comments WITHOUT touching string literals (GG-07): `//` inside quotes is part
  * of the string (e.g. a URL) and must survive normalization so real value changes are not
@@ -75,6 +137,20 @@ function stripJsComments(text) {
       while (i < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
       i = Math.min(n, i + 2);
       out += ' ';
+    } else if (ch === '/' && !prevEndsExpression(out)) {
+      // Regex literal (H2): scan the WHOLE literal as a unit so a '/' or '/*'
+      // inside it (e.g. /[/*]/ or /\/\//) cannot open a spurious comment that
+      // swallows the rest of the file and hides real breaking changes. Real
+      // comments are still caught by the two branches above, and strings below.
+      const end = scanRegexLiteral(text, i);
+      if (end > i) {
+        out += text.slice(i, end);
+        i = end;
+      } else {
+        // Unterminated/misjudged: preserve the '/' as division, never drop code.
+        out += ch;
+        i++;
+      }
     } else if (ch === '"' || ch === "'" || ch === '`') {
       const end = scanStringLiteral(text, i);
       out += text.slice(i, end);

@@ -1139,7 +1139,9 @@ export function extractPythonStructural(file, source, rootNode) {
       if (Object.keys(paramTypes).length) fnEntry.paramTypes = paramTypes;
       if (returnType) fnEntry.returnType = returnType;
       if (returnTypes.length) fnEntry.returnTypes = returnTypes;
-      if (className && scope[scope.length - 1] === className) fnEntry.className = className;
+      // Qualified enclosing class path: same-named classes in different scopes
+      // must not share a method table (curScope is the class's qualified name).
+      if (className && scope[scope.length - 1] === className) fnEntry.className = curScope;
       if (receiver) fnEntry.receiver = receiver;
       fnEntry.localBindings = new Map();
       fnEntry.reboundNames = new Set();
@@ -1391,8 +1393,9 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
   const moduleDirs = [...moduleDirSet].sort();
 
   const moduleFile = (base) => {
-    if (sources.has(`${base}.py`)) return `${base}.py`;
+    // A package's __init__.py wins over a same-named module beside it (CPython FileFinder order).
     if (sources.has(`${base}/__init__.py`)) return `${base}/__init__.py`;
+    if (sources.has(`${base}.py`)) return `${base}.py`;
     return null;
   };
   const namespaceDir = (base) => {
@@ -1470,7 +1473,7 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
   // Build declaration lookup tables across all Python files
   const moduleSymbols = new Map(); // file -> Map<name, nodeId> (top-level funcs & classes)
   const scopedSymbols = new Map(); // `${file}\0${scope}` -> Map<name, nodeId>
-  const classMethods = new Map(); // `${file}\0${className}` -> Map<methodName, nodeId>
+  const classMethods = new Map(); // `${file}\0${qualifiedClassName}` -> Map<methodName, nodeId>
   const classInfoByFile = new Map(); // file -> Map<clsName, clsMeta>
   const importsByFile = new Map(); // file -> Map<localName, { targetFile, symbol, scope }>
   const ambiguousFiles = new Map();
@@ -1493,7 +1496,7 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
       for (const m of cls.methods ?? []) {
         if (!mMap.has(m.name)) mMap.set(m.name, m.id);
       }
-      classMethods.set(`${file}\0${cls.name}`, mMap);
+      classMethods.set(`${file}\0${cls.scope ? `${cls.scope}.${cls.name}` : cls.name}`, mMap);
     }
 
     for (const fn of py.functions ?? []) {
@@ -1662,7 +1665,9 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
   };
 
   // Resolve a symbol or class through local defs + module imports + package __init__.py re-exports
-  const resolveSymbolRef = (file, parts, scopeStr = '', visited = new Set()) => {
+  // allowImports=false keeps local declaration lookup but skips import bindings
+  // (a parameter of the calling function shadows any import of the same name).
+  const resolveSymbolRef = (file, parts, scopeStr = '', visited = new Set(), allowImports = true) => {
     if (!parts?.length || visited.size > 16) return null;
     const visitKey = `${file}\0${scopeStr}\0${parts.join('.')}`;
     if (visited.has(visitKey)) return null;
@@ -1673,14 +1678,15 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
       // 1. Check enclosing function/class scopes in current file
       const scopeParts = scopeStr ? scopeStr.split('.') : [];
       for (let i = scopeParts.length; i >= 0; i--) {
-        const sKey = `${file}\0${scopeParts.slice(0, i).join('.')}`;
+        const prefix = scopeParts.slice(0, i).join('.');
+        const sKey = `${file}\0${prefix}`;
         const hit = scopedSymbols.get(sKey)?.get(head);
-        if (hit) return { nodeId: hit, file, kind: hit.startsWith('class:') ? 'class' : 'function', name: head, provenance: 'INFERRED' };
+        if (hit) return { nodeId: hit, file, kind: hit.startsWith('class:') ? 'class' : 'function', name: prefix ? `${prefix}.${head}` : head, provenance: 'INFERRED' };
       }
     }
 
     // 2. Check active imports (direct or module-qualified)
-    const imp = importBindingFor(file, scopeStr, head);
+    const imp = allowImports ? importBindingFor(file, scopeStr, head) : null;
     if (imp?.targetFile) {
       if (imp.symbol === '*') {
         if (parts.length === 1) {
@@ -1708,8 +1714,14 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
 
     // 3. Same-file Class.method direct call fallback
     if (parts.length === 2) {
-      const mId = classMethods.get(`${file}\0${parts[0]}`)?.get(parts[1]);
-      if (mId) return { nodeId: mId, file, kind: 'function', name: parts[1], provenance: 'INFERRED' };
+      // Walk the scope chain so a nested class reference binds to the class
+      // visible at the call site, never a same-named class in another scope.
+      const scopeParts = scopeStr ? scopeStr.split('.') : [];
+      for (let i = scopeParts.length; i >= 0; i--) {
+        const qName = [...scopeParts.slice(0, i), parts[0]].join('.');
+        const mId = classMethods.get(`${file}\0${qName}`)?.get(parts[1]);
+        if (mId) return { nodeId: mId, file, kind: 'function', name: parts[1], provenance: 'INFERRED' };
+      }
     }
 
     return null;
@@ -1759,6 +1771,7 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
       if (!callee?.length) continue;
       const callerFn = fnMetaById.get(c.from);
       const rebound = new Set(callerFn?.reboundNames ?? []);
+      const paramNames = new Set((callerFn?.params ?? []).map((p) => p.replace(/^\*+/, '')));
       const scopeStr = c.scope ?? '';
 
       let targetId = null;
@@ -1767,7 +1780,7 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
       if (callee.length === 1) {
         const name = callee[0];
         if (!rebound.has(name)) {
-          const hit = resolveSymbolRef(file, [name], scopeStr);
+          const hit = resolveSymbolRef(file, [name], scopeStr, new Set(), !paramNames.has(name));
           if (hit?.nodeId) {
             targetId = hit.nodeId;
             provenance = hit.provenance ?? 'INFERRED';
@@ -1779,7 +1792,7 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
         provenance = 'INFERRED';
       } else {
         // Try explicit import / module-qualified / Class.method first
-        const headRebound = rebound.has(callee[0]);
+        const headRebound = rebound.has(callee[0]) || paramNames.has(callee[0]);
         if (!headRebound) {
           const hit = resolveSymbolRef(file, callee, scopeStr);
           if (hit?.nodeId) {

@@ -567,7 +567,9 @@ for p in paths:
             if decs: cls_entry['decorators'] = decs
             file_classes.append(cls_entry)
             cls_methods = []
-            class_names.append(name); parent_kind_stack.append('class'); class_meta_stack.append((cls_entry, cls_methods))
+            # Key methods by the qualified class path: two same-named classes in
+            # different scopes must not merge their method tables.
+            class_names.append('.'.join(scope + [name])); parent_kind_stack.append('class'); class_meta_stack.append((cls_entry, cls_methods))
             table = child_table(node)
             scope.append(name)
             if table: table_stack.append(table); scope_tables['.'.join(scope)] = table
@@ -601,8 +603,9 @@ def in_scope(source, target):
     return owner == same or owner in kin
 
 def module_file(base):
-    # A module beside a package of the same name wins, as in Python's FileFinder.
-    for candidate in (base + '.py', base + '/__init__.py'):
+    # A package's __init__.py wins over a same-named module beside it, as in
+    # CPython's FileFinder (directories are searched before file loaders).
+    for candidate in (base + '/__init__.py', base + '.py'):
         if candidate in sources: return candidate
     return None
 
@@ -661,20 +664,30 @@ def unresolved_import(p, node, name, status, candidates):
 for p in paths:
     data = by_file[p]
     if not data or not isinstance(data, dict): continue
-    tree = data['tree']; imports = {}; file_imports = []
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Import):
-            for a in n.names:
+    tree = data['tree']; bindings = []; file_imports = []
+    # Walk with a lexical scope stack: an import binds in the scope where the
+    # statement appears, so a function-scoped import must never overwrite the
+    # module-level binding of the same name (mirrors structural importBindingFor).
+    def visit_imports(node, scope_parts):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            scope_parts.append(node.name)
+            for child in ast.iter_child_nodes(node): visit_imports(child, scope_parts)
+            scope_parts.pop()
+            return
+        if isinstance(node, ast.Import):
+            scope_str = '.'.join(scope_parts)
+            for a in node.names:
                 target, status, candidates = resolve_statement(p, a.name, 0)
-                imp_entry = {'kind': 'import', 'module': a.name, 'level': 0, 'names': [{'name': a.name, **({'asname': a.asname} if a.asname else {})}], 'line': n.lineno}
+                imp_entry = {'kind': 'import', 'module': a.name, 'level': 0, 'names': [{'name': a.name, **({'asname': a.asname} if a.asname else {})}], 'line': node.lineno}
                 if target:
                     if target != p: edges.append({'source': file_ids[p], 'target': file_ids[target], 'label': 'imports', 'provenance': 'RESOLVED'})
-                    imports[a.asname or a.name.split('.')[0]] = (target, '*')
+                    bindings.append({'scope': scope_str, 'local': a.asname or a.name.split('.')[0], 'target': target, 'symbol': '*'})
                     imp_entry['resolvedFile'] = target
-                else: unresolved_import(p, n, a.name, status, candidates)
+                else: unresolved_import(p, node, a.name, status, candidates)
                 file_imports.append(imp_entry)
-        elif isinstance(n, ast.ImportFrom):
-            target, status, candidates = resolve_statement(p, n.module or '', n.level)
+        elif isinstance(node, ast.ImportFrom):
+            scope_str = '.'.join(scope_parts)
+            target, status, candidates = resolve_statement(p, node.module or '', node.level)
             names_list = []
             resolved_members = []
             package_dir = None
@@ -683,7 +696,7 @@ for p in paths:
                 package_dir, target = target, None
             if target or package_dir:
                 imported_modules = []
-                for a in n.names:
+                for a in node.names:
                     name_obj = {'name': a.name}
                     if a.asname: name_obj['asname'] = a.asname
                     member = None
@@ -693,10 +706,11 @@ for p in paths:
                         if member and not in_scope(p, member): member = None
                     if member:
                         imported_modules.append(member)
-                        imports[a.asname or a.name] = (member, '*')
+                        bindings.append({'scope': scope_str, 'local': a.asname or a.name, 'target': member, 'symbol': '*'})
                         name_obj['resolvedFile'] = member
                         resolved_members.append(member)
-                    elif target and a.name != '*': imports[a.asname or a.name] = (target, a.name)
+                    elif target and a.name != '*':
+                        bindings.append({'scope': scope_str, 'local': a.asname or a.name, 'target': target, 'symbol': a.name})
                     names_list.append(name_obj)
                 for imported_target in dict.fromkeys(imported_modules or [target]):
                     # A from-package import links the child module; its initializer is
@@ -704,23 +718,47 @@ for p in paths:
                     if imported_target and imported_target != p:
                         edges.append({'source': file_ids[p], 'target': file_ids[imported_target], 'label': 'imports', 'provenance': 'RESOLVED'})
                 if package_dir and not resolved_members:
-                    unresolved_import(p, n, '.' * n.level + (n.module or ''), 'namespace-package', [])
+                    unresolved_import(p, node, '.' * node.level + (node.module or ''), 'namespace-package', [])
             else:
-                unresolved_import(p, n, '.' * n.level + (n.module or ''), status, candidates)
-                for a in n.names:
+                unresolved_import(p, node, '.' * node.level + (node.module or ''), status, candidates)
+                for a in node.names:
                     name_obj = {'name': a.name}
                     if a.asname: name_obj['asname'] = a.asname
                     names_list.append(name_obj)
-            imp_entry = {'kind': 'from', 'module': n.module or '', 'level': n.level, 'names': names_list, 'line': n.lineno}
+            imp_entry = {'kind': 'from', 'module': node.module or '', 'level': node.level, 'names': names_list, 'line': node.lineno}
             if len(resolved_members) == 1 and len(names_list) == 1:
                 imp_entry['resolvedFile'] = resolved_members[0]
             elif target:
                 imp_entry['resolvedFile'] = target
             file_imports.append(imp_entry)
+        else:
+            for child in ast.iter_child_nodes(node): visit_imports(child, scope_parts)
+    visit_imports(tree, [])
     if file_imports:
         file_imports.sort(key=lambda x: x['line'])
         meta.setdefault(p, {})['imports'] = file_imports
-    imports_by_file[p] = imports
+    imports_by_file[p] = bindings
+
+def import_binding_in_scope(p, scope_str, name):
+    # The last import of this name executed in exactly this scope wins.
+    hit = None
+    for b in imports_by_file.get(p) or []:
+        if b['scope'] == scope_str and b['local'] == name: hit = b
+    return hit
+
+def import_binding_for(p, scope_str, name):
+    # Nearest enclosing scope first, module scope last.
+    parts = scope_str.split('.') if scope_str else []
+    for i in range(len(parts), -1, -1):
+        hit = import_binding_in_scope(p, '.'.join(parts[:i]), name)
+        if hit is not None: return hit
+    return None
+
+def imported_symbol_target(imp, member=None):
+    target_data = by_file.get(imp['target'])
+    if not isinstance(target_data, dict): return None
+    found = target_data.get('symbols', {}).get(member if member is not None else imp['symbol'], [])
+    return found[0] if len(found) == 1 else None
 
 # Record calls, route declarations, and simple lexical/module links.
 for p in paths:
@@ -927,7 +965,7 @@ for p in paths:
     def walk(n, in_urlpatterns=False):
         if isinstance(n, ast.ClassDef):
             table = next((child for child in table_stack[-1].get_children() if child.get_name() == n.name and child.get_lineno() == n.lineno), None)
-            class_stack.append(n.name); scope.append(n.name); owner_stack.append(data['declarationIds'].get(id(n), f'class:{p}:'+'.'.join(scope)))
+            scope.append(n.name); class_stack.append('.'.join(scope)); owner_stack.append(data['declarationIds'].get(id(n), f'class:{p}:'+'.'.join(scope)))
             for dec in n.decorator_list: scan_meta_expr(dec, owner_stack[-1])
             if table: table_stack.append(table)
             for ch in n.body: walk(ch)
@@ -1036,19 +1074,27 @@ for c in calls:
         elif not symbol or symbol.get('global'):
             found = symbols.get(name, [])
             if not found:
-                imp = imports_by_file.get(p, {}).get(name)
+                # A global name binds at module scope; a function-scoped import of
+                # the same name is local to that function and must not leak here.
+                imp = import_binding_for(p, c.get('scope', ''), name)
                 if imp:
-                    target_data=by_file.get(imp[0]); found=(target_data.get('symbols',{}).get(imp[1],[]) if isinstance(target_data,dict) else [])
-                    if len(found)==1: target=found[0]; provenance='RESOLVED'
+                    resolved = imported_symbol_target(imp)
+                    if resolved: target=resolved; provenance='RESOLVED'
         if not target and len(found) == 1: target = found[0]
     elif len(callee) == 2:
         if callee[0] in ('self','cls') and c.get('class'):
             found=data['methods'].get(c['class'],{}).get(callee[1],[])
             if len(found)==1: target=found[0]
-        imp=imports_by_file.get(p,{}).get(callee[0])
-        if not target and imp and imp[1]=='*':
-            target_data=by_file.get(imp[0]); found=(target_data.get('symbols',{}).get(callee[1],[]) if isinstance(target_data,dict) else [])
-            if len(found)==1: target=found[0]; provenance='RESOLVED'
+        sym = c.get('symbol') or {}
+        if sym.get('parameter'):
+            imp = None
+        elif sym.get('local'):
+            imp = import_binding_in_scope(p, c.get('scope', ''), callee[0])
+        else:
+            imp = import_binding_for(p, c.get('scope', ''), callee[0])
+        if not target and imp and imp['symbol'] == '*':
+            resolved = imported_symbol_target(imp, callee[1])
+            if resolved: target=resolved; provenance='RESOLVED'
         if not target and callee[0] in symbols:
             classes=[x for x in symbols[callee[0]] if x.startswith('class:')]
             if len(classes)==1:

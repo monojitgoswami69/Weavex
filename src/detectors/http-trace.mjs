@@ -2297,18 +2297,34 @@ export function detectHttpTraces(files, graph, builder) {
     }
     for (const mc of meta.memberCalls ?? []) {
       const op = String(mc.chain?.at(-1) ?? '').toLowerCase();
-      if (!['get', 'post', 'put', 'patch', 'delete', 'head', 'options'].includes(op)) continue;
+      // `requests.request(method, url)` / `session.request(method, url)` take
+      // the HTTP method as the FIRST argument and the url as the SECOND.
+      const genericRequest = op === 'request';
+      if (!genericRequest && !['get', 'post', 'put', 'patch', 'delete', 'head', 'options'].includes(op)) continue;
       const recv = String(mc.chain?.[0] ?? '').toLowerCase();
       const clientBase = baseUrlByVar.get(recv);
       if (!['requests', 'httpx', 'client', 'session', 'http'].includes(recv) && !recv.includes('client') && !clientBase) continue;
-      let rawUrl = typeof mc.args?.[0] === 'string'
-        ? mc.args[0]
-        : (typeof mc.kwargs?.url === 'string' ? mc.kwargs.url : null);
+      let method = op.toUpperCase();
+      let rawUrl;
+      if (genericRequest) {
+        const methodArg = typeof mc.args?.[0] === 'string'
+          ? mc.args[0]
+          : (typeof mc.kwargs?.method === 'string' ? mc.kwargs.method : null);
+        if (!methodArg || !['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(methodArg.toUpperCase())) continue;
+        method = methodArg.toUpperCase();
+        rawUrl = typeof mc.args?.[1] === 'string'
+          ? mc.args[1]
+          : (typeof mc.kwargs?.url === 'string' ? mc.kwargs.url : null);
+      } else {
+        rawUrl = typeof mc.args?.[0] === 'string'
+          ? mc.args[0]
+          : (typeof mc.kwargs?.url === 'string' ? mc.kwargs.url : null);
+      }
       if (!rawUrl) continue;
       if (clientBase) rawUrl = joinBaseAndUrl(clientBase, rawUrl);
       if (!(/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith('/'))) continue;
       seenPyCalls.add(`${file}:${mc.line}`);
-      emitRequest(file, mc.line, op.toUpperCase(), rawUrl.replace(/\{[^}]+\}/g, '${}'), 'python-http', false);
+      emitRequest(file, mc.line, method, rawUrl.replace(/\{[^}]+\}/g, '${}'), 'python-http', false);
     }
   }
   for (const [file, source] of Object.entries(input)) {
@@ -2316,6 +2332,15 @@ export function detectHttpTraces(files, graph, builder) {
     if (!/\b(requests|httpx)\b/.test(source)) continue;
     for (const m of source.matchAll(/\b(?:requests|httpx)\.(get|post|put|patch|delete|head|options)\s*\(\s*f?['"]([^'"]+)['"]/g)) {
       const method = m[1].toUpperCase();
+      const rawUrl = m[2].replace(/\{[^}]+\}/g, '${}');
+      const line = source.slice(0, m.index).split('\n').length;
+      if (seenPyCalls.has(`${file}:${line}`)) continue;
+      emitRequest(file, line, method, rawUrl, 'python-http', false);
+    }
+    // Generic client API fallback: requests.request('GET', '/users').
+    for (const m of source.matchAll(/\b(?:requests|httpx)\.request\s*\(\s*f?['"]([A-Za-z]+)['"]\s*,\s*f?['"]([^'"]+)['"]/g)) {
+      const method = m[1].toUpperCase();
+      if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(method)) continue;
       const rawUrl = m[2].replace(/\{[^}]+\}/g, '${}');
       const line = source.slice(0, m.index).split('\n').length;
       if (seenPyCalls.has(`${file}:${line}`)) continue;
