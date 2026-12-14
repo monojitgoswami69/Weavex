@@ -54,6 +54,43 @@ const ASCII_SYMBOLS = {
   check: '+',
 };
 
+// CW-13: width-aware wrapping. ANSI SGR sequences are zero-width; continuation
+// lines re-apply the active codes and align to the original leading indent.
+const SGR_RE = /\x1b\[[0-9;]*m/g;
+const visibleLength = (s) => s.replace(SGR_RE, '').length;
+
+export function wrapToWidth(line, width) {
+  if (!Number.isInteger(width) || width <= 0 || visibleLength(line) <= width) return [line];
+  const indent = (line.match(/^\s*/) || [''])[0];
+  const result = [];
+  let cur = '';
+  let curLen = 0;
+  let active = [];
+  const flush = () => {
+    result.push(active.length ? `${cur}\x1b[0m` : cur);
+    cur = indent + active.join('');
+    curLen = indent.length;
+  };
+  let i = 0;
+  while (i < line.length) {
+    const m = /^\x1b\[[0-9;]*m/.exec(line.slice(i));
+    if (m) {
+      const code = m[0];
+      cur += code;
+      if (code === '\x1b[0m') active = [];
+      else active.push(code);
+      i += code.length;
+      continue;
+    }
+    if (curLen >= width) flush();
+    cur += line[i];
+    curLen += 1;
+    i += 1;
+  }
+  if (curLen > 0) result.push(active.length ? `${cur}\x1b[0m` : cur);
+  return result;
+}
+
 export function supportsUnicode({ env = process.env, platform = process.platform } = {}) {
   if (env?.TERM === 'dumb' || env?.WEAVEX_PLAIN) return false;
   const locale = env?.LC_ALL || env?.LC_CTYPE || env?.LANG || '';
@@ -80,6 +117,7 @@ export function createFormatter({ stream = process.stdout, env = process.env, co
   };
   const sym = useUnicode ? UNICODE_SYMBOLS : ASCII_SYMBOLS;
   const writeOut = typeof write === 'function' ? write : (chunk) => stream.write(chunk);
+  const wrapWidth = Number.isInteger(stream?.columns) && stream.columns > 0 ? stream.columns : 0;
 
   let started = false;
   let pendingBlank = false;
@@ -125,7 +163,8 @@ export function createFormatter({ stream = process.stdout, env = process.env, co
       }
     }
 
-    writeOut(`${out.join('\n')}\n`);
+    const rendered = wrapWidth ? out.flatMap((line) => wrapToWidth(line, wrapWidth)) : out;
+    writeOut(`${rendered.join('\n')}\n`);
   }
 
   function blank() {
