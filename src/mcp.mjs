@@ -12,6 +12,8 @@ import { headRevision, sync } from './sync.mjs';
 import { fingerprintTree, readEligibleWorktreeFiles } from './intake.mjs';
 import { selectAffectedTests } from './test-selector.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
+import { loadMemoryConfig, taskContext, recordMemory, recordHandover } from './memory.mjs';
+import { clientFromEnv, loadMemoryEnv } from './geniffy.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
 const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', '2025-06-18']);
@@ -26,10 +28,11 @@ const SERVER_VERSION = (() => {
     return '1.0.0';
   }
 })();
-const SERVER_INSTRUCTIONS = 'Weavex exposes read-only local code-graph tools; results are compact JSON. '
+const SERVER_INSTRUCTIONS = 'Weavex exposes local code-graph tools (read-only) plus optional Geniffy engineering-memory tools; results are compact JSON. '
   + 'Call get_weavex_status first; if uninitialized call initialize_weavex then analyze_repository, and if stale call analyze_repository to refresh. '
   + 'Large collections are capped: read each collection\'s total/truncated flags and use limit/offset to page. '
-  + 'search_symbols tokenizes natural-language queries and ranks exact name matches first.';
+  + 'search_symbols tokenizes natural-language queries and ranks exact name matches first. '
+  + 'Memory tools (get_task_context, get_session_briefing, record_engineering_memory, record_session_handover) use Geniffy only when memory is enabled and GENIFFY_API_KEY is set; otherwise they report unavailable and all local graph tools still work. record_* write to your Geniffy project space.';
 const NODE_TYPE_SET = new Set(Object.keys(NODE_TYPES));
 const SEARCH_STOPWORDS = new Set([
   'where', 'is', 'are', 'was', 'were', 'be', 'the', 'a', 'an', 'what', 'which', 'how', 'does', 'do', 'did',
@@ -260,6 +263,63 @@ export const MCP_TOOLS = [
         routeOrSymbol: { type: 'string' },
       },
       required: ['routeOrSymbol'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_task_context',
+    description: 'Retrieve concise, source-backed task context for a coding task: Geniffy semantic recall (briefing + search, including prior failed attempts) resolved against the CURRENT local graph, validated for currency (current/stale/missing), expanded with key relationships, ranked/deduped and bounded. Falls back to local graph evidence with semantic.available=false when Geniffy is unconfigured/unavailable. Never fabricates structure.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: 'The coding task or question in natural language.' },
+        limit: { type: 'integer', minimum: 1, maximum: 25 },
+        budget_chars: { type: 'integer', minimum: 500, maximum: 40000, description: 'Approximate character budget for the response; truncation is flagged.' },
+      },
+      required: ['task'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_session_briefing',
+    description: 'Get a Geniffy session briefing for the project: goal/focus, open items, decisions, next steps, and prior failed attempts (what was tried, why it failed, what worked instead). Fast, no model call. Returns available=false when memory is unconfigured/unavailable.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cue: { type: 'string', description: 'The current task/message to focus the briefing (recommended; empty yields a general briefing).' },
+        budget_chars: { type: 'integer', minimum: 500, maximum: 40000 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'record_engineering_memory',
+    description: 'Record an engineering memory to the project Geniffy space: a decision, a failed approach (with why it failed), a verified fix (with evidence), or a risk. Deduplicated by content. Requires memory enabled + GENIFFY_API_KEY; otherwise returns ok=false without affecting local tools.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['decision', 'failed_approach', 'fix', 'risk'] },
+        text: { type: 'string', description: 'The memory content. For failed_approach include why it failed; for fix include evidence.' },
+        refs: { type: 'string', description: 'Comma-separated Weavex entity ids this memory concerns (e.g. function:src/api.mjs:listUsers).' },
+        verified: { type: 'boolean', description: 'True only if proven (tested/observed), not a guess.' },
+        session: { type: 'string' },
+      },
+      required: ['kind', 'text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'record_session_handover',
+    description: 'Save a session handover (done / next / blocked) to the project Geniffy space so a fresh session or different agent can resume. Lists are pipe-separated. Requires memory enabled + GENIFFY_API_KEY.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        done: { type: 'string', description: 'Pipe-separated completed items.' },
+        next: { type: 'string', description: 'Pipe-separated next steps.' },
+        blocked: { type: 'string', description: 'Pipe-separated blockers.' },
+        session: { type: 'string' },
+        note: { type: 'string' },
+      },
       additionalProperties: false,
     },
   },
@@ -913,6 +973,53 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
       return sanitizeValue({ count: traces.length, traces });
     }
 
+    if (name === 'get_task_context') {
+      const { graph, err } = requireGraph('WORKTREE');
+      if (err) return err;
+      const config = loadMemoryConfig(store);
+      const client = clientFromEnv(config);
+      const result = await taskContext({ root: absRoot, store, graph, client, task: String(args.task), limit: args.limit ?? 8, budgetChars: args.budget_chars ?? 6000 });
+      return sanitizeValue(result);
+    }
+
+    if (name === 'get_session_briefing') {
+      const config = loadMemoryConfig(store);
+      const client = clientFromEnv(config);
+      if (!client) {
+        return sanitizeValue({ available: false, source: 'local', message: config.enabled ? 'Geniffy unavailable or GENIFFY_API_KEY missing.' : 'Memory not enabled; enable with "weavex memory setup --yes".', briefing: null, attempts: [] });
+      }
+      try {
+        const res = await client.briefing({ project: config.project, cue: String(args.cue ?? '').slice(0, 4000), budget_chars: args.budget_chars ?? 6000, tool: 'weavex' });
+        return sanitizeValue({ available: true, source: 'geniffy', briefing: res?.briefing ?? null, now: res?.now ?? null, due: res?.due ?? null, attempts: (res?.attempts ?? []).slice(0, 8), lessons: (res?.lessons ?? []).slice(0, 8), memories: (res?.memories ?? []).slice(0, 8) });
+      } catch (err) {
+        return sanitizeValue({ available: false, source: 'geniffy', error: err.message, code: err.code ?? null, requestId: err.requestId ?? null, briefing: null, attempts: [] });
+      }
+    }
+
+    if (name === 'record_engineering_memory') {
+      const config = loadMemoryConfig(store);
+      const client = clientFromEnv(config);
+      const refs = String(args.refs ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+      try {
+        const result = await recordMemory({ root: absRoot, store, client, kind: args.kind, text: String(args.text), refs, verified: Boolean(args.verified), session: args.session ?? null });
+        return sanitizeValue(result);
+      } catch (err) {
+        return sanitizeValue({ ok: false, error: err.message, code: err.code ?? null, requestId: err.requestId ?? null });
+      }
+    }
+
+    if (name === 'record_session_handover') {
+      const config = loadMemoryConfig(store);
+      const client = clientFromEnv(config);
+      const splitList = (v) => String(v ?? '').split('|').map((s) => s.trim()).filter(Boolean);
+      try {
+        const result = await recordHandover({ root: absRoot, store, client, done: splitList(args.done), next: splitList(args.next), blocked: splitList(args.blocked), session: args.session ?? null, note: args.note ?? '' });
+        return sanitizeValue(result);
+      } catch (err) {
+        return sanitizeValue({ ok: false, error: err.message, code: err.code ?? null, requestId: err.requestId ?? null });
+      }
+    }
+
     return { error: `Unhandled tool "${name}"` };
   } finally {
     store.close();
@@ -925,6 +1032,7 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
  */
 export async function startMcpServer(root = process.cwd()) {
   const absRoot = resolve(root);
+  loadMemoryEnv(absRoot);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const send = (obj) => {
     process.stdout.write(`${JSON.stringify(obj)}\n`);

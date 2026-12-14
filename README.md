@@ -6,6 +6,8 @@ Website: [weavex.mgbuilds.in](https://weavex.mgbuilds.in/) · [GitHub](https://g
 
 It indexes JavaScript, TypeScript, JSX, TSX, Python, Prisma, Drizzle, SQL, MongoDB, Qdrant, Redis, Docker, Compose, Kubernetes, GitHub Actions, Terraform, manifests, and project documentation inside a local Git repository using Tree-sitter WASM and optional compiler-backed semantic analysis. Indexing needs no background AI enrichment, no API keys, and no external model servers.
 
+An **optional Geniffy engineering-memory layer** (Studio1 Buildathon PS-05 "Shared Memory for Coding Agents") lets multiple coding agents and sessions **save → return → retrieve → continue** work on the same project. It is opt-in and off by default; the local graph, Explorer, impact analysis, and Git Guard stay fully offline. See [Shared Engineering Memory](#shared-engineering-memory-geniffy--studio1-buildathon-ps-05).
+
 ## Requirements & Platforms
 
 - **Node.js**: `>= 22.13.0` (uses built-in `node:sqlite`)
@@ -81,6 +83,7 @@ weavex mcp list [directory] [--json]
 weavex mcp install [directory] [--agent <name>] [--scope global|project] [--skills yes|no] [--dry-run] [--yes] [--json]
 weavex mcp remove [directory] [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--json]
 weavex mcp skills [list|install|remove|print] [directory] [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--generic] [--json]
+weavex memory <setup|status|sync|search|briefing|record|handover|forget> [directory] [--space <name>] [--yes] [--json]   # opt-in Geniffy memory (see below)
 ```
 
 Analysis modes (`--analysis` or `WEAVEX_ANALYSIS_MODE`):
@@ -143,6 +146,7 @@ weavex guard uninstall             # Restore preserved original hook and remove 
 - **Interactive Guard Demo**: run `npm run demo:guard` to walk offline through baseline -> breaking `username` removal -> Live Change Radar & deterministic explanation -> rejected breaking commit -> staged consumer/test repair -> clean commit -> Time Machine history.
 - **Offline Architecture Walkthrough**: run `npm run demo` to launch a live sample storefront + Express API and toggle `loadOrders` filter changes live in the Explorer.
 - **Local Stdio MCP Server** (`weavex mcp [directory]`): runs over clean newline-delimited JSON-RPC 2.0 on stdout (diagnostics on stderr) and works even in a fresh, uninitialized repository with **zero automatic indexing or LLM calls on connect**. It exposes repository-scoped lifecycle tools (`get_weavex_status`, `initialize_weavex`, `analyze_repository`) plus 11 read-only architectural query tools (`search_symbols`, `get_node`, `get_dependencies`, `get_dependents`, `get_blast_radius`, `get_worktree_changes`, `get_breaking_changes`, `get_affected_tests`, `compare_revisions`, `get_service_map`, `trace_request`). Never edits source code or executes arbitrary shell commands.
+- **Optional Geniffy memory workflow tools** (when `weavex memory setup` is configured): `get_task_context`, `get_session_briefing` (read), and `record_engineering_memory`, `record_session_handover` (write). Without a key/config they degrade gracefully and every local graph tool keeps working. See [Shared Engineering Memory](#shared-engineering-memory-geniffy--studio1-buildathon-ps-05).
 
 ## Coding Agent Integrations & Skills
 
@@ -221,6 +225,81 @@ enabled = true
 }
 ```
 
+## Shared Engineering Memory (Geniffy · Studio1 Buildathon PS-05)
+
+Weavex optionally syncs an evidence-based summary of your code graph to **[Geniffy](https://geniffy.com)** (a hosted memory layer for coding agents) so multiple agents/sessions can **save → return → retrieve → continue** work on the same project. This is the Studio1 Buildathon **PS-05 "Shared Memory for Coding Agents" (Path 2)** integration. It is **opt-in and off by default**: the local graph, Explorer, impact analysis, and Git Guard all work fully offline with no Geniffy account.
+
+**Division of responsibility.** Weavex stays the deterministic source of truth (local SQLite graph + Git history). Geniffy manages semantic indexing/recall — Weavex does **not** build its own embeddings or vector store. Weavex uploads concise, grounded *representations* (overview, services, routes, important symbols, resources, tests) plus engineering memories (decisions, failed approaches, verified fixes, risks, handovers), then resolves Geniffy's recall back against the current graph, flagging stale/missing references.
+
+### Where Geniffy is used (file map)
+
+| Concern | File |
+|---|---|
+| REST client (auth, space, retries, errors; dependency-free `fetch`) | [src/geniffy.mjs](src/geniffy.mjs) |
+| Evidence-based graph → memory representations | [src/memory-representations.mjs](src/memory-representations.mjs) |
+| Opt-in config, incremental sync, recall + validation, record/handover/forget | [src/memory.mjs](src/memory.mjs) |
+| `weavex memory` CLI | [src/memory-cli.mjs](src/memory-cli.mjs) |
+| MCP workflow tools | [src/mcp.mjs](src/mcp.mjs) |
+| Measured 4-arm benchmark | [benchmarks/scripts/benchmark-memory.mjs](benchmarks/scripts/benchmark-memory.mjs) |
+| Cross-session demo | [scripts/demo-memory.mjs](scripts/demo-memory.mjs) |
+
+### Setup (Path 2: one shared project space, a scoped key per teammate)
+
+1. Create a key at <https://geniffy.com/app/keys> (starts `gnf_live_`). For a team, create one shared space and a key scoped to it per teammate, and pass the same `--space` to every tool.
+2. Provide the key via the environment only — **never commit it**:
+   ```sh
+   export GENIFFY_API_KEY=gnf_live_…        # or a git-ignored .env (see .env.example)
+   ```
+3. Opt in and sync:
+   ```sh
+   weavex memory setup --space myproject --project "My Project" --yes
+   weavex memory sync --wait 30
+   weavex memory status --probe
+   ```
+
+### Memory commands
+
+```text
+weavex memory setup --space <name> [--project <name>] [--yes] [--dry-run] [--dir <path>]
+weavex memory status [--probe] [--json] [--dir <path>]
+weavex memory sync [--wait <seconds>] [--dry-run] [--json] [--dir <path>]
+weavex memory search <query> [--limit N] [--json] [--dir <path>]
+weavex memory briefing [--cue <text>] [--budget <chars>] [--json] [--dir <path>]
+weavex memory record --kind <decision|failed_approach|fix|risk> --text <text> [--refs a,b] [--verified] [--session <id>]
+weavex memory handover --done <text> --next <text> [--blocked <a|b>] [--session <id>] [--note <text>]
+weavex memory forget [--space] --yes [--dir <path>]
+```
+
+### MCP workflow tools
+
+With memory configured, `weavex mcp` also exposes:
+- `get_task_context` — Geniffy briefing + recall resolved against the current graph (currency: `current`/`stale`/`missing`), 1-hop relationships, and recorded failed approaches. Compact and bounded.
+- `get_session_briefing` — fast project briefing + failed attempts (no model call).
+- `record_engineering_memory` — save a decision/failed_approach/fix/risk (write).
+- `record_session_handover` — save done/next/blocked for the next session (write).
+
+### Reproduce the demo & benchmark
+
+```sh
+npm run demo:memory                              # save→return→retrieve→continue across two agents (offline mock)
+GENIFFY_API_KEY=gnf_live_… npm run demo:memory   # same flow against live Geniffy
+npm run benchmark:memory                         # 4 arms: baseline / graph / Geniffy / combined (--json for raw)
+```
+
+The benchmark reports **measured** retrieval-payload size, tool calls, latency, target-entity correctness, and currency validation; token counts are a clearly-labeled `chars/4` **estimate**. Offline it uses a deterministic mock recall; live semantic quality and real agent token savings require `GENIFFY_API_KEY` and a model run (see the report's LIMITATIONS).
+
+### Data & privacy (Geniffy)
+
+- **Opt-in only.** Nothing is sent to Geniffy until `weavex memory setup --yes` with a key present.
+- **What is sent:** concise grounded representations (names, signatures/docstrings, routes, relationships, file paths) and the engineering memories you explicitly record — **not** full source files. Inferred relationships are labelled "(inferred)".
+- **Key handling:** the API key is read from `GENIFFY_API_KEY` (env or git-ignored `.env`) only; it is **never** written to the repo, the `.weavex` graph DB, logs, or tool results.
+- **Isolation & deletion:** each repo maps to a space; use one shared space per project (Path 2). `weavex memory forget` deletes this project's synced sources; `--space` deletes the whole space.
+- Use synthetic or consented data only. `.env`/`.env.local` are git-ignored; `.env.example` is tracked.
+
+### Inherited baseline vs new Buildathon work
+
+Weavex is derived from the author's earlier **Relio** project (MIT; see [NOTICE](NOTICE)). The local graph engine, detectors, impact/contract analysis, Explorer, Git Guard, and MCP query tools are the **inherited baseline**. The **new Studio1 Buildathon work** is the Geniffy engineering-memory integration above: client, representations, incremental sync, recall + validation, record/handover/forget, the `weavex memory` CLI, the 4 MCP workflow tools, benchmark, demo, and tests.
+
 ## Privacy & Intake Boundaries
 
 - Core graph generation, structural analysis, contract checking, blast radius, and Explorer visualization run locally on your machine with **zero LLM inference**.
@@ -230,6 +309,7 @@ enabled = true
 - Centralized sanitization strips URL userinfo, fragments, query parameter values (retaining parameter names only), Bearer/Basic auth headers, and connection-string passwords across snapshots, APIs, and MCP responses.
 - Add `.weavexignore` in a repository root for project-specific ignore patterns.
 - Snapshots are stored unencrypted in `.weavex/project.weavex` (SQLite with WAL mode and atomic transactions, ignored by `.weavex/.gitignore`).
+- **Geniffy memory is opt-in and separate** from local intake: only concise grounded representations and explicitly recorded engineering memories are synced (never full source or the API key). See [Data & privacy (Geniffy)](#data--privacy-geniffy).
 
 ## Verification & Benchmarks
 
@@ -240,6 +320,8 @@ npm run test:incremental # Incremental parity, symbol-level diffing, and SSE del
 npm run test:integration # CLI and embedded server tests
 npm run benchmark        # Synthetic expected/forbidden edge checks + optional --repo /path/to/repo
 npm run benchmark:render # Playwright WebGL overview & full-detail benchmarks
+npm run benchmark:memory # Geniffy memory: 4-arm retrieval benchmark (baseline/graph/Geniffy/combined)
+npm run demo:memory      # Cross-session save→return→retrieve→continue demo (offline mock or live Geniffy)
 npm run verify:package   # Clean isolated npm pack + tarball install verification
 npm run verify:flagship  # End-to-end Playwright + CLI flagship demo acceptance check
 ```

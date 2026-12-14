@@ -28,11 +28,13 @@
     "test:integration": "node --test test/cli.test.mjs test/server.test.mjs",
     "benchmark": "node benchmarks/scripts/run-accuracy.mjs",
     "benchmark:render": "node benchmarks/scripts/benchmark-browser.mjs",
+    "benchmark:memory": "node benchmarks/scripts/benchmark-memory.mjs",
     "verify:package": "node benchmarks/scripts/verify-package.mjs",
     "verify:flagship": "node benchmarks/scripts/verify-flagship.mjs",
     "build:explorer": "npm --prefix explorer run build",
     "demo": "node scripts/demo.mjs",
-    "demo:guard": "node scripts/demo-guard.mjs"
+    "demo:guard": "node scripts/demo-guard.mjs",
+    "demo:memory": "node scripts/demo-memory.mjs"
   },
   "dependencies": {
     "tree-sitter-wasms": "0.1.13",

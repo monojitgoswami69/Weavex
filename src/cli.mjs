@@ -30,7 +30,8 @@ function flagValue(name) {
 
 function getPositionalArgs() {
   const result = [];
-  const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--analysis', '--base', '--target', '--client', '--agent', '--agent-name', '--skills', '--scope']);
+  const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--analysis', '--base', '--target', '--client', '--agent', '--agent-name', '--skills', '--scope',
+    '--dir', '--space', '--project', '--wait', '--limit', '--budget', '--query', '--kind', '--text', '--refs', '--session', '--done', '--next', '--blocked', '--note', '--cue']);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (takesValue.has(arg)) { i++; continue; }
@@ -61,11 +62,13 @@ const root = resolve(
           : positional[0] === 'serve'
             ? positional[1]
             : (mcpActions.has(positional[0]) ? positional[1] : positional[0]))
-      : command === 'diff'
-        ? positional[2]
-        : command === 'impact'
-          ? undefined
-          : positional[0]) ?? process.cwd(),
+        : command === 'diff'
+          ? positional[2]
+          : command === 'impact'
+            ? undefined
+            : command === 'memory'
+              ? flagValue('--dir')
+              : positional[0]) ?? process.cwd(),
 );
 const hasAnalysisFlag = args.includes('--analysis');
 const rawAnalysisFlag = flagValue('--analysis');
@@ -185,7 +188,17 @@ ${fmt.bold('Explorer & MCP')}
   ${c('weavex mcp list [directory]')} [--json]
   ${c('weavex mcp install [directory]')} [--agent <name>] [--scope global|project] [--skills yes|no] [--dry-run] [--yes] [--json]
   ${c('weavex mcp remove [directory]')} [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--json]
-  ${c('weavex mcp skills [list|install|remove|print] [directory]')} [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--generic] [--json]`);
+  ${c('weavex mcp skills [list|install|remove|print] [directory]')} [--agent <name>] [--scope global|project|all] [--dry-run] [--yes] [--generic] [--json]
+
+${fmt.bold('Memory (Geniffy, opt-in)')}
+  ${c('weavex memory setup')} [--space NAME] [--project NAME] [--yes] [--dry-run] [--dir DIR]
+  ${c('weavex memory status')} [--probe] [--dir DIR] [--json]
+  ${c('weavex memory sync')} [--dry-run] [--wait N] [--dir DIR] [--json]
+  ${c('weavex memory search "<query>"')} [--limit N] [--budget N] [--dir DIR] [--json]
+  ${c('weavex memory briefing')} [--cue "task"] [--dir DIR] [--json]
+  ${c('weavex memory record')} --kind <decision|failed_approach|fix|risk> --text "..." [--refs id1,id2] [--verified] [--session S] [--dir DIR] [--json]
+  ${c('weavex memory handover')} [--done "a|b"] [--next "a|b"] [--blocked "a|b"] [--session S] [--note "..."] [--dir DIR] [--json]
+  ${c('weavex memory forget')} [--space] [--yes] [--dir DIR] [--json]`);
 }
 
 function analyzeWorkingTree() {
@@ -223,6 +236,9 @@ try {
     '--json', '--no-open', '--port', '--pre-push', '--scope', '--staged', '--strict',
     '--target', '--tests', '--verbose', '--revision', '--agent', '--agent-name',
     '--client', '--dry-run', '--generic', '--no-skills', '--skills', '--yes',
+    '--dir', '--space', '--project', '--wait', '--limit', '--budget', '--query',
+    '--kind', '--text', '--refs', '--session', '--done', '--next', '--blocked',
+    '--note', '--cue', '--probe', '--verified',
   ]);
   const KNOWN_SHORT = new Set(['-h', '-v', '-y']);
   for (const token of args) {
@@ -853,6 +869,9 @@ try {
       process.off('SIGINT', finish);
       process.off('SIGTERM', finish);
     }
+  } else if (command === 'memory') {
+    const { runMemoryCommand } = await import('./memory-cli.mjs');
+    await runMemoryCommand({ subcommand: positional[0], args, root, fmt, flagValue, positional });
   } else {
     usage();
     if (command) process.exitCode = 1;

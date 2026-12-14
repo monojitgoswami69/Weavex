@@ -3,3 +3,5 @@ node_modules/
 explorer/node_modules/
 *.tgz
 *.log
+.env
+.env.local
