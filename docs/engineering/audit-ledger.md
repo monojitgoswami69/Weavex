@@ -176,7 +176,8 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
   - Surface reviewer CONFIRMED clean: CW-20 traversal (22-path battery), CLI exit codes/flags, MCP protocol/arg validation, git argument injection blocked, config integrity, no XSS. Medium notes (not findings): ST-15 baseText wiring deferral; MCP -32602 vs isError (spec SHOULD-level).
 - Cycle B corrections: SEC-01 committed (cp19 `d4827ae`); F1–F5 + H1–H2 + package-precedence committed (cp20 `136c83f`); lead-verified FULL SUITE 350/350; flagship re-verified (all stages A–J).
 - Cycle C (fresh read-only review, 3 reviewers): COMPLETE — 3 NEW high; analyzer scope CLEAN (differential A/B over 58 Python/JS cases, cycle B regression-free). C-H2-01 (incomplete H2 regex stripper, statement-position), C-SEC-02 (SSE `connected` unsanitized secret leak), C-CFG-01 (Codex TOML quote-aware corruption). All FIXED checkpoint 22 (`bf8b583`); lead-verified FULL SUITE 370/370. Stale landing docs (`--affected`, false OpenAI claim) also corrected.
-- Cycles D–E: pending (run until two consecutive cycles find no new critical/high; B and C each found new high, so the clean streak has not started).
+- Cycle D (fresh read-only review, 3 reviewers): COMPLETE — 6 NEW high. D-AN-01 (Python class scope leaks into methods), D-HT-01 (Vite escaped-slash rewrite), D-AN-02 (unaliased dotted imports), D-AS-01 (Celery global task map), D-H2-01 (regex after `export default`), D-CFG-01 (implicit TOML tables). All FIXED checkpoint 24 (`fd682b7`); lead-verified FULL SUITE 433/433. Cycle C fixes confirmed regression-free by the D reviewers.
+- Cycles E–F: pending (run until two consecutive cycles find no new critical/high; B/C/D each found new high, so the clean streak has not started).
 
 ### Cycle B findings (fresh review; distinct from the 87 cycle-A IDs)
 
@@ -198,6 +199,17 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 | C-H2-01 | high | change-intelligence.mjs stripJsComments / prevEndsExpression | regex in statement position after a control-flow ')' or division slash misjudged as division; inner '/*' of its char class hits the comment branch → strict guard passes a breaking change | stateful lexer (control-paren tracking, division-vs-regex, ASI newline bias); ambiguous cases preserve source verbatim | verified (checkpoint 22) |
 | C-SEC-02 | high | server.mjs:824-825 | SSE /api/events 'connected' sent changeReport without sanitizeValue → raw secret literals from contract-diff RHS leak | wrap connected changeReport in sanitizeValue (matches every other egress) | verified (checkpoint 22) |
 | C-CFG-01 | high | config-editor.mjs parseTomlHeaderName:591-596 | not quote-aware; quoted keys with '#'/brackets unparseable → removal deletes unrelated tables, replace swallows/empties, install duplicates invalid TOML | quote-aware canonical key parsing + per-segment matching + duplicate-table recheck | verified (checkpoint 22) |
+
+### Cycle D findings (fresh review)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| D-AN-01 | high | structural-python.mjs:1680; python.mjs | bare-name resolution in methods searched class scopes (Python skips them) → wrong/fabricated sibling-method & class-body-import edges | scopeChainPrefixes skips class scopes from function bodies (both passes); self/cls untouched | verified (checkpoint 24) |
+| D-HT-01 | high | http-trace.mjs:179 | rewrite regex `([^/]+)` cannot contain escaped slash `/^\/api/`; string-form unparsed → missed frontend→backend edges | parseRewriteReplace explicit scanner (regex escapes/char-classes + string prefixes) | verified (checkpoint 24) |
+| D-AN-02 | high | structural-python.mjs:1536,1693; python.mjs | unaliased dotted import bound head to leaf; pkg.mod.fn forwarded into leaf; Pyright edges carried no line → phantom unresolved | bind head package + route dotted tail through leaf; Pyright edges carry line | verified (checkpoint 24) |
+| D-AS-01 | high | async.mjs:1241,1335,1388,1462 | global last-wins celeryTasksByName ignored caller imports → cross-app enqueues on name collision | per-file task table + caller import/application-scoped resolution; global map removed | verified (checkpoint 24) |
+| D-H2-01 | high | change-intelligence.mjs KEYWORDS_BEFORE_REGEX | `default` missing → `export default /regex/` lexed as division; inner /* swallows file → strict guard passes breaking change | add `default` keyword + block-comment safety net (unterminated /* emits verbatim) | verified (checkpoint 24) |
+| D-CFG-01 | high | config-editor.mjs findDuplicateTomlTable:715, parseTomlMcpSection:750 | implicit mcp_servers.weavex (dotted/inline) unrecognized → install appends conflicting header (invalid TOML), remove no-ops | recognize implicit defs; install converts implicit→explicit; remove deletes implicit spans; unsafe forms refused | verified (checkpoint 24) |
 
 ## Independent perf verification (lead, isolated WeCertify clone; original untouched)
 
