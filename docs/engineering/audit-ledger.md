@@ -31,9 +31,9 @@ paths only, no credentials, no personal machine contents.
 |----|-----|----------|------------|------------|--------|
 | CW-01 | high | cli.mjs:13-17,526,743 | `--flag=value` equals-form silently ignored → wrong CI results | normalize equals-form into two tokens before parsing | verified (checkpoint 2) |
 | CW-02 | high | InstallTabs.tsx:11-20; docsPages.tsx:43,90; Footer.tsx:64 | claims npm publication; package unpublished (E404) | SITE.npmPublished release gate (false); source-first, npm/npx "coming soon" | verified (checkpoint 3) |
-| CW-03 | med | cli.mjs:19-29 | unknown flags silently accepted; `status` has no `--json` | reject unknown flags; add status JSON mode | reproduced |
-| CW-04 | med | integrations-cli.mjs:564 | `mcp skills remove --json` emits human text when empty | mirror `mcp remove` JSON branch | reproduced |
-| CW-05 | med | integrations-cli.mjs:354,431,539,595 | `--json` exits 0 despite result errors | set exitCode=1 on any error result | reproduced |
+| CW-03 | med | cli.mjs:19-29 | unknown flags silently accepted; `status` has no `--json` | status --json added; unknown-flag rejection pending | partial (status --json verified checkpoint 8) |
+| CW-04 | med | integrations-cli.mjs:564 | `mcp skills remove --json` emits human text when empty | empty-remove emits JSON | verified (checkpoint 10) |
+| CW-05 | med | integrations-cli.mjs:354,431,539,595 | `--json` exits 0 despite result errors | markErrorExit sets exitCode=1 on any error result | verified (checkpoint 10) |
 | CW-06 | med | cli.mjs:19-29,386 | `history -1` bypasses limit validation | treat numeric `-N` as positional limit → validation error | verified (checkpoint 2) |
 | CW-07 | med | cli.mjs:158,671; README:51 | `test --affected` documented no-op | implement or drop from usage/README | reproduced |
 | CW-08 | med | analysis-mode.mjs:93 | doctor hardcodes tree-sitter/ts available | real load/probe check | code-confirmed |
@@ -42,7 +42,7 @@ paths only, no credentials, no personal machine contents.
 | CW-11 | low | cli.mjs:32,386 | `history <dir>` alone parsed as limit | non-numeric first positional → directory, default limit | verified (checkpoint 2) |
 | CW-12 | low | cli.mjs:743 | trailing value-less `--port` binds random port | missing-value error | verified (checkpoint 2) |
 | CW-13 | low | term.mjs | no width-aware wrapping; long paths overflow | wrap/truncate to terminal width | reproduced |
-| CW-14 | low | package.json | no `license` field / LICENSE file | add SPDX license + LICENSE | reproduced |
+| CW-14 | low | package.json | no `license` field / LICENSE file | MIT LICENSE + NOTICE + license field (provisional; owner confirm) | verified (checkpoint 6) |
 | CW-15 | low | package.json:37 | pyright (35MB) hard runtime dep though optional | move to optionalDependencies | reproduced |
 | CW-16 | low | landing layout.tsx:38 | OG lacks image / twitter card | add openGraph.images + twitter | code-confirmed |
 | CW-17 | low | explorer/App.tsx:453 | edge-label filter stale after live sync adds label | reconcile enabled set on graph update (new labels default enabled) | verified (checkpoint 4) |
@@ -83,8 +83,50 @@ paths only, no credentials, no personal machine contents.
 | GG-09 | med | git-guard.mjs:436; cli.mjs:577 | missing remote baseline → strict pre-push exits 0 | parsePrePushRefs.incomplete; CLI strict holds exit 1 | verified (checkpoint 9) |
 | GG-10 | low | change-impact.mjs | orphaned dead module (only its own test imports) | removed module + test (zero importers); buildChangeReport canonical | verified (checkpoint 9) |
 
-### MCP / integrations (audit-mcp) — pending report
-### Storage / sync / server (audit-store) — pending report
+### MCP / integrations (audit-mcp)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| MCP-01 | high | integrations.mjs:311 | Copilot global entry type "stdio" (should be "local") | scope-aware: global local+tools[*], project stdio | verified (checkpoint 10) |
+| MCP-02 | med | mcp.mjs:508 | unbounded change-report arrays (120 files → 47KB) | cap collections + truncation map + limit/offset | verified (checkpoint 10) |
+| MCP-03 | high | mcp.mjs:555 | trace_request downstream empty for inline handlers | sha-verified file-scoped line-range call fallback | verified (checkpoint 10) |
+| MCP-04 | med | mcp.mjs:400 | literal-substring search, no NL tokenization | tokenize query, drop stopwords, AND-match | verified (checkpoint 10) |
+| MCP-05 | med | mcp.mjs:405 | iteration-order ranking + silent truncation | relevance ranking + total/truncated/offset | verified (checkpoint 10) |
+| MCP-06 | med | sanitize.mjs:39 | sanitizer strips signature/code/state from nodes | whitelist structural fields, preserve redaction | in progress (store) |
+| MCP-07 | med | mcp.mjs:227 | status never signals staleness | live fingerprint vs worktreeKey → stale + nextStep | verified (checkpoint 10) |
+| MCP-08 | high | integrations.mjs:190 | OpenCode V1 format + cold-service race | V2 mcp.servers/disabled; V1 auto-upgrade + dual removal | verified (checkpoint 10) |
+| MCP-09 | med | integrations.mjs:123 | Codex project scope needs trust | trust note + realpath; no auto-trust | verified (checkpoint 10) |
+| MCP-10 | low | mcp.mjs:633 | pretty-printed tool payloads | compact JSON.stringify | verified (checkpoint 10) |
+| MCP-11 | low | mcp.mjs:181 | null-field bloat / misleading counts | briefNode omits nulls; pathRefs dedup; totals | verified (checkpoint 10) |
+| MCP-12 | med | mcp.mjs:590 | head-of-line blocking (sequential dispatch) | concurrent dispatch, ordered writes | verified (checkpoint 10) |
+| MCP-13 | med | mcp.mjs | tool arg schema not enforced (limit:0, depth:1000) | validateToolArgs types/ranges/enums/required | verified (checkpoint 10) |
+| MCP-14 | med | integrations.mjs:265 | Antigravity project scope wrongly unsupported | .agents/mcp_config.json project support | verified (checkpoint 10) |
+| MCP-15 | low | integrations.mjs:141,273 | shared skill path content flip-flop | identical content for shared .agents paths | verified (checkpoint 10) |
+| MCP-16 | med | integrations.mjs:549 | portable project config cwd-dependent (".") | absolute root args matching launch validation | verified (checkpoint 10) |
+| MCP-17 | low | mcp.mjs:14 | protocol version pinned | echo supported version + instructions | verified (checkpoint 10) |
+| MCP-18 | low | mcp.mjs:389 | get_node resolution/UX gaps | file resolution + suggestions + revision guidance | verified (checkpoint 10) |
+| MCP-19 | low | mcp.mjs:440,522 | neighborhood noise (contains/self-exposes) | exclude contains; service map excludes self-exposes | verified (checkpoint 10) |
+| MCP-20 | med | cli.mjs:36 | `mcp serve` misroutes | accept as cwd alias for `mcp` | open (lead) |
+
+### Storage / sync / server (audit-store)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| ST-01 | high | sync.mjs:64,101; analyze.mjs:152 | sync() livelock + preview storm | coalesce/dedupe concurrent sync; single preview | in progress (store) |
+| ST-02 | med | server.mjs:326 | re-reads/re-sanitizes full snapshot per request (~25ms) | cache sanitized snapshot keyed by revision | in progress (store) |
+| ST-03 | med | sync.mjs:282 | idle watcher constant work (52 spawns/20s) | event-driven / backoff idle polling | in progress (store) |
+| ST-04 | med | sync.mjs:263 | debounce has no maxWait | add maxWait cap | in progress (store) |
+| ST-05 | high | sanitize.mjs:132 | sanitizeValue WeakSet drops shared DAG refs | preserve shared refs (map-based memo) | in progress (store) |
+| ST-06 | med | sync.mjs:77 | mode ping-pong re-analysis | stable mode selection / hysteresis | in progress (store) |
+| ST-07 | med | contexts.mjs:375 | entryReach ~cubic | memoized reachability | in progress (store) |
+| ST-08 | high | store.mjs:91 | corrupt DB dead-end + handle leak | detect corruption, expose recovery signal, close handle | in progress (store) |
+| ST-09 | med | sync.mjs:301 | unbounded snapshot retention (~298KB/commit) | bounded retention / prune | in progress (store) |
+| ST-10 | med | store.mjs:14 | pragma ordering defeats busy_timeout | set busy_timeout before WAL/other pragmas | in progress (store) |
+| ST-11 | med | store.mjs:118 | structural-over-complete TOCTOU | atomic compare-and-set revision guard | in progress (store) |
+| ST-12 | med | server.mjs:324 | unbounded graph caches | LRU/bounded cache | in progress (store) |
+| ST-13 | med | server.mjs:615 | sinceVersion mixes newer stats | version-consistent stat snapshot | in progress (store) |
+| ST-14 | med | analyze.mjs:93 | semantic reuse lost after restart | persist/reuse semantic cache | in progress (store) |
+| ST-15 | med | config-editor.mjs:727 | lost update / tmp litter / BOM / no fsync | atomic write + fsync + cleanup + BOM-safe | in progress (store) |
 
 ## Baseline measurements (Phase 1, isolated clones; originals untouched)
 
@@ -116,6 +158,7 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
   - Checkpoint 7 (`d4fb3c0`) = CI GitHub Actions workflow (Node 22/24/26 matrix; tests + builds + typechecks).
   - Checkpoint 8 (`51defa7`) = CLI `status --json` (CW-03 partial) + 3 tests; cli-parsing 11/11.
   - Checkpoint 9 (`205a487`) = guard GG-01/02/03/05/06/07/08/09/10 + Relio hook coexistence; GG-09 CLI wiring; scoped 40/40.
+  - Checkpoint 10 (`89b1cd9`) = MCP-01..05,07..19 + CW-04/05 + Relio coexistence; README client-config consistency; scoped 28/28.
   - Implementation workers (disjoint write scopes, lead integrates/commits): impl-mcp (MCP-01..05,07..19 + CW-04,05 + Relio coexistence), impl-guard (GG-01,02,03,05..10 + Relio hook detection), impl-frameworks (FW-01..15 + GG-04 + AN-04), impl-store (ST-01..15 + MCP-06 + CW-08).
   - Lead lane: CLI output contract (CW-03, MCP-20), explorer (CW-10,17), identity/docs/packaging (CW-02,07,09,13,14,15,16), AN-08, security, integration, cycles B–E, morning report.
 - Cycles B–E: pending.
