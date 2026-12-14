@@ -11,7 +11,7 @@ import { detectGitRenames, readCommitMetadata } from './git-guard.mjs';
 import { selectAffectedTests } from './test-selector.mjs';
 import { readEligibleWorktreeFiles } from './intake.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
-import { sanitizeValue } from './sanitize.mjs';
+import { sanitizeValue, sanitizeFileFacts, sanitizeSpecifier } from './sanitize.mjs';
 import { canonicalLabel, nodeMeta, edgeMeta, NODE_TYPES, EDGE_TYPES } from './schema.mjs';
 import { createFormatter } from './term.mjs';
 
@@ -122,7 +122,7 @@ function edgeKey(edge) {
 
 function snapshotGraph(graph) {
   if (!graph) return null;
-  return {
+  const snapshot = {
     phase: graph.phase ?? 'complete',
     worktreeKey: graph.worktreeKey ?? null,
     analysis: graph.analysis ? structuredClone(graph.analysis) : null,
@@ -132,6 +132,43 @@ function snapshotGraph(graph) {
     nodes: Array.isArray(graph.nodes) ? graph.nodes.map(n => structuredClone(n)) : [],
     edges: Array.isArray(graph.edges) ? graph.edges.map(e => structuredClone(e)) : [],
   };
+  // L-4: carry the structural facts the Python change detectors require. snapshotGraph feeds
+  // every live-served report (watch publish, /api/changes cache-miss, SSE). Without these facts
+  // the Python detectors silently skip: K-2 un-migrated rename consumers, K-4 deleted-module
+  // importers (reads `_pythonMeta` specifically), Python signature diffs and response_model
+  // contracts. JS/TS reports are source/edge-based and unaffected. Only ADD sanitized facts;
+  // the existing stats/files/nodes/edges shape is unchanged.
+  if (graph._fileFacts && typeof graph._fileFacts === 'object') {
+    const facts = structuredClone(graph._fileFacts);
+    // J-1 targeted walker: redacts only imports[].specifier / js.*.source / py.imports[].module
+    // credentials; never id/file/name. In-place + idempotent, so legit specifiers stay identical.
+    sanitizeFileFacts(facts);
+    snapshot._fileFacts = facts;
+  }
+  if (graph._pythonMeta && typeof graph._pythonMeta === 'object') {
+    const meta = structuredClone(graph._pythonMeta);
+    // `_pythonMeta` is non-enumerable (never persisted) and is NOT covered by sanitizeGraph.
+    // Its imports[].module entries carry raw module specifiers, so redact them the same way.
+    sanitizePythonMetaSpecifiers(meta);
+    snapshot._pythonMeta = meta;
+  }
+  return snapshot;
+}
+
+// L-4: targeted specifier redaction for `_pythonMeta` (mirrors sanitizeFileFacts' J-1 contract
+// for py.imports[].module). Only module specifiers are sensitive; structural names/params/returns
+// must stay byte-identical so the Python detectors keep working. Idempotent, in-place on the clone.
+function sanitizePythonMetaSpecifiers(meta) {
+  for (const file of Object.keys(meta)) {
+    const entry = meta[file];
+    if (!entry || typeof entry !== 'object') continue;
+    if (Array.isArray(entry.imports)) {
+      for (const imp of entry.imports) {
+        if (imp && typeof imp.module === 'string') imp.module = sanitizeSpecifier(imp.module);
+      }
+    }
+  }
+  return meta;
 }
 
 function computeGraphDelta(prevGraph, nextGraph, { version, baseVersion, updatedAt }) {

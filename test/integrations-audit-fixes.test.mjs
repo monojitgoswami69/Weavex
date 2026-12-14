@@ -48,29 +48,35 @@ test('MCP-01: Copilot user scope uses type:local + tools:[*], project scope keep
   }
 });
 
-test('MCP-08: OpenCode writes V2 mcp.servers with disabled, upgrades V1, removes both, idempotent', async (t) => {
+test('L-5 (corrects MCP-08): OpenCode writes schema-correct flat mcp.weavex/enabled, preserves working entry, removes only weavex, idempotent', async (t) => {
   const { home, opts } = makeSandbox(t);
   mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
   const ocPath = join(home, '.config', 'opencode', 'opencode.jsonc');
+  // Seed a CORRECT working flat mcp.weavex (enabled) + unrelated mcp.keepme. A pre-existing
+  // working entry must be preserved/updated in place, NEVER moved to mcp.servers (L-5).
   writeFileSync(ocPath, '{\n  // keep\n  "mcp": { "keepme": { "type": "local", "command": ["echo"], "enabled": true }, "weavex": { "type": "local", "command": ["weavex","mcp","."], "enabled": true } }\n}\n');
   const plan = planIntegrationSetup({ ...opts, clientIds: ['opencode'], scope: 'user' });
   assert.match(plan.operations[0].restartHint, /opencode service restart/i);
   assert.match(plan.operations[0].restartHint, /warm-up/i);
   await applyIntegrationPlan(plan, { skipLaunchValidation: true });
   const after = parseJsonConfig(readFileSync(ocPath, 'utf8'), { allowComments: true }).value;
-  assert.equal(after.mcp.weavex, undefined, 'legacy V1 weavex removed on upgrade');
-  assert.equal(after.mcp.servers.weavex.type, 'local');
-  assert.equal(after.mcp.servers.weavex.disabled, false);
-  assert.equal(after.mcp.keepme.type, 'local', 'unrelated V1 server preserved');
+  // Official schema McpLocalConfig: flat mcp.<name>, required type+command, enabled boolean,
+  // additionalProperties:false. No mcp.servers nesting, no disabled property.
+  assert.equal(after.mcp.servers, undefined, 'no mcp.servers nesting');
+  assert.equal(after.mcp.weavex.type, 'local');
+  assert.equal(after.mcp.weavex.enabled, true);
+  assert.equal(after.mcp.weavex.disabled, undefined, 'no disabled property');
+  assert.ok(Array.isArray(after.mcp.weavex.command) && after.mcp.weavex.command.length >= 1, 'command array present');
+  assert.equal(after.mcp.keepme.type, 'local', 'unrelated server preserved');
   assert.match(readFileSync(ocPath, 'utf8'), /\/\/ keep/);
   const repeat = planIntegrationSetup({ ...opts, clientIds: ['opencode'], scope: 'user' });
   assert.equal(repeat.operations[0].changed, false, 'idempotent');
   const rem = planIntegrationRemoval({ ...opts, clientIds: ['opencode'], scope: 'user' });
   applyRemovalPlan(rem);
   const removed = parseJsonConfig(readFileSync(ocPath, 'utf8'), { allowComments: true }).value;
+  assert.equal(removed.mcp.weavex, undefined, 'weavex removed');
   assert.equal(removed.mcp.servers?.weavex, undefined);
-  assert.equal(removed.mcp.weavex, undefined);
-  assert.equal(removed.mcp.keepme.type, 'local');
+  assert.equal(removed.mcp.keepme.type, 'local', 'unrelated preserved on remove');
 });
 
 test('MCP-09: Codex project scope surfaces trust requirement without auto-trusting', async (t) => {

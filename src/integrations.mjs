@@ -187,8 +187,10 @@ export function getClientDefinitions(ctxInput = {}) {
       user: {
         supported: true,
         configPath: pickOpencodePath(P, P.join(xdgConfigHome, 'opencode')),
-        containerPath: ['mcp', 'servers'],
-        legacyContainerPath: ['mcp'],
+        // Official schema (https://opencode.ai/config.json): `mcp` is a flat map of
+        // server-name -> McpLocalConfig { type:"local", command:[...], enabled }.
+        // Write flat mcp.<name>; never migrate/move a working entry (L-5).
+        containerPath: ['mcp'],
         scaffold: { $schema: 'https://opencode.ai/config.json' },
         teamCommitted: false,
         format: 'jsonc',
@@ -197,8 +199,7 @@ export function getClientDefinitions(ctxInput = {}) {
       project: {
         supported: true,
         configPath: pickOpencodePath(P, projectRoot, true),
-        containerPath: ['mcp', 'servers'],
-        legacyContainerPath: ['mcp'],
+        containerPath: ['mcp'],
         scaffold: { $schema: 'https://opencode.ai/config.json' },
         teamCommitted: true,
         format: 'jsonc',
@@ -211,7 +212,7 @@ export function getClientDefinitions(ctxInput = {}) {
         projectPath: P.join(projectRoot, '.opencode', 'skills', 'weavex', 'SKILL.md'),
       },
       buildEntry({ command, args }) {
-        return { type: 'local', command: [command, ...args], disabled: false };
+        return { type: 'local', command: [command, ...args], enabled: true };
       },
     },
     {
@@ -390,9 +391,11 @@ function safeInspectConfigFile(configSpec, serverName = 'weavex') {
 }
 
 /**
- * Compute the primary config edit and, when a legacy container exists (e.g. OpenCode V1 `mcp`),
- * compose a cleanup of the legacy `weavex` entry. On write this upgrades V1 -> V2; on removal it
- * deletes both. Unrelated servers and comments are preserved by the underlying editor.
+ * Compute the primary config edit. Optionally composes a legacy-container cleanup for
+ * clients that define `legacyContainerPath` (none currently do: OpenCode writes the
+ * schema-correct flat `mcp.<name>` and must never move/migrate a working entry, L-5).
+ * When a legacy container is configured, on write its `weavex` entry is removed and on
+ * removal both are deleted. Unrelated servers and comments are preserved by the editor.
  */
 function computeEditWithLegacy(target, { currentText, entry }) {
   const primary = target.format === 'toml'

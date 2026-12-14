@@ -163,11 +163,14 @@ test('dry-run, non-interactive confirmation, idempotent setup, backup, comments,
   const openParsed = parseJsonConfig(openAfter, { allowComments: true });
   assert.equal(openParsed.ok, true);
   assert.equal(openParsed.value.mcp.keepme.type, 'local');
-  // MCP-08: OpenCode now writes V2-native mcp.servers.<name> with `disabled` (not V1 mcp.<name>/enabled).
-  assert.equal(openParsed.value.mcp.weavex, undefined);
-  assert.equal(openParsed.value.mcp.servers.weavex.type, 'local');
-  assert.equal(openParsed.value.mcp.servers.weavex.disabled, false);
-  assert.deepEqual(openParsed.value.mcp.servers.weavex.command, ['weavex', 'mcp', repo]);
+  // L-5 (corrects MCP-08): OpenCode writes the schema-correct FLAT mcp.<name> with `enabled`.
+  // Official https://opencode.ai/config.json McpLocalConfig: required type+command, `enabled`
+  // boolean, additionalProperties:false. No mcp.servers nesting and no `disabled` property.
+  assert.equal(openParsed.value.mcp.servers, undefined, 'no mcp.servers nesting');
+  assert.equal(openParsed.value.mcp.weavex.type, 'local');
+  assert.equal(openParsed.value.mcp.weavex.enabled, true);
+  assert.equal(openParsed.value.mcp.weavex.disabled, undefined, 'no disabled property');
+  assert.deepEqual(openParsed.value.mcp.weavex.command, ['weavex', 'mcp', repo]);
 
   const claudeParsed = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8'));
   assert.equal(claudeParsed.theme, 'dark');

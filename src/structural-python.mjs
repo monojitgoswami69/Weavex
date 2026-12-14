@@ -1899,7 +1899,13 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
   }
 
   graph.edges = [...edgeMap.values()];
-  Object.defineProperty(graph, '_pythonMeta', { value: meta, configurable: true, writable: true });
+  // L-6: `_pythonMeta` is the analyzer's RESOLVED Python import ground truth (resolvedFile on
+  // entries AND on names-as-modules, e.g. `from pkg import mod`). The Python change detectors
+  // (K-4 deleted-module importers, L-2/L-3 from-import-of-module) read it specifically, so it
+  // MUST survive persistence to fire on loaded snapshots, not just fresh graphs. Enumerable =>
+  // JSON.stringify persists it (it is fully JSON-serializable: plain objects/strings/numbers);
+  // sanitizeGraph redacts imports[].module at save/load (J-1/L-4 specifier contract).
+  Object.defineProperty(graph, '_pythonMeta', { value: meta, configurable: true, writable: true, enumerable: true });
 }
 
 /**
@@ -1999,6 +2005,7 @@ export function reconcilePythonSemantic(graph, pyFiles, semantic, structuralMeta
       mergedMeta[f] = { ...sMeta, ...pMeta };
     }
   }
-  Object.defineProperty(graph, '_pythonMeta', { value: mergedMeta, configurable: true, writable: true });
+  // L-6: enumerable so the merged resolved meta persists with the snapshot (see resolveStructuralPython).
+  Object.defineProperty(graph, '_pythonMeta', { value: mergedMeta, configurable: true, writable: true, enumerable: true });
   return graph;
 }

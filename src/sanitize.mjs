@@ -209,6 +209,29 @@ export function sanitizeFileFacts(facts) {
   return facts;
 }
 
+/**
+ * L-6: Sanitize the resolved Python meta cache (`graph._pythonMeta`) IN PLACE.
+ *
+ * `_pythonMeta` is now persisted (enumerable) so the Python change detectors fire on loaded
+ * snapshots. Its `imports[].module` entries carry raw dotted module specifiers, exactly like
+ * `_fileFacts.py.imports[].module` (J-1) and the served snapshot (L-4 sanitizePythonMetaSpecifiers).
+ * Redact ONLY those module specifiers; structural names/params/returns AND the resolvedFile
+ * target paths must stay byte-identical so the detectors keep working. Idempotent, in-place.
+ */
+export function sanitizePythonMeta(meta) {
+  if (!meta || typeof meta !== 'object') return meta;
+  for (const file of Object.keys(meta)) {
+    const entry = meta[file];
+    if (!entry || typeof entry !== 'object') continue;
+    if (Array.isArray(entry.imports)) {
+      for (const imp of entry.imports) {
+        if (imp && typeof imp.module === 'string') imp.module = sanitizeSpecifier(imp.module);
+      }
+    }
+  }
+  return meta;
+}
+
 // Structural graph-node metadata fields that share names with OAuth/query secrets.
 // They are preserved ONLY as direct string fields of node-shaped objects (string
 // `id` + string `type`), and still pass through value-level secret redaction.
@@ -327,6 +350,12 @@ export function sanitizeGraph(graph) {
   // secrets never reach SQLite or a served graph. Structure is preserved.
   if (graph._fileFacts && typeof graph._fileFacts === 'object') {
     sanitizeFileFacts(graph._fileFacts);
+  }
+
+  // L-6: the persisted resolved Python meta carries module specifiers verbatim; redact them at
+  // BOTH persistence and load so raw secrets never reach SQLite or a served graph (mirrors J-1).
+  if (graph._pythonMeta && typeof graph._pythonMeta === 'object') {
+    sanitizePythonMeta(graph._pythonMeta);
   }
 
   graph.sanitizedVersion = SANITIZER_VERSION;
