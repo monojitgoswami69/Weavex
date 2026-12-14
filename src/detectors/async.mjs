@@ -17,6 +17,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
 import { programFor } from '../typescript.mjs';
+import { applicationModel, ownerOf } from '../applications.mjs';
 
 const DETECTOR = 'async';
 
@@ -1237,9 +1238,34 @@ export function detectAsync(files, graph, builder, options = {}) {
   // Python analysis (AST-safe line scanner: strips comments & docstrings)
   // ---------------------------------------------------------------------------
   if (pyFiles.length) {
-    // First pass: collect Celery task definitions across all Python files
-    const celeryTasksByName = new Map(); // funcName -> jobId
+    // First pass: collect Celery task definitions across all Python files.
+    // Tasks are indexed per file (and per name) so a caller resolves through its
+    // own import binding / application scope, never a global last-wins name map
+    // that would cross application boundaries on a name collision.
+    const celeryTasksByFile = new Map(); // file -> Map<funcName|taskName, jobId>
     const pyMetaByFile = new Map();
+    const appModel = applicationModel(allFiles, graph);
+    // Already application-scoped import bindings resolved by the Python passes.
+    const pyImportBindings = new Map(); // file -> Map<localName, { file, symbol }>
+    const pythonMeta = graph?._pythonMeta ?? {};
+    for (const file of pyFiles) {
+      const bindings = new Map();
+      for (const imp of pythonMeta[file]?.imports ?? []) {
+        const resolved = imp.resolvedFile;
+        if (!resolved) continue;
+        if (imp.kind === 'from') {
+          for (const n of imp.names ?? []) {
+            if (n.name === '*') continue;
+            bindings.set(n.asname ?? n.name, { file: resolved, symbol: n.name });
+          }
+        } else if (imp.kind === 'import') {
+          for (const n of imp.names ?? []) {
+            bindings.set(n.asname ?? n.name.split('.')[0], { file: resolved, symbol: '*' });
+          }
+        }
+      }
+      pyImportBindings.set(file, bindings);
+    }
 
     for (const file of pyFiles) {
       const lines = sanitizePythonLines(allFiles[file]);
@@ -1332,14 +1358,48 @@ export function detectAsync(files, graph, builder, options = {}) {
                 method: `@${decorator}`,
                 detail: `Defines Celery task '${taskName}'`,
               });
-              celeryTasksByName.set(funcName, jobId);
-              if (nameArg) celeryTasksByName.set(nameArg[1], jobId);
+              let fileTasks = celeryTasksByFile.get(file);
+              if (!fileTasks) celeryTasksByFile.set(file, fileTasks = new Map());
+              fileTasks.set(funcName, jobId);
+              if (nameArg) fileTasks.set(nameArg[1], jobId);
             }
             break;
           }
         }
       }
     }
+
+    // Resolve a Celery task name from a caller file through its import binding and
+    // application scope. A name collision across applications never picks last-wins.
+    const resolveCeleryJob = (callerFile, name) => {
+      if (!name) return null;
+      const candidates = new Map(); // jobId -> defining file
+      const binding = pyImportBindings.get(callerFile)?.get(name);
+      if (binding) {
+        const j = celeryTasksByFile.get(binding.file)?.get(binding.symbol === '*' ? name : binding.symbol);
+        if (j) candidates.set(j, binding.file);
+      }
+      const own = celeryTasksByFile.get(callerFile)?.get(name);
+      if (own) candidates.set(own, callerFile);
+      const callerOwner = ownerOf(appModel, callerFile);
+      if (candidates.size === 1) return [...candidates.keys()][0];
+      if (candidates.size > 1) {
+        const inApp = [...candidates.entries()].filter(([, f]) => ownerOf(appModel, f) === callerOwner);
+        const pool = (inApp.length ? inApp : [...candidates.entries()]).map(([j]) => j);
+        return pool.sort()[0];
+      }
+      // No direct binding: fall back to a unique task within the caller's application
+      // scope (null owner = code shared outside every application). Never reach into
+      // another application's tasks on a bare, unimported name.
+      const appMatches = new Set();
+      for (const [taskFile, tasks] of celeryTasksByFile) {
+        if (ownerOf(appModel, taskFile) !== callerOwner) continue;
+        const j = tasks.get(name);
+        if (j) appMatches.add(j);
+      }
+      if (appMatches.size >= 1) return [...appMatches].sort()[0];
+      return null;
+    };
 
     // Second pass: Celery calls, beat_schedule, APScheduler, Redis/AMQP
     for (const file of pyFiles) {
@@ -1385,7 +1445,7 @@ export function detectAsync(files, graph, builder, options = {}) {
         if (delayMatch) {
           const targetName = delayMatch[1];
           const callMethod = delayMatch[2];
-          const jobId = celeryTasksByName.get(targetName);
+          const jobId = resolveCeleryJob(file, targetName);
           if (jobId) {
             trackAddEdge({
               source: sourceId,
@@ -1459,7 +1519,7 @@ export function detectAsync(files, graph, builder, options = {}) {
                 method: 'beat_schedule',
                 detail: `Schedules Celery task '${taskRef}'`,
               });
-              const resolvedJob = celeryTasksByName.get(taskRef) ?? celeryTasksByName.get(shortName);
+              const resolvedJob = resolveCeleryJob(file, shortName) ?? resolveCeleryJob(file, taskRef);
               if (resolvedJob) {
                 trackAddEdge({
                   source: schedId,

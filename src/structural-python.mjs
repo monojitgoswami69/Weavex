@@ -1476,6 +1476,8 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
   const classMethods = new Map(); // `${file}\0${qualifiedClassName}` -> Map<methodName, nodeId>
   const classInfoByFile = new Map(); // file -> Map<clsName, clsMeta>
   const importsByFile = new Map(); // file -> Map<localName, { targetFile, symbol, scope }>
+  const classScopesByFile = new Map(); // file -> Set<qualified class scope> (class bodies)
+  const fnScopesByFile = new Map(); // file -> Set<function body scope>
   const ambiguousFiles = new Map();
 
   for (const file of paths) {
@@ -1483,6 +1485,8 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
     if (!py) continue;
     const modSyms = new Map();
     const clsMap = new Map();
+    const classScopes = new Set();
+    const fnScopes = new Set();
 
     for (const cls of py.classes ?? []) {
       if (!cls.scope && !modSyms.has(cls.name)) modSyms.set(cls.name, cls.id);
@@ -1491,6 +1495,7 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
       let sm = scopedSymbols.get(sKey);
       if (!sm) scopedSymbols.set(sKey, sm = new Map());
       if (!sm.has(cls.name)) sm.set(cls.name, cls.id);
+      classScopes.add(cls.scope ? `${cls.scope}.${cls.name}` : cls.name);
 
       const mMap = new Map();
       for (const m of cls.methods ?? []) {
@@ -1505,11 +1510,31 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
       let sm = scopedSymbols.get(sKey);
       if (!sm) scopedSymbols.set(sKey, sm = new Map());
       if (!sm.has(fn.name)) sm.set(fn.name, fn.id);
+      fnScopes.add(fn.scope ? `${fn.scope}.${fn.name}` : fn.name);
     }
 
     moduleSymbols.set(file, modSyms);
     classInfoByFile.set(file, clsMap);
+    classScopesByFile.set(file, classScopes);
+    fnScopesByFile.set(file, fnScopes);
   }
+
+  // Lexical scope prefixes to search from a call site. Python skips class scopes
+  // when resolving names from inside a function body (methods see enclosing
+  // FUNCTION scopes then module, never the class body); a class body itself keeps
+  // its own scope and enclosing class scopes.
+  const scopeChainPrefixes = (file, scopeStr) => {
+    const parts = scopeStr ? scopeStr.split('.') : [];
+    const classScopes = classScopesByFile.get(file);
+    const inFunction = fnScopesByFile.get(file)?.has(scopeStr) ?? false;
+    const prefixes = [];
+    for (let i = parts.length; i >= 0; i--) {
+      const prefix = parts.slice(0, i).join('.');
+      if (inFunction && classScopes?.has(prefix)) continue;
+      prefixes.push(prefix);
+    }
+    return prefixes;
+  };
 
   // Pass 1: Resolve imports per file & construct compatible `_pythonMeta`
   for (const file of paths) {
@@ -1533,7 +1558,18 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
             if (target !== file) {
               addEdge({ source: `file:${file}`, target: `file:${target}`, label: 'imports', provenance: 'EXTRACTED', file, line: imp.line });
             }
-            bindings.push({ scope: imp.scope ?? '', local: item.asname ?? item.name.split('.')[0], targetFile: target, symbol: '*' });
+            const binding = { scope: imp.scope ?? '', local: item.asname ?? item.name.split('.')[0], targetFile: target, symbol: '*' };
+            // `import pkg.mod` (no alias) binds the head package `pkg`, not the leaf;
+            // `pkg.mod.fn` still resolves through the leaf via the dotted tail.
+            if (!item.asname && item.name.includes('.')) {
+              const headRes = resolveStatement(file, item.name.split('.')[0], 0);
+              if (headRes.target) {
+                binding.targetFile = headRes.target;
+                binding.dottedModule = item.name;
+                binding.leafTarget = target;
+              }
+            }
+            bindings.push(binding);
             entry.resolvedFile = target;
           } else {
             const u = { file, line: imp.line, kind: 'import', name: item.name };
@@ -1654,9 +1690,7 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
   const importBindingFor = (file, scopeStr, localName) => {
     const list = importsByFile.get(file);
     if (!list?.length) return null;
-    const parts = scopeStr ? scopeStr.split('.') : [];
-    for (let i = parts.length; i >= 0; i--) {
-      const prefix = parts.slice(0, i).join('.');
+    for (const prefix of scopeChainPrefixes(file, scopeStr)) {
       for (let j = list.length - 1; j >= 0; j--) {
         if ((list[j].scope ?? '') === prefix && list[j].local === localName) return list[j];
       }
@@ -1675,10 +1709,9 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
 
     const head = parts[0];
     if (parts.length === 1) {
-      // 1. Check enclosing function/class scopes in current file
-      const scopeParts = scopeStr ? scopeStr.split('.') : [];
-      for (let i = scopeParts.length; i >= 0; i--) {
-        const prefix = scopeParts.slice(0, i).join('.');
+      // 1. Check enclosing function scopes then module (class scopes are skipped
+      //    from inside a function body, mirroring Python name resolution).
+      for (const prefix of scopeChainPrefixes(file, scopeStr)) {
         const sKey = `${file}\0${prefix}`;
         const hit = scopedSymbols.get(sKey)?.get(head);
         if (hit) return { nodeId: hit, file, kind: hit.startsWith('class:') ? 'class' : 'function', name: prefix ? `${prefix}.${head}` : head, provenance: 'INFERRED' };
@@ -1693,12 +1726,26 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
           // Constructor/function imported as module itself? Usually attribute is next part
           return { file: imp.targetFile, kind: 'module' };
         }
-        const rest = parts.slice(1);
-        const modRes = resolveSymbolRef(imp.targetFile, rest, '', visited);
+        let rest = parts.slice(1);
+        let baseFile = imp.targetFile;
+        // `import pkg.mod` binds `pkg`; an attribute path beginning with the dotted
+        // tail (`pkg.mod.fn`) resolves through the imported leaf module.
+        if (imp.dottedModule) {
+          const tail = imp.dottedModule.split('.').slice(1);
+          if (rest.length >= tail.length && tail.every((t, k) => rest[k] === t)) {
+            baseFile = imp.leafTarget;
+            rest = rest.slice(tail.length);
+            if (!rest.length) return { file: baseFile, kind: 'module' };
+          }
+        }
+        const modRes = resolveSymbolRef(baseFile, rest, '', visited);
         if (modRes) return { ...modRes, provenance: 'EXTRACTED' };
-        // Fallback for `from pkg import sub` where `sub` wasn't caught on __init__.py or nested attribute `pkg.sub.fn`
-        if (imp.targetFile.endsWith('/__init__.py') && rest.length >= 2) {
-          const pkgDir = imp.targetFile.slice(0, -'/__init__.py'.length);
+        // Fallback for `from pkg import sub` where `sub` wasn't caught on __init__.py
+        // or nested attribute `pkg.sub.fn`; also covers PEP 420 namespace packages.
+        const pkgDir = baseFile.endsWith('/__init__.py')
+          ? baseFile.slice(0, -'/__init__.py'.length)
+          : (!baseFile.endsWith('.py') ? baseFile : null);
+        if (pkgDir !== null && rest.length >= 2) {
           const child = memberModule(pkgDir, rest[0]);
           if (child && allows(file, child)) {
             const subRes = resolveSymbolRef(child, rest.slice(1), '', visited);

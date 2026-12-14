@@ -159,6 +159,75 @@ function splitTopLevelCommas(text) {
   return parts.map((part) => part.trim()).filter(Boolean);
 }
 
+// Parse a Vite proxy `rewrite: (path) => path.replace(<pattern>, <replacement>)`.
+// The pattern may be a regex literal whose body contains escaped slashes (a path
+// prefix MUST be written /^\/api/) or a plain string prefix. A lazy `[^/]+` regex
+// cannot capture escaped slashes, so scan the literal explicitly instead.
+function parseRewriteReplace(text) {
+  const rw = text.match(/\brewrite\s*:/);
+  if (!rw) return null;
+  const s = text.slice(rw.index + rw[0].length);
+  const rep = s.match(/\.replace\s*\(/);
+  if (!rep) return null;
+  let i = rep.index + rep[0].length;
+  const skipWs = () => { while (i < s.length && /\s/.test(s[i])) i++; };
+  skipWs();
+  let from = null;
+  if (s[i] === '/') {
+    // Regex literal: honor escape sequences and character classes so an escaped
+    // slash (\/) or a [/] class does not terminate the body early.
+    let j = i + 1;
+    let inClass = false;
+    let body = '';
+    while (j < s.length) {
+      const ch = s[j];
+      if (ch === '\\') { body += ch + (s[j + 1] ?? ''); j += 2; continue; }
+      if (ch === '/' && !inClass) break;
+      if (ch === '\n') return null;
+      if (ch === '[') inClass = true;
+      else if (ch === ']') inClass = false;
+      body += ch; j++;
+    }
+    if (j >= s.length || s[j] !== '/') return null;
+    j++;
+    while (j < s.length && /[gimsuy]/.test(s[j])) j++;
+    from = body;
+    i = j;
+  } else if (s[i] === '"' || s[i] === "'" || s[i] === '`') {
+    // String-form prefix: escape it so it can be used as a RegExp source.
+    const quote = s[i];
+    let j = i + 1;
+    let str = '';
+    while (j < s.length) {
+      const ch = s[j];
+      if (ch === '\\') { str += s[j + 1] ?? ''; j += 2; continue; }
+      if (ch === quote) break;
+      str += ch; j++;
+    }
+    if (j >= s.length) return null;
+    from = str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    i = j + 1;
+  } else {
+    return null;
+  }
+  skipWs();
+  if (s[i] !== ',') return null;
+  i++;
+  skipWs();
+  const quote = s[i];
+  if (quote !== '"' && quote !== "'" && quote !== '`') return null;
+  let j = i + 1;
+  let to = '';
+  while (j < s.length) {
+    const ch = s[j];
+    if (ch === '\\') { to += s[j + 1] ?? ''; j += 2; continue; }
+    if (ch === quote) break;
+    to += ch; j++;
+  }
+  if (j >= s.length) return null;
+  return { from, to };
+}
+
 function parseViteProxyEntries(content) {
   const marker = content.match(/\bproxy\s*:\s*\{/);
   if (!marker) return [];
@@ -176,8 +245,7 @@ function parseViteProxyEntries(content) {
       if (!obj) continue;
       const tm = obj.match(/\btarget\s*:\s*(['"`])([^'"`]+)\1/);
       if (tm) target = tm[2];
-      const rm = obj.match(/\brewrite\s*:[\s\S]*?\.replace\s*\(\s*\/([^/]+)\/[gimsuy]*\s*,\s*(['"`])([^'"`]*)\2\s*\)/);
-      if (rm) rewrite = { from: rm[1], to: rm[3] };
+      rewrite = parseRewriteReplace(obj);
     } else {
       const sm = value.match(/^(['"`])([^'"`]+)\1/);
       if (sm) target = sm[2];

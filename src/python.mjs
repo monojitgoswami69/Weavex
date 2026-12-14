@@ -589,7 +589,9 @@ for p in paths:
     if file_functions: file_meta['functions'] = file_functions
     if file_assignments: file_meta['assignments'] = file_assignments
     if file_meta: meta[p] = file_meta
-    by_file[p] = {'tree': tree, 'symbols': local, 'methods': class_methods, 'scopedSymbols': scoped_symbols, 'scopeTables': scope_tables, 'declarationIds': declaration_ids, 'table': root_tables[p]}
+    by_file[p] = {'tree': tree, 'symbols': local, 'methods': class_methods, 'scopedSymbols': scoped_symbols, 'scopeTables': scope_tables, 'declarationIds': declaration_ids, 'table': root_tables[p],
+        'classScopes': {(c['scope'] + '.' if c.get('scope') else '') + c['name'] for c in file_classes},
+        'fnScopes': {(f['scope'] + '.' if f.get('scope') else '') + f['name'] for f in file_functions}}
 
 # Resolve imports. An absolute import searches the valid roots of the importing file,
 # nearest first (contract: Python import resolution); a relative import addresses the
@@ -681,7 +683,16 @@ for p in paths:
                 imp_entry = {'kind': 'import', 'module': a.name, 'level': 0, 'names': [{'name': a.name, **({'asname': a.asname} if a.asname else {})}], 'line': node.lineno}
                 if target:
                     if target != p: edges.append({'source': file_ids[p], 'target': file_ids[target], 'label': 'imports', 'provenance': 'RESOLVED'})
-                    bindings.append({'scope': scope_str, 'local': a.asname or a.name.split('.')[0], 'target': target, 'symbol': '*'})
+                    binding = {'scope': scope_str, 'local': a.asname or a.name.split('.')[0], 'target': target, 'symbol': '*'}
+                    # import pkg.mod (no alias) binds the head package pkg; the
+                    # dotted tail still routes pkg.mod.fn through the leaf module.
+                    if not a.asname and '.' in a.name:
+                        head_target, _, _ = resolve_statement(p, a.name.split('.')[0], 0)
+                        if head_target:
+                            binding['target'] = head_target
+                            binding['dotted_module'] = a.name
+                            binding['leaf_target'] = target
+                    bindings.append(binding)
                     imp_entry['resolvedFile'] = target
                 else: unresolved_import(p, node, a.name, status, candidates)
                 file_imports.append(imp_entry)
@@ -746,11 +757,24 @@ def import_binding_in_scope(p, scope_str, name):
         if b['scope'] == scope_str and b['local'] == name: hit = b
     return hit
 
-def import_binding_for(p, scope_str, name):
-    # Nearest enclosing scope first, module scope last.
+def scope_chain_prefixes(p, scope_str):
+    # Lexical prefixes to search from a call site. Python skips class scopes when
+    # resolving names from inside a function body; a class body keeps its own scope.
     parts = scope_str.split('.') if scope_str else []
+    data = by_file.get(p) or {}
+    class_scopes = data.get('classScopes') or set()
+    in_function = scope_str in (data.get('fnScopes') or set())
+    prefixes = []
     for i in range(len(parts), -1, -1):
-        hit = import_binding_in_scope(p, '.'.join(parts[:i]), name)
+        prefix = '.'.join(parts[:i])
+        if in_function and prefix in class_scopes: continue
+        prefixes.append(prefix)
+    return prefixes
+
+def import_binding_for(p, scope_str, name):
+    # Nearest enclosing scope first, module scope last (class scopes skipped in functions).
+    for prefix in scope_chain_prefixes(p, scope_str):
+        hit = import_binding_in_scope(p, prefix, name)
         if hit is not None: return hit
     return None
 
@@ -759,6 +783,40 @@ def imported_symbol_target(imp, member=None):
     if not isinstance(target_data, dict): return None
     found = target_data.get('symbols', {}).get(member if member is not None else imp['symbol'], [])
     return found[0] if len(found) == 1 else None
+
+def imported_chain_target(imp, parts, source, seen=None):
+    # Follow an attribute chain through an imported module/package binding,
+    # routing an unaliased dotted import (import pkg.mod) through its leaf.
+    if seen is None: seen = set()
+    target = imp['target']
+    if imp.get('dotted_module'):
+        tail = imp['dotted_module'].split('.')[1:]
+        if len(parts) >= len(tail) and parts[:len(tail)] == tail:
+            target = imp['leaf_target']
+            parts = parts[len(tail):]
+    if not parts: return None
+    key = (target, tuple(parts))
+    if key in seen or len(seen) > 16: return None
+    seen = seen | {key}
+    data = by_file.get(target)
+    if not isinstance(data, dict): return None
+    found = data['symbols'].get(parts[0], [])
+    if len(parts) == 1:
+        return found[0] if len(found) == 1 else None
+    if len(found) == 1 and found[0].startswith('class:') and len(parts) == 2:
+        m = data['methods'].get(found[0].split(':')[-1], {}).get(parts[1], [])
+        return m[0] if len(m) == 1 else None
+    sub_imp = import_binding_for(target, '', parts[0])
+    if sub_imp and sub_imp['symbol'] == '*':
+        nxt = imported_chain_target(sub_imp, parts[1:], source, seen)
+        if nxt: return nxt
+    pkg_dir = target[:-len('/__init__.py')] if target.endswith('/__init__.py') else (target if not target.endswith('.py') else None)
+    if pkg_dir is not None and len(parts) >= 2:
+        child = member_module(pkg_dir, parts[0])
+        if child and in_scope(source, child):
+            nxt = imported_chain_target({'target': child, 'symbol': '*'}, parts[1:], source, seen)
+            if nxt: return nxt
+    return None
 
 # Record calls, route declarations, and simple lexical/module links.
 for p in paths:
@@ -1067,10 +1125,11 @@ for c in calls:
         if symbol.get('local') or symbol.get('parameter'):
             found = data['scopedSymbols'].get(c.get('scope', ''), {}).get(name, [])
         elif symbol.get('free'):
-            enclosing = c.get('scope', '').split('.')[:-1]
-            while enclosing and not found:
-                found = data['scopedSymbols'].get('.'.join(enclosing), {}).get(name, [])
-                enclosing.pop()
+            # A free variable binds in an enclosing FUNCTION scope; class scopes
+            # are skipped (prefixes[0] is the current scope, the rest enclose it).
+            for prefix in scope_chain_prefixes(p, c.get('scope', ''))[1:]:
+                found = data['scopedSymbols'].get(prefix, {}).get(name, [])
+                if found: break
         elif not symbol or symbol.get('global'):
             found = symbols.get(name, [])
             if not found:
@@ -1081,8 +1140,8 @@ for c in calls:
                     resolved = imported_symbol_target(imp)
                     if resolved: target=resolved; provenance='RESOLVED'
         if not target and len(found) == 1: target = found[0]
-    elif len(callee) == 2:
-        if callee[0] in ('self','cls') and c.get('class'):
+    elif len(callee) >= 2:
+        if len(callee) == 2 and callee[0] in ('self','cls') and c.get('class'):
             found=data['methods'].get(c['class'],{}).get(callee[1],[])
             if len(found)==1: target=found[0]
         sym = c.get('symbol') or {}
@@ -1093,9 +1152,9 @@ for c in calls:
         else:
             imp = import_binding_for(p, c.get('scope', ''), callee[0])
         if not target and imp and imp['symbol'] == '*':
-            resolved = imported_symbol_target(imp, callee[1])
+            resolved = imported_chain_target(imp, callee[1:], p)
             if resolved: target=resolved; provenance='RESOLVED'
-        if not target and callee[0] in symbols:
+        if not target and len(callee) == 2 and callee[0] in symbols:
             classes=[x for x in symbols[callee[0]] if x.startswith('class:')]
             if len(classes)==1:
                 class_name=classes[0].split(':')[-1]
@@ -1311,7 +1370,9 @@ async function resolveWithPyright(files, facts, model, overallMs = 12000) {
         // A semantic result obeys the same scope and ambiguity rules as an import.
         if (!model.allows(r.q.file, name) || facts.ambiguous?.[r.q.file]?.includes(name)) continue;
         const target = nodeByFileLine.get(`${name}:${loc.range?.start?.line + 1}`);
-        if (target && target !== r.q.from) out.push({ source: r.q.from, target, label: 'calls', provenance: 'RESOLVED' });
+        // Carry the query's call site so unresolved suppression matches the exact
+        // source+line (a line-less RESOLVED edge would leave a phantom unresolved).
+        if (target && target !== r.q.from) out.push({ source: r.q.from, target, label: 'calls', provenance: 'RESOLVED', line: r.q.line });
       }
     }
     return { edges: out, failedQueries: lookupFailures.length };

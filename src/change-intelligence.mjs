@@ -61,7 +61,7 @@ function scanStringLiteral(text, start) {
 // not division. Plain identifiers/numbers instead end an expression (division).
 const KEYWORDS_BEFORE_REGEX = new Set([
   'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void',
-  'throw', 'case', 'do', 'else', 'yield', 'await',
+  'throw', 'case', 'do', 'else', 'yield', 'await', 'default',
 ]);
 
 /**
@@ -120,10 +120,14 @@ function stripJsComments(text) {
     if (ch === '/' && text[i + 1] === '/') {
       while (i < n && text[i] !== '\n') i++; // line comment (never a regex opening)
     } else if (ch === '/' && text[i + 1] === '*') {
-      i += 2;
-      while (i < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
-      i = Math.min(n, i + 2);
-      out += ' '; // block comment (never a regex opening)
+      // Block comment. Require a matching '*/': an unterminated '/*' is either a
+      // syntax error or a misidentified regex-inner, so emit it verbatim rather than
+      // swallow real code to EOF (safety net for the H2/C-H2-01/D-H2-01 class — the
+      // unsafe direction is dropping code, never preserving it).
+      let j = i + 2;
+      while (j < n && !(text[j] === '*' && text[j + 1] === '/')) j++;
+      if (j < n) { i = j + 2; out += ' '; }
+      else { out += ch; i++; lastKind = 'operator'; }
     } else if (ch === '/' && lastKind !== 'value') {
       // Regex literal: scan the WHOLE unit so an inner '/' or '/*' cannot open a
       // spurious comment that swallows code and hides a breaking change.

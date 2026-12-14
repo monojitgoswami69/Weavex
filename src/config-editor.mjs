@@ -502,7 +502,7 @@ function scanTomlLines(rawText) {
     const line = lines[idx];
     if (inMultiline) {
       if (line.includes(inMultiline)) inMultiline = null;
-      states.push({ idx, clean: '', skipped: true, bracketDepth, error: null });
+      states.push({ idx, clean: '', skipped: true, bracketDepth, inMultiline, error: null });
       continue;
     }
 
@@ -561,7 +561,7 @@ function scanTomlLines(rawText) {
     const error = (inSingle || inDouble || bracketDepth < 0)
       ? `Malformed TOML syntax on line ${idx + 1}`
       : null;
-    states.push({ idx, clean: trimmed.trim(), skipped: false, bracketDepth, error });
+    states.push({ idx, clean: trimmed.trim(), skipped: false, bracketDepth, inMultiline, error });
   }
 
   return { states, final: { inMultiline, bracketDepth } };
@@ -661,7 +661,16 @@ function parseTomlHeaderKeys(line) {
   const arrayTable = clean.startsWith('[[') && clean.endsWith(']]');
   if (!arrayTable && !(clean.startsWith('[') && clean.endsWith(']'))) return null;
   const inner = clean.slice(arrayTable ? 2 : 1, arrayTable ? -2 : -1);
+  const keys = splitTomlKeyPath(inner);
+  return keys ? { keys, arrayTable } : null;
+}
 
+/**
+ * Tokenize a dotted TOML key path into canonical (unquoted) segments. Shared by
+ * table headers and dotted-key assignments so both recognize quoted keys and
+ * compare canonically (D-CFG-01). Returns null on malformed input.
+ */
+function splitTomlKeyPath(inner) {
   const keys = [];
   let i = 0;
   const n = inner.length;
@@ -703,7 +712,7 @@ function parseTomlHeaderKeys(line) {
     if (inner[i] !== '.') return null;
     i++;
   }
-  return keys.length ? { keys, arrayTable } : null;
+  return keys.length ? keys : null;
 }
 
 /**
@@ -711,22 +720,47 @@ function parseTomlHeaderKeys(line) {
  * or null. Repeated `[[array]]` tables are legal; re-declaring a `[table]`
  * (including via a quoted key that canonicalizes to the same path) is invalid
  * TOML that validateTomlSyntax alone does not catch (C-CFG-01).
+ * Also flags a `[table]` header that re-declares a table created implicitly by
+ * dotted keys or an inline table, or extends an inline table (D-CFG-01).
  */
 function findDuplicateTomlTable(rawText) {
-  const { states } = scanTomlLines(rawText);
-  const seen = new Map(); // canonical path -> 'table' | 'array'
-  for (const st of states) {
+  const text = String(rawText ?? '');
+  const lines = text.split(/\r?\n/);
+  const { states } = scanTomlLines(text);
+  const seen = new Map(); // explicit canonical path -> 'table' | 'array'
+  const dottedCreated = new Set(); // paths created as intermediates of dotted keys
+  const inlinePaths = new Set(); // paths assigned a (closed) inline table
+  const pathStr = (keys) => JSON.stringify(keys);
+  const hasInlinePrefix = (keys) => {
+    for (let i = 1; i < keys.length; i++) if (inlinePaths.has(pathStr(keys.slice(0, i)))) return true;
+    return false;
+  };
+  let context = [];
+  for (let i = 0; i < lines.length; i++) {
+    const st = states[i];
     if (st.skipped || st.error) continue;
-    if (st.bracketDepth !== 0 || !st.clean.startsWith('[')) continue;
-    const header = parseTomlHeaderKeys(st.clean);
-    if (!header) continue;
-    const path = JSON.stringify(header.keys);
-    const kind = header.arrayTable ? 'array' : 'table';
-    const prev = seen.get(path);
-    if (prev !== undefined && (prev === 'table' || kind === 'table')) {
-      return header.keys.join('.');
+    const depthBefore = i > 0 ? states[i - 1].bracketDepth : 0;
+    const multilineBefore = i > 0 ? states[i - 1].inMultiline : null;
+    if (depthBefore !== 0 || multilineBefore) continue;
+    const header = tomlHeaderAt(states, i);
+    if (header) {
+      context = header.keys;
+      const path = pathStr(header.keys);
+      const kind = header.arrayTable ? 'array' : 'table';
+      const prev = seen.get(path);
+      if (prev !== undefined && (prev === 'table' || kind === 'table')) return header.keys.join('.');
+      if (dottedCreated.has(path) || inlinePaths.has(path) || hasInlinePrefix(header.keys)) return header.keys.join('.');
+      if (prev === undefined) seen.set(path, kind);
+      continue;
     }
-    if (prev === undefined) seen.set(path, kind);
+    const asg = parseTomlAssignment(st.clean);
+    if (!asg) continue;
+    let end = i;
+    while (end + 1 < lines.length && (states[end].bracketDepth > 0 || states[end].inMultiline)) end++;
+    const full = [...context, ...asg.keys];
+    if (asg.inline) inlinePaths.add(pathStr(full));
+    for (let k = 1; k < asg.keys.length; k++) dottedCreated.add(pathStr([...context, ...asg.keys.slice(0, k)]));
+    i = end;
   }
   return null;
 }
@@ -740,6 +774,171 @@ function tomlHeaderAt(states, i) {
   const st = states[i];
   if (!st || st.skipped || st.error || st.bracketDepth !== 0 || !st.clean.startsWith('[')) return null;
   return parseTomlHeaderKeys(st.clean);
+}
+
+/**
+ * Parse a comment-stripped TOML assignment (`key.path = value`) into canonical
+ * key segments plus the raw value text. Quote-aware: `=` inside a quoted key is
+ * not the separator. Returns null when the line is not an assignment.
+ */
+function parseTomlAssignment(clean) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let eq = -1;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inSingle) { if (ch === '\'') inSingle = false; continue; }
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === '\'') inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '=') { eq = i; break; }
+  }
+  if (eq < 0) return null;
+  const keys = splitTomlKeyPath(clean.slice(0, eq).trim());
+  if (!keys) return null;
+  const valueText = clean.slice(eq + 1).trim();
+  return { keys, valueText, inline: valueText.startsWith('{') };
+}
+
+/**
+ * Collect explicit headers and top-level assignments (with multiline-value spans)
+ * in document order, resolving each assignment's full canonical key path against
+ * its current table context. Implicit tables created by dotted keys / inline
+ * tables are derived from these assignments (D-CFG-01).
+ */
+function collectTomlDefinitions(rawText) {
+  const text = String(rawText ?? '');
+  const lines = text.split(/\r?\n/);
+  const { states } = scanTomlLines(text);
+  const headers = [];
+  const assignments = [];
+  let context = [];
+  for (let i = 0; i < lines.length; i++) {
+    const st = states[i];
+    if (st.skipped || st.error) continue;
+    const depthBefore = i > 0 ? states[i - 1].bracketDepth : 0;
+    const multilineBefore = i > 0 ? states[i - 1].inMultiline : null;
+    if (depthBefore !== 0 || multilineBefore) continue; // continuation of a multiline value
+    const header = tomlHeaderAt(states, i);
+    if (header) {
+      context = header.keys;
+      headers.push({ idx: i, keys: header.keys, arrayTable: header.arrayTable });
+      continue;
+    }
+    const asg = parseTomlAssignment(st.clean);
+    if (!asg) continue;
+    let end = i;
+    while (end + 1 < lines.length && (states[end].bracketDepth > 0 || states[end].inMultiline)) end++;
+    const valueLines = [asg.valueText];
+    for (let k = i + 1; k <= end; k++) valueLines.push(states[k].clean);
+    assignments.push({
+      startLine: i,
+      endLine: end + 1,
+      context: [...context],
+      keys: [...context, ...asg.keys],
+      relKeys: asg.keys,
+      inline: asg.inline,
+      valueText: valueLines.join('\n').trim(),
+    });
+    i = end;
+  }
+  return { lines, states, headers, assignments };
+}
+
+/**
+ * Best-effort split of a single-line-oriented TOML inline table into its
+ * top-level `key = value` pairs (quote/bracket aware). Used only to read
+ * command/args/enabled from an implicit inline-table server entry.
+ */
+function parseTomlInlineTable(valueText) {
+  const out = {};
+  if (!valueText.startsWith('{')) return out;
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  const parts = [];
+  let cur = '';
+  for (let i = 1; i < valueText.length; i++) {
+    const ch = valueText[i];
+    if (inSingle) { cur += ch; if (ch === '\'') inSingle = false; continue; }
+    if (inDouble) {
+      cur += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === '\'') { inSingle = true; cur += ch; continue; }
+    if (ch === '"') { inDouble = true; cur += ch; continue; }
+    if (ch === '{' || ch === '[') { depth++; cur += ch; continue; }
+    if (ch === '}' || ch === ']') {
+      if (ch === '}' && depth === 0) { if (cur.trim()) parts.push(cur); break; }
+      depth--; cur += ch; continue;
+    }
+    if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  for (const part of parts) {
+    const asg = parseTomlAssignment(part.trim());
+    if (asg && asg.keys.length === 1) out[asg.keys[0]] = asg.valueText;
+  }
+  return out;
+}
+
+function applyTomlEntryValues(entry, cmdVal, argsVal, enVal) {
+  if (cmdVal !== undefined) {
+    const m = /^\s*("(?:[^"\\]|\\.)*")/.exec(cmdVal);
+    if (m) { try { entry.command = JSON.parse(m[1]); } catch {} }
+  }
+  if (argsVal !== undefined) {
+    const m = /^\s*(\[[\s\S]*\])/.exec(argsVal);
+    if (m) { try { entry.args = JSON.parse(m[1]); } catch {} }
+  }
+  if (enVal !== undefined) {
+    const m = /^\s*(true|false)\b/.exec(enVal);
+    if (m) entry.enabled = m[1] === 'true';
+  }
+}
+
+/** Read command/args/enabled from implicit (dotted / inline-table) definitions. */
+function extractImplicitTomlEntry(defs) {
+  const entry = {};
+  for (const def of defs) {
+    if (def.kind === 'inline') {
+      const tbl = parseTomlInlineTable(def.valueText);
+      applyTomlEntryValues(entry, tbl.command, tbl.args, tbl.enabled);
+    } else if (def.kind === 'dotted' && def.keys.length === 3) {
+      const rel = def.keys[2];
+      if (rel === 'command') applyTomlEntryValues(entry, def.valueText, undefined, undefined);
+      else if (rel === 'args') applyTomlEntryValues(entry, undefined, def.valueText, undefined);
+      else if (rel === 'enabled') applyTomlEntryValues(entry, undefined, undefined, def.valueText);
+    }
+  }
+  return entry;
+}
+
+/**
+ * Implicit definitions of `mcp_servers.<serverName>` via dotted keys or an inline
+ * table, excluding assignments already inside an explicit weavex section/subtable.
+ * kind: 'dotted' (weavex.<key> = ...), 'inline' (weavex = { ... }), or 'scalar'
+ * (weavex = <non-table>, a conflicting definition that must be refused).
+ */
+function implicitTomlMcpDefs(assignments, serverName) {
+  const defs = [];
+  for (const a of assignments) {
+    if (!(a.keys[0] === 'mcp_servers' && a.keys[1] === serverName)) continue;
+    if (a.context.length >= 2 && a.context[0] === 'mcp_servers' && a.context[1] === serverName) continue;
+    const kind = a.keys.length === 2 ? (a.inline ? 'inline' : 'scalar') : 'dotted';
+    defs.push({ ...a, kind });
+  }
+  return defs;
 }
 
 /**
@@ -788,12 +987,31 @@ export function parseTomlMcpSection(rawText, serverName = 'weavex') {
     if (enM) entry.enabled = enM[1] === 'true';
   }
 
+  const explicitExists = foundStart >= 0;
+  // Recognize implicit definitions (dotted keys / inline table) so install does
+  // not append a conflicting header and removal does not silently no-op (D-CFG-01).
+  const { assignments } = collectTomlDefinitions(rawText);
+  const implicitDefs = implicitTomlMcpDefs(assignments, serverName);
+  if (!explicitExists && implicitDefs.length) {
+    return {
+      ok: true,
+      exists: true,
+      implicit: true,
+      // Bounding span of the (possibly non-contiguous) implicit definitions.
+      startLine: Math.min(...implicitDefs.map((d) => d.startLine)),
+      endLine: Math.max(...implicitDefs.map((d) => d.endLine)),
+      entry: extractImplicitTomlEntry(implicitDefs),
+      implicitDefs,
+    };
+  }
   return {
     ok: true,
-    exists: foundStart >= 0,
+    exists: explicitExists,
+    implicit: false,
     startLine: foundStart,
     endLine: foundEnd,
-    entry: foundStart >= 0 ? entry : null,
+    entry: explicitExists ? entry : null,
+    implicitDefs,
   };
 }
 
@@ -830,13 +1048,22 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
   const parsed = parseTomlMcpSection(text, serverName);
   if (!parsed.ok) return { ok: false, error: parsed.error };
 
+  // A non-table scalar assigned to the server key is a conflicting definition:
+  // refuse rather than corrupt or silently no-op (D-CFG-01).
+  if (parsed.implicitDefs.some((d) => d.kind === 'scalar')) {
+    return { ok: false, error: `Refused: "mcp_servers.${serverName}" is assigned a non-table value in TOML` };
+  }
+
   const removing = entry == null;
   if (removing) {
     if (!parsed.exists) return { ok: true, changed: false, nextText: text };
-    // Remove all occurrences (or primary block) cleanly
+    // Remove explicit sections/sub-tables AND implicit (dotted/inline) definitions.
+    const skip = new Set();
+    for (const d of parsed.implicitDefs) for (let k = d.startLine; k < d.endLine; k++) skip.add(k);
     let nextLines = [];
     let inTarget = false;
     for (let i = 0; i < lines.length; i++) {
+      if (skip.has(i)) continue;
       const l = lines[i];
       const h = tomlHeaderAt(states, i);
       if (h) {
@@ -861,7 +1088,13 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
     return { ok: true, changed: nextText !== text, nextText };
   }
 
-  // Replace existing section in-place (preserving surrounding comments & tables)
+  // Mixed explicit header + implicit dotted/inline definitions is already-invalid
+  // TOML that cannot be safely replaced in place; refuse rather than corrupt.
+  if (!parsed.implicit && parsed.implicitDefs.length) {
+    return { ok: false, error: `Refused: "mcp_servers.${serverName}" is defined both explicitly and implicitly in TOML` };
+  }
+
+  // Idempotent: a semantically identical entry makes no change (explicit or implicit).
   const desiredEnabled = entry.enabled ?? true;
   if (
     parsed.entry?.command === entry.command &&
@@ -871,6 +1104,22 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
     return { ok: true, changed: false, nextText: text };
   }
 
+  if (parsed.implicit) {
+    // Convert the implicit definition to one explicit section: drop the implicit
+    // lines and append a single [mcp_servers.<name>] block. Appending at the end
+    // never re-declares an existing table or changes other keys' table context.
+    const skip = new Set();
+    for (const d of parsed.implicitDefs) for (let k = d.startLine; k < d.endLine; k++) skip.add(k);
+    const base = lines.filter((_, i) => !skip.has(i)).join('\n').replace(/\s*$/, '');
+    const nextText = base ? `${base}\n\n${block}\n` : `${block}\n`;
+    const recheck = validateTomlSyntax(nextText);
+    if (!recheck.ok) return { ok: false, error: recheck.error };
+    const dup = findDuplicateTomlTable(nextText);
+    if (dup) return { ok: false, error: `Refused invalid TOML result: duplicate table [${dup}]` };
+    return { ok: true, changed: nextText !== text, nextText };
+  }
+
+  // Replace existing explicit section in-place (preserving surrounding comments & tables)
   const before = lines.slice(0, parsed.startLine).join('\n').replace(/\s*$/, '');
   const after = lines.slice(parsed.endLine).join('\n').replace(/^\n+/, '');
   const parts = [before, block, after].filter(Boolean);
