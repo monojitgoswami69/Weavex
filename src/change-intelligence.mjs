@@ -312,12 +312,26 @@ function extractJsDeclSignatureMap(graph, files) {
         }
       }
       if (stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
-        if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) exported.add(stmt.name.text);
-        if (ts.isVariableStatement(stmt)) {
-          for (const d of stmt.declarationList.declarations) {
-            if (ts.isIdentifier(d.name)) exported.add(d.name.text);
+        // H-DIFF-01/H-DIFF-02: the PUBLIC name of a default export is 'default', not the
+        // local binding name. Recording the local name hid removed default exports (the
+        // import side records imported:'default') and — after G-DIFF-01 made the named-export
+        // side record 'default' for `export { impl as default }` — fabricated breaks on benign
+        // rewrites between `export default function impl` and `export { impl as default }`.
+        const isDefault = stmt.modifiers.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+        if (isDefault) {
+          exported.add('default');
+        } else {
+          if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) exported.add(stmt.name.text);
+          if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+              if (ts.isIdentifier(d.name)) exported.add(d.name.text);
+            }
           }
         }
+      }
+      // H-DIFF-01: `export default <expr>` (ExportAssignment, not `export =`) also exports 'default'.
+      if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+        exported.add('default');
       }
       if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
         // G-DIFF-01: the PUBLIC export name is el.name (for `export { local as exported }`,

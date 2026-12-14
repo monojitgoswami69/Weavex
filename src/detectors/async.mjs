@@ -1243,7 +1243,11 @@ export function detectAsync(files, graph, builder, options = {}) {
     // Tasks are indexed per file (and per name) so a caller resolves through its
     // own import binding / application scope, never a global last-wins name map
     // that would cross application boundaries on a name collision.
-    const celeryTasksByFile = new Map(); // file -> Map<funcName|taskName, jobId>
+    // Per-file task tables with SEPARATE namespaces: `funcs` maps function names to
+    // jobs (the DELAY path resolves function objects), `names` maps registered custom
+    // name= strings to jobs (the BEAT path resolves task names). A shared namespace
+    // would let a custom name= clobber another task's function-name key.
+    const celeryTasksByFile = new Map(); // file -> { funcs: Map<funcName, jobId>, names: Map<customName, jobId> }
     const pyMetaByFile = new Map();
     const appModel = applicationModel(allFiles, graph);
     // Import-legitimacy model: a caller may link to a task in its own application or
@@ -1400,10 +1404,10 @@ export function detectAsync(files, graph, builder, options = {}) {
                 method: `@${decorator}`,
                 detail: `Defines Celery task '${taskName}'`,
               });
-              let fileTasks = celeryTasksByFile.get(file);
-              if (!fileTasks) celeryTasksByFile.set(file, fileTasks = new Map());
-              fileTasks.set(funcName, jobId);
-              if (nameArg) fileTasks.set(nameArg[1], jobId);
+              let entry = celeryTasksByFile.get(file);
+              if (!entry) celeryTasksByFile.set(file, entry = { funcs: new Map(), names: new Map() });
+              entry.funcs.set(funcName, jobId);
+              if (nameArg) entry.names.set(nameArg[1], jobId);
             }
             break;
           }
@@ -1481,22 +1485,22 @@ export function detectAsync(files, graph, builder, options = {}) {
       if (moduleParts.length) {
         const moduleFile = resolveBoundModuleFile(callerFile, moduleParts);
         if (moduleFile) {
-          const j = celeryTasksByFile.get(moduleFile)?.get(funcName);
+          const j = celeryTasksByFile.get(moduleFile)?.funcs.get(funcName);
           if (j) return j; // exclusive: a qualified receiver is never the own task
           // The bound module re-exports the function from another module.
           const reexport = pyImportBindings.get(moduleFile)?.get(funcName);
           if (reexport && reexport.symbol !== '*') {
-            const rj = celeryTasksByFile.get(reexport.file)?.get(reexport.symbol);
+            const rj = celeryTasksByFile.get(reexport.file)?.funcs.get(reexport.symbol);
             if (rj) return rj;
           }
         }
         // Re-export package / star re-export / unbound module: allows-gated FUNCTION
         // name search, excluding the caller's own file (qualified anti-override).
         const matches = new Map();
-        for (const [taskFile, tasks] of celeryTasksByFile) {
+        for (const [taskFile, entry] of celeryTasksByFile) {
           if (taskFile === callerFile) continue;
           if (!importModel.allows(callerFile, taskFile)) continue;
-          const j = tasks.get(funcName);
+          const j = entry.funcs.get(funcName);
           if (j) matches.set(j, taskFile);
         }
         return pickJob(matches, callerOwner);
@@ -1505,15 +1509,15 @@ export function detectAsync(files, graph, builder, options = {}) {
       // Bare unqualified function name.
       const binding = pyImportBindings.get(callerFile)?.get(funcName);
       if (binding && binding.symbol !== '*') {
-        const j = celeryTasksByFile.get(binding.file)?.get(binding.symbol);
+        const j = celeryTasksByFile.get(binding.file)?.funcs.get(binding.symbol);
         if (j) return j;
       }
-      const own = celeryTasksByFile.get(callerFile)?.get(funcName);
+      const own = celeryTasksByFile.get(callerFile)?.funcs.get(funcName);
       if (own) return own;
       const matches = new Map();
-      for (const [taskFile, tasks] of celeryTasksByFile) {
+      for (const [taskFile, entry] of celeryTasksByFile) {
         if (!importModel.allows(callerFile, taskFile)) continue;
-        const j = tasks.get(funcName);
+        const j = entry.funcs.get(funcName);
         if (j) matches.set(j, taskFile);
       }
       return pickJob(matches, callerOwner);
@@ -1534,11 +1538,12 @@ export function detectAsync(files, graph, builder, options = {}) {
       if (!funcName) return null;
       const callerOwner = ownerOf(appModel, callerFile);
 
-      // 1. Exact registered custom task-name key (full dotted string), import-legitimate.
+      // 1. Exact registered CUSTOM task-name key (full dotted string), import-legitimate.
+      //    Only the names namespace: a bare function-name key is not a registered name.
       const fullMatches = new Map();
-      for (const [taskFile, tasks] of celeryTasksByFile) {
+      for (const [taskFile, entry] of celeryTasksByFile) {
         if (!importModel.allows(callerFile, taskFile)) continue;
-        const j = tasks.get(full);
+        const j = entry.names.get(full);
         if (j) fullMatches.set(j, taskFile);
       }
       const exact = pickJob(fullMatches, callerOwner);
@@ -1548,18 +1553,18 @@ export function detectAsync(files, graph, builder, options = {}) {
       if (moduleParts.length) {
         const moduleFile = resolveBoundModuleFile(callerFile, moduleParts) ?? mapModulePath(callerFile, moduleParts);
         if (moduleFile && importModel.allows(callerFile, moduleFile)) {
-          const tasks = celeryTasksByFile.get(moduleFile);
-          const j = tasks?.get(funcName) ?? tasks?.get(full);
+          const j = celeryTasksByFile.get(moduleFile)?.funcs.get(funcName);
           if (j) return j;
         }
         return null; // qualified: no alphabetical guess, no own-task override
       }
 
-      // 3. Genuinely unqualified task name: function/custom key, import-legitimate.
+      // 3. Genuinely unqualified task name with no registered custom name: fall back to
+      //    function-name keys (custom names already preferred in step 1), import-legitimate.
       const nameMatches = new Map();
-      for (const [taskFile, tasks] of celeryTasksByFile) {
+      for (const [taskFile, entry] of celeryTasksByFile) {
         if (!importModel.allows(callerFile, taskFile)) continue;
-        const j = tasks.get(funcName);
+        const j = entry.funcs.get(funcName);
         if (j) nameMatches.set(j, taskFile);
       }
       return pickJob(nameMatches, callerOwner);
