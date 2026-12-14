@@ -164,6 +164,66 @@ function stripJsComments(text) {
   return out;
 }
 
+/** Map a file extension to a TypeScript ScriptKind so JSX text is parsed as JSX, not JS (E-H2-02). */
+function scriptKindForExt(ext) {
+  return ext === '.tsx' ? ts.ScriptKind.TSX
+    : ext === '.jsx' ? ts.ScriptKind.JSX
+    : ['.js', '.mjs', '.cjs'].includes(ext) ? ts.ScriptKind.JS
+    : ts.ScriptKind.TS;
+}
+
+/**
+ * Identify TRUE comment ranges with the TypeScript parser (E-H2-01 / E-H2-02).
+ *
+ * The hand-rolled lexer (stripJsComments) keeps finding new paths where it drops real
+ * code — regex literals inside template `${...}` interpolation, JSX text children that
+ * look like `/*` or `//`, etc. — hiding genuine breaking changes as "formatting-only".
+ * The parser already distinguishes comments from regex literals, string/template bodies
+ * and JSX text, so we remove ONLY the ranges it reports as comment trivia.
+ *
+ * Comments are collected as leading trivia at every token's full start AND trailing
+ * trivia at every token's end (walking getChildren so punctuation tokens are included,
+ * which captures same-line trailing and inner comments). The standalone trivia scanner
+ * does not know JSX context, so a trailing scan at a JSX opening tag's `>` can misread
+ * the following JSX TEXT as a block comment; any collected range overlapping a JsxText
+ * token span is therefore discarded (real comments never overlap JSX text). The unsafe
+ * direction is dropping code, so this never removes anything the parser did not report.
+ */
+function collectTrueCommentRanges(text, ext) {
+  const sf = ts.createSourceFile(`normalize${ext}`, text, ts.ScriptTarget.Latest, true, scriptKindForExt(ext));
+  const ranges = [];
+  const seen = new Set();
+  const jsxTextSpans = [];
+  const add = (pos, end) => {
+    const key = `${pos}:${end}`;
+    if (!seen.has(key)) { seen.add(key); ranges.push([pos, end]); }
+  };
+  const visit = (node) => {
+    if (node.kind === ts.SyntaxKind.JsxText) jsxTextSpans.push([node.getStart(sf), node.getEnd()]);
+    ts.forEachLeadingCommentRange(sf.text, node.getFullStart(), add);
+    ts.forEachTrailingCommentRange(sf.text, node.getEnd(), add);
+    for (const child of node.getChildren(sf)) visit(child);
+  };
+  visit(sf);
+  return ranges
+    .filter(([s, e]) => !jsxTextSpans.some(([js, je]) => s < je && e > js))
+    .sort((a, b) => a[0] - b[0]);
+}
+
+/** Remove only true comment ranges, then collapse whitespace (AST_EXTS formatting-only path). */
+function stripCommentsViaAst(text, ext) {
+  const ranges = collectTrueCommentRanges(text, ext);
+  let out = '';
+  let last = 0;
+  for (const [s, e] of ranges) {
+    if (e <= last) continue; // already covered (defensive against overlaps)
+    out += text.slice(last, Math.max(s, last)) + ' ';
+    last = e;
+  }
+  out += text.slice(last);
+  return out.replace(/\s+/g, ' ').trim();
+}
+
 /** Strip comments & normalize whitespace for formatting-only edit suppression. */
 function normalizeCodeNoise(text, ext = '') {
   if (typeof text !== 'string') return '';
@@ -172,6 +232,15 @@ function normalizeCodeNoise(text, ext = '') {
       .replace(/^[ \t]*#.*$/gm, '')
       .replace(/\s+/g, ' ')
       .trim();
+  }
+  // For JS/TS-family files use the parser to strip ONLY true comments (E-H2-01/E-H2-02):
+  // regex literals, template interpolation and JSX text can never be mistaken for comments.
+  if (AST_EXTS.has(ext)) {
+    try {
+      return stripCommentsViaAst(text, ext);
+    } catch {
+      // Unexpected parser failure: fall back to the conservative lexer below (preserves code).
+    }
   }
   return stripJsComments(text)
     .replace(/\s+/g, ' ')
@@ -189,11 +258,7 @@ function getAstCache(files) {
       cache.set(f, null);
       return null;
     }
-    const kind = ext === '.tsx' ? ts.ScriptKind.TSX
-      : ext === '.jsx' ? ts.ScriptKind.JSX
-      : ['.js', '.mjs', '.cjs'].includes(ext) ? ts.ScriptKind.JS
-      : ts.ScriptKind.TS;
-    const sf = ts.createSourceFile(f, String(text), ts.ScriptTarget.Latest, true, kind);
+    const sf = ts.createSourceFile(f, String(text), ts.ScriptTarget.Latest, true, scriptKindForExt(ext));
     cache.set(f, sf);
     return sf;
   };
@@ -327,6 +392,74 @@ function countCallArgumentsAtLine(sf, line, calleeName) {
   };
   visit(sf);
   return argCount;
+}
+
+/**
+ * E-DIFF-01: true if an Identifier DECLARES a binding rather than referencing one.
+ * Used so an unrelated declaration that happens to share a renamed-away old name is
+ * not mistaken for an un-migrated reference to the renamed symbol.
+ */
+function isBindingDeclarationName(id) {
+  const p = id.parent;
+  if (!p) return false;
+  if ((ts.isFunctionDeclaration(p) || ts.isFunctionExpression(p) || ts.isClassDeclaration(p) || ts.isClassExpression(p)) && p.name === id) return true;
+  if ((ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isBindingElement(p)) && p.name === id) return true;
+  if ((ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p) || ts.isExportSpecifier(p)) && p.name === id) return true;
+  if ((ts.isPropertyDeclaration(p) || ts.isPropertySignature(p) || ts.isMethodDeclaration(p) || ts.isMethodSignature(p) || ts.isPropertyAssignment(p)) && p.name === id) return true;
+  if ((ts.isEnumMember(p) || ts.isTypeAliasDeclaration(p) || ts.isInterfaceDeclaration(p) || ts.isEnumDeclaration(p) || ts.isModuleDeclaration(p) || ts.isTypeParameterDeclaration(p)) && p.name === id) return true;
+  return false;
+}
+
+/** Innermost surviving declaration node covering file:line (for rename consumer attribution). */
+function enclosingDeclarationNode(graph, file, line, declarationTypes) {
+  let best = null;
+  let bestSpan = Infinity;
+  for (const n of graph?.nodes ?? []) {
+    if (clean(n.file) !== file || !declarationTypes.has(canonicalLabel(n.type))) continue;
+    const start = n.line ?? 1;
+    const end = n.endLine ?? start;
+    if (line >= start && line <= end && end - start < bestSpan) { best = n; bestSpan = end - start; }
+  }
+  return best;
+}
+
+/**
+ * E-DIFF-01: find surviving consumers that still reference a renamed-away OLD name.
+ *
+ * A confident rename (diff.mjs detectRenames) was previously treated as fully benign:
+ * the old node is filtered out of `removed`, so the removed-used break check never ran
+ * and callers still using the old name were silently left broken (ReferenceError at
+ * runtime). Cross-file internal references have no graph `calls` edge, so we scan the
+ * surviving AFTER source with the parser for identifier references to the old name
+ * (comments/strings/JSX text are excluded by the AST; binding declarations are excluded
+ * so an unrelated same-named symbol is not blamed). A genuinely migrated rename has no
+ * surviving reference to the old name and yields no consumers (stays benign).
+ */
+function findUnmigratedRenameConsumers(rename, afterGraph, afterFiles, getSf, declarationTypes) {
+  const oldName = rename.fromName;
+  if (!oldName || oldName === rename.toName) return [];
+  const consumers = [];
+  const seen = new Set();
+  for (const [file, text] of Object.entries(afterFiles ?? {})) {
+    if (typeof text !== 'string' || !text.includes(oldName)) continue; // cheap pre-filter; AST confirms exact identifiers
+    const ext = path.posix.extname(file).toLowerCase();
+    if (!AST_EXTS.has(ext) || file.endsWith('.d.ts')) continue;
+    const sf = getSf(file);
+    if (!sf) continue;
+    const visit = (node) => {
+      if (ts.isIdentifier(node) && node.text === oldName && !isBindingDeclarationName(node)) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        const owner = enclosingDeclarationNode(afterGraph, file, line, declarationTypes);
+        const consumer = owner
+          ? { id: owner.id, name: owner.name ?? owner.id, file, line: owner.line ?? line }
+          : { id: `file:${file}`, name: file, file, line };
+        if (!seen.has(consumer.id)) { seen.add(consumer.id); consumers.push(consumer); }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return consumers;
 }
 
 /**
@@ -697,6 +830,40 @@ export function buildChangeReport({
         }
       }
     }
+  }
+
+  // E-DIFF-01: a confident rename must NOT hide un-migrated callers still referencing the OLD name.
+  // detectRenames pairs an in-place replacement as a rename, which filters the old node out of
+  // `removed` so the removed-used check above never fires. Report the break here instead of a
+  // benign LOW rename. A genuinely migrated rename has no surviving old-name reference (no finding).
+  for (const r of diff.renamedNodes) {
+    const oldNode = older.get(r.fromId);
+    if (!oldNode || !DECLARATION_TYPES.has(canonicalLabel(oldNode.type))) continue;
+    if (canonicalLabel(oldNode.type) === 'route') continue; // route renames are covered by contract diffs
+    const oldFile = clean(oldNode.file);
+    // Skip if a removed-export finding already reports this old name in the same file (avoid double-counting).
+    if (findings.some((f) => f.category === 'removed-export' && f.before?.export === r.fromName && f.before?.file === oldFile)) continue;
+    const consumers = findUnmigratedRenameConsumers(r, afterGraph, cleanAfter, afterSigs.getSf, DECLARATION_TYPES)
+      .map((c) => ({ ...c, context: contextOf(afterGraph, c.file) ?? null }));
+    if (!consumers.length) continue;
+    const fid = `symbol:removed-used:${r.fromId}`;
+    if (findings.some((f) => f.id === fid)) continue;
+    const prodConsumers = consumers.filter((c) => (c.context?.category ?? 'production') === 'production');
+    findings.push({
+      id: fid,
+      category: 'removed-used-symbol',
+      severity: prodConsumers.length ? 'HIGH' : 'MEDIUM',
+      confidence: 'confirmed',
+      title: `Renamed ${canonicalLabel(oldNode.type)} "${r.fromName}" → "${r.toName}" still has surviving consumers using the old name`,
+      explanation: `${r.fromName} (${oldNode.file}:${oldNode.line ?? 1}) was renamed to ${r.toName}, but ${consumers.length} surviving consumer(s) in ${target} still reference ${r.fromName}, which no longer exists.`,
+      file: oldNode.file,
+      line: oldNode.line,
+      before: summarizeNodeBrief(oldNode, beforeGraph),
+      after: summarizeNodeBrief(newer.get(r.toId), afterGraph),
+      nodeIds: [r.fromId, ...consumers.map((c) => c.id)],
+      consumers,
+      remediation: `Update surviving callers to use ${r.toName}, or restore ${r.fromName}.`,
+    });
   }
 
   // Flag API Contract diffs (Express, Next.js, FastAPI <-> fetch/Axios/components)

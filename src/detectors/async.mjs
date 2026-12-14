@@ -18,6 +18,7 @@ import ts from 'typescript';
 import { makeEvidence, PROVENANCE } from '../schema.mjs';
 import { programFor } from '../typescript.mjs';
 import { applicationModel, ownerOf } from '../applications.mjs';
+import { pythonImportModel } from '../python.mjs';
 
 const DETECTOR = 'async';
 
@@ -1245,6 +1246,11 @@ export function detectAsync(files, graph, builder, options = {}) {
     const celeryTasksByFile = new Map(); // file -> Map<funcName|taskName, jobId>
     const pyMetaByFile = new Map();
     const appModel = applicationModel(allFiles, graph);
+    // Import-legitimacy model: a caller may link to a task in its own application or
+    // in shared/enclosing/library code it is allowed to import, never a sibling app.
+    const pyFileMap = Object.create(null);
+    for (const file of pyFiles) pyFileMap[file] = allFiles[file];
+    const importModel = pythonImportModel(pyFileMap, appModel?.pythonModel);
     // Already application-scoped import bindings resolved by the Python passes.
     const pyImportBindings = new Map(); // file -> Map<localName, { file, symbol }>
     const pythonMeta = graph?._pythonMeta ?? {};
@@ -1369,18 +1375,66 @@ export function detectAsync(files, graph, builder, options = {}) {
       }
     }
 
-    // Resolve a Celery task name from a caller file through its import binding and
-    // application scope. A name collision across applications never picks last-wins.
-    const resolveCeleryJob = (callerFile, name) => {
+    // Resolve a member module file (package __init__ or namespace dir) for descent.
+    const memberModuleFile = (file, seg) => {
+      if (!/^[A-Za-z_]\w*$/.test(seg)) return null;
+      let pkgDir;
+      if (file.endsWith('/__init__.py')) pkgDir = file.slice(0, -'/__init__.py'.length);
+      else if (!file.endsWith('.py')) pkgDir = file;
+      else return null;
+      const base = pkgDir ? `${pkgDir}/${seg}` : seg;
+      if (Object.hasOwn(allFiles, `${base}/__init__.py`)) return `${base}/__init__.py`;
+      if (Object.hasOwn(allFiles, `${base}.py`)) return `${base}.py`;
+      return null;
+    };
+
+    // Resolve a module-qualified receiver prefix (e.g. `tasks` or `tasklib.tasks`)
+    // to the imported module file through the caller's import bindings. A dotted
+    // import already binds its head local to the leaf module, so descent stops as
+    // soon as a segment is not a real submodule.
+    const resolveBoundModuleFile = (callerFile, moduleParts) => {
+      const head = pyImportBindings.get(callerFile)?.get(moduleParts[0]);
+      if (!head?.file) return null;
+      let cur = head.file;
+      for (const seg of moduleParts.slice(1)) {
+        const child = memberModuleFile(cur, seg);
+        if (!child) break;
+        cur = child;
+      }
+      return cur;
+    };
+
+    // Resolve a Celery task from a caller file. `receiver` is the dotted chain before
+    // .delay/.apply_async (e.g. `tasks.send_email`, `tasklib.tasks.send_email`, or a
+    // bare `send_email`), or a beat_schedule task reference. Resolution prefers the
+    // caller's import binding (module-qualified or direct), then same-file, then any
+    // task the caller may legitimately import. A sibling application's same-named
+    // task is never reached on an unimported bare name (anti-fabrication).
+    const resolveCeleryJob = (callerFile, receiver) => {
+      if (!receiver) return null;
+      const parts = String(receiver).split('.');
+      const name = parts[parts.length - 1];
+      const moduleParts = parts.slice(0, -1);
       if (!name) return null;
       const candidates = new Map(); // jobId -> defining file
+
+      // 1. Module-qualified call: resolve through the bound module's file table,
+      //    regardless of owner (the import edge already legitimizes the link).
+      if (moduleParts.length) {
+        const moduleFile = resolveBoundModuleFile(callerFile, moduleParts);
+        const j = moduleFile ? celeryTasksByFile.get(moduleFile)?.get(name) : null;
+        if (j) candidates.set(j, moduleFile);
+      }
+      // 2. Direct function import (`from mod import func`).
       const binding = pyImportBindings.get(callerFile)?.get(name);
-      if (binding) {
-        const j = celeryTasksByFile.get(binding.file)?.get(binding.symbol === '*' ? name : binding.symbol);
+      if (binding && binding.symbol !== '*') {
+        const j = celeryTasksByFile.get(binding.file)?.get(binding.symbol);
         if (j) candidates.set(j, binding.file);
       }
+      // 3. Same-file task.
       const own = celeryTasksByFile.get(callerFile)?.get(name);
       if (own) candidates.set(own, callerFile);
+
       const callerOwner = ownerOf(appModel, callerFile);
       if (candidates.size === 1) return [...candidates.keys()][0];
       if (candidates.size > 1) {
@@ -1388,16 +1442,21 @@ export function detectAsync(files, graph, builder, options = {}) {
         const pool = (inApp.length ? inApp : [...candidates.entries()]).map(([j]) => j);
         return pool.sort()[0];
       }
-      // No direct binding: fall back to a unique task within the caller's application
-      // scope (null owner = code shared outside every application). Never reach into
-      // another application's tasks on a bare, unimported name.
-      const appMatches = new Set();
+
+      // 4. Name-only reference (bare unimported name or beat string): allow tasks in
+      //    the caller's own application or in shared/enclosing/library owners it may
+      //    import, never a sibling application it cannot import.
+      const nameMatches = new Map(); // jobId -> defining file
       for (const [taskFile, tasks] of celeryTasksByFile) {
-        if (ownerOf(appModel, taskFile) !== callerOwner) continue;
+        if (!importModel.allows(callerFile, taskFile)) continue;
         const j = tasks.get(name);
-        if (j) appMatches.add(j);
+        if (j) nameMatches.set(j, taskFile);
       }
-      if (appMatches.size >= 1) return [...appMatches].sort()[0];
+      if (nameMatches.size) {
+        const sameOwner = [...nameMatches.entries()].filter(([, f]) => ownerOf(appModel, f) === callerOwner);
+        const pool = (sameOwner.length ? sameOwner : [...nameMatches.entries()]).map(([j]) => j);
+        return pool.sort()[0];
+      }
       return null;
     };
 
@@ -1440,39 +1499,21 @@ export function detectAsync(files, graph, builder, options = {}) {
 
         const sourceId = currentDef?.nodeId ?? fileNodeId;
 
-        // Celery .delay(...) / .apply_async(...)
-        const delayMatch = trimmed.match(/\b([A-Za-z_]\w*)\.(delay|apply_async)\s*\(/);
+        // Celery .delay(...) / .apply_async(...) — capture the full dotted receiver
+        // so module-qualified calls (tasks.send_email.delay()) resolve via the module
+        // binding, not just the bare function name.
+        const delayMatch = trimmed.match(/\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.(delay|apply_async)\s*\(/);
         if (delayMatch) {
-          const targetName = delayMatch[1];
+          const receiverChain = delayMatch[1];
+          const targetName = receiverChain.split('.').at(-1);
           const callMethod = delayMatch[2];
-          const jobId = resolveCeleryJob(file, targetName);
+          const jobId = resolveCeleryJob(file, receiverChain);
           if (jobId) {
             trackAddEdge({
               source: sourceId,
               target: jobId,
               label: 'enqueues',
               provenance: PROVENANCE.RESOLVED,
-              file,
-              line,
-              method: `${targetName}.${callMethod}`,
-              detail: `Enqueues Celery task '${targetName}'`,
-            });
-          } else if (hasCeleryImport) {
-            const fallbackId = `job:celery:${targetName}`;
-            trackAddNode(
-              {
-                id: fallbackId,
-                type: 'job',
-                name: targetName,
-                metadata: { framework: 'celery' },
-              },
-              'jobs',
-            );
-            trackAddEdge({
-              source: sourceId,
-              target: fallbackId,
-              label: 'enqueues',
-              provenance: PROVENANCE.INFERRED,
               file,
               line,
               method: `${targetName}.${callMethod}`,
@@ -1519,7 +1560,7 @@ export function detectAsync(files, graph, builder, options = {}) {
                 method: 'beat_schedule',
                 detail: `Schedules Celery task '${taskRef}'`,
               });
-              const resolvedJob = resolveCeleryJob(file, shortName) ?? resolveCeleryJob(file, taskRef);
+              const resolvedJob = resolveCeleryJob(file, taskRef) ?? resolveCeleryJob(file, shortName);
               if (resolvedJob) {
                 trackAddEdge({
                   source: schedId,
