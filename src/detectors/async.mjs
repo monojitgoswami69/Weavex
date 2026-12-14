@@ -1320,22 +1320,58 @@ export function detectAsync(files, graph, builder, options = {}) {
       };
       pyMetaByFile.set(file, fileMeta);
 
-      // Register Celery tasks
+      // Register Celery tasks. Decorator arguments may span multiple lines
+      // (bind=True, autoretry_for=(...), retry_kwargs={...}); capture the full
+      // @app.task(...) / @shared_task(...) span with balanced parentheses.
       if (hasCeleryImport || [...lines].some(({ code }) => /@shared_task\b/.test(code))) {
         for (let i = 0; i < lines.length; i++) {
           const { code, line } = lines[i];
-          const decMatch = code.match(/^\s*@([A-Za-z_]\w*(?:\.task)?|shared_task)(?:\s*\((.*)\))?\s*$/);
-          if (!decMatch) continue;
-          const decorator = decMatch[1];
+          const headMatch = code.match(/^\s*@(shared_task|[A-Za-z_]\w*\.task)\b/);
+          if (!headMatch) continue;
+          const decorator = headMatch[1];
           const isShared = decorator === 'shared_task';
           const isAppTask = decorator.endsWith('.task') && celeryApps.has(decorator.slice(0, -5));
           if (!isShared && !isAppTask) continue;
 
-          const decArgs = decMatch[2] ?? '';
+          // Scan the argument span (if any) with balanced parentheses across lines,
+          // ignoring parentheses inside string literals.
+          const afterHead = code.slice(headMatch[0].length);
+          const openIdx = afterHead.indexOf('(');
+          let decArgs = '';
+          let endLine = i;
+          if (openIdx !== -1) {
+            let depth = 0;
+            let quote = null;
+            let started = false;
+            let buf = '';
+            scan:
+            for (let k = i; k < Math.min(i + 40, lines.length); k++) {
+              const s = k === i ? afterHead.slice(openIdx) : lines[k].code;
+              for (let c = 0; c < s.length; c++) {
+                const ch = s[c];
+                if (quote) {
+                  buf += ch;
+                  if (ch === '\\' && c + 1 < s.length) { buf += s[c + 1]; c++; }
+                  else if (ch === quote) quote = null;
+                  continue;
+                }
+                if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue; }
+                if (ch === '(') { depth++; started = true; buf += ch; continue; }
+                if (ch === ')') {
+                  depth--; buf += ch;
+                  if (started && depth === 0) { endLine = k; break scan; }
+                  continue;
+                }
+                buf += ch;
+              }
+              endLine = k;
+            }
+            if (started && buf.startsWith('(') && buf.endsWith(')')) decArgs = buf.slice(1, -1);
+          }
           const nameArg = decArgs.match(/\bname\s*=\s*['"]([^'"]+)['"]/);
 
-          // Find the decorated def line (skipping additional decorators / blanks)
-          for (let j = i + 1; j < Math.min(i + 8, lines.length); j++) {
+          // Find the decorated def line after the decorator span (skip decorators/blanks).
+          for (let j = endLine + 1; j < Math.min(endLine + 8, lines.length); j++) {
             const nextCode = lines[j].code.trim();
             if (!nextCode || nextCode.startsWith('@')) continue;
             const defMatch = nextCode.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
@@ -1371,6 +1407,7 @@ export function detectAsync(files, graph, builder, options = {}) {
             }
             break;
           }
+          i = endLine; // skip the consumed decorator span
         }
       }
     }
@@ -1404,72 +1441,128 @@ export function detectAsync(files, graph, builder, options = {}) {
       return cur;
     };
 
-    // Resolve a Celery task from a caller file. `receiver` is the dotted chain before
-    // .delay/.apply_async (e.g. `tasks.send_email`, `tasklib.tasks.send_email`, or a
-    // bare `send_email`), or a beat_schedule task reference (which may be a custom
-    // `name=` string such as `proj.tasks.send_email`). A module-qualified receiver
-    // denotes the imported module's task and never the caller's own same-named task;
-    // an exact registered custom task-name key beats a last-segment function-name
-    // collision. A sibling application's same-named task is never reached on an
-    // unimported bare name (anti-fabrication).
-    const resolveCeleryJob = (callerFile, receiver) => {
+    // Deterministic pick among candidate jobs: prefer the caller's own application,
+    // then a stable sort. Never used to override an explicit module qualifier.
+    const pickJob = (matches, callerOwner) => {
+      if (!matches.size) return null;
+      const sameOwner = [...matches.entries()].filter(([, f]) => ownerOf(appModel, f) === callerOwner);
+      const pool = (sameOwner.length ? sameOwner : [...matches.entries()]).map(([j]) => j);
+      return pool.sort()[0];
+    };
+
+    // Map an absolute dotted module path (e.g. `proj.tasks_b`) to a source file using
+    // the caller's valid import roots. Used for beat task names whose module prefix is
+    // not explicitly imported (autodiscover_tasks).
+    const mapModulePath = (callerFile, moduleParts) => {
+      const rel = moduleParts.join('/');
+      for (const root of importModel.roots[callerFile] ?? ['']) {
+        const base = root ? `${root}/${rel}` : rel;
+        if (Object.hasOwn(allFiles, `${base}.py`)) return `${base}.py`;
+        if (Object.hasOwn(allFiles, `${base}/__init__.py`)) return `${base}/__init__.py`;
+      }
+      return null;
+    };
+
+    // DELAY path — `.delay()` / `.apply_async()` receivers denote FUNCTION OBJECTS.
+    // Resolve by FUNCTION name only (never a custom `name=` key). A module-qualified
+    // receiver binds its module prefix to a file and looks up the function there; if
+    // that module re-exports the task, follow the re-export or fall through to the
+    // allows-gated function-name search. A qualified receiver never resolves to the
+    // caller's own same-named task. A bare name uses the direct import binding, then
+    // the same-file task, then the allows-gated search (sibling apps excluded).
+    const resolveCeleryFunction = (callerFile, receiver) => {
       if (!receiver) return null;
-      const full = String(receiver);
-      const parts = full.split('.');
-      const name = parts[parts.length - 1];
+      const parts = String(receiver).split('.');
+      const funcName = parts[parts.length - 1];
       const moduleParts = parts.slice(0, -1);
-      if (!name) return null;
+      if (!funcName) return null;
       const callerOwner = ownerOf(appModel, callerFile);
 
-      // Look up a task in one file's table, preferring an exact custom task-name key
-      // (the full dotted receiver) over the bare function name.
-      const taskInFile = (file) => {
-        const tasks = celeryTasksByFile.get(file);
-        if (!tasks) return null;
-        return tasks.get(full) ?? tasks.get(name) ?? null;
-      };
-
-      // 1. Module-qualified receiver (`mod.func`): resolve through the bound module's
-      //    file table and return EXCLUSIVELY. A qualified receiver can never denote the
-      //    caller's own module-level task, so the own-file/bare-name merge is skipped.
       if (moduleParts.length) {
         const moduleFile = resolveBoundModuleFile(callerFile, moduleParts);
-        if (moduleFile) return taskInFile(moduleFile);
-        // No module binding: a dotted beat/custom reference. Fall through to the
-        // full-name / name-only search below (never the caller's own bare function).
-      } else {
-        // 2. Unqualified bare name: explicit function import, then same-file task.
-        const binding = pyImportBindings.get(callerFile)?.get(name);
-        if (binding && binding.symbol !== '*') {
-          const j = celeryTasksByFile.get(binding.file)?.get(binding.symbol);
-          if (j) return j;
+        if (moduleFile) {
+          const j = celeryTasksByFile.get(moduleFile)?.get(funcName);
+          if (j) return j; // exclusive: a qualified receiver is never the own task
+          // The bound module re-exports the function from another module.
+          const reexport = pyImportBindings.get(moduleFile)?.get(funcName);
+          if (reexport && reexport.symbol !== '*') {
+            const rj = celeryTasksByFile.get(reexport.file)?.get(reexport.symbol);
+            if (rj) return rj;
+          }
         }
-        const own = taskInFile(callerFile);
-        if (own) return own;
+        // Re-export package / star re-export / unbound module: allows-gated FUNCTION
+        // name search, excluding the caller's own file (qualified anti-override).
+        const matches = new Map();
+        for (const [taskFile, tasks] of celeryTasksByFile) {
+          if (taskFile === callerFile) continue;
+          if (!importModel.allows(callerFile, taskFile)) continue;
+          const j = tasks.get(funcName);
+          if (j) matches.set(j, taskFile);
+        }
+        return pickJob(matches, callerOwner);
       }
 
-      // 3. Name-only / custom-name reference (bare unimported name or beat string):
-      //    search tasks the caller may legitimately import (own application or
-      //    shared/enclosing/library owners), never a sibling application. Prefer an
-      //    exact full dotted custom-name match over a last-segment collision.
-      const fullMatches = new Map(); // jobId -> defining file (exact custom name)
-      const nameMatches = new Map(); // jobId -> defining file (last-segment name)
+      // Bare unqualified function name.
+      const binding = pyImportBindings.get(callerFile)?.get(funcName);
+      if (binding && binding.symbol !== '*') {
+        const j = celeryTasksByFile.get(binding.file)?.get(binding.symbol);
+        if (j) return j;
+      }
+      const own = celeryTasksByFile.get(callerFile)?.get(funcName);
+      if (own) return own;
+      const matches = new Map();
       for (const [taskFile, tasks] of celeryTasksByFile) {
         if (!importModel.allows(callerFile, taskFile)) continue;
-        const fj = tasks.get(full);
-        if (fj) fullMatches.set(fj, taskFile);
-        // A qualified receiver never denotes the caller's own bare function.
-        if (moduleParts.length && taskFile === callerFile) continue;
-        const nj = tasks.get(name);
-        if (nj) nameMatches.set(nj, taskFile);
+        const j = tasks.get(funcName);
+        if (j) matches.set(j, taskFile);
       }
-      const pick = (matches) => {
-        if (!matches.size) return null;
-        const sameOwner = [...matches.entries()].filter(([, f]) => ownerOf(appModel, f) === callerOwner);
-        const pool = (sameOwner.length ? sameOwner : [...matches.entries()]).map(([j]) => j);
-        return pool.sort()[0];
-      };
-      return pick(fullMatches) ?? pick(nameMatches);
+      return pickJob(matches, callerOwner);
+    };
+
+    // BEAT path — a beat_schedule string IS a TASK NAME. Match the FULL dotted string
+    // against registered custom `name=` keys first (exact). Otherwise a qualified
+    // default name `module.funcName` maps its module prefix to a file (import binding
+    // or dotted-path mapping) and looks up funcName THERE — respecting the qualifier,
+    // never alphabetical-picking across modules or overriding with the caller's own
+    // task. Only a genuinely unqualified ref falls back to a bare name search.
+    const resolveCeleryTaskName = (callerFile, taskRef) => {
+      if (!taskRef) return null;
+      const full = String(taskRef);
+      const parts = full.split('.');
+      const funcName = parts[parts.length - 1];
+      const moduleParts = parts.slice(0, -1);
+      if (!funcName) return null;
+      const callerOwner = ownerOf(appModel, callerFile);
+
+      // 1. Exact registered custom task-name key (full dotted string), import-legitimate.
+      const fullMatches = new Map();
+      for (const [taskFile, tasks] of celeryTasksByFile) {
+        if (!importModel.allows(callerFile, taskFile)) continue;
+        const j = tasks.get(full);
+        if (j) fullMatches.set(j, taskFile);
+      }
+      const exact = pickJob(fullMatches, callerOwner);
+      if (exact) return exact;
+
+      // 2. Qualified default name `module.funcName`: respect the module qualifier.
+      if (moduleParts.length) {
+        const moduleFile = resolveBoundModuleFile(callerFile, moduleParts) ?? mapModulePath(callerFile, moduleParts);
+        if (moduleFile && importModel.allows(callerFile, moduleFile)) {
+          const tasks = celeryTasksByFile.get(moduleFile);
+          const j = tasks?.get(funcName) ?? tasks?.get(full);
+          if (j) return j;
+        }
+        return null; // qualified: no alphabetical guess, no own-task override
+      }
+
+      // 3. Genuinely unqualified task name: function/custom key, import-legitimate.
+      const nameMatches = new Map();
+      for (const [taskFile, tasks] of celeryTasksByFile) {
+        if (!importModel.allows(callerFile, taskFile)) continue;
+        const j = tasks.get(funcName);
+        if (j) nameMatches.set(j, taskFile);
+      }
+      return pickJob(nameMatches, callerOwner);
     };
 
     // Second pass: Celery calls, beat_schedule, APScheduler, Redis/AMQP
@@ -1519,7 +1612,7 @@ export function detectAsync(files, graph, builder, options = {}) {
           const receiverChain = delayMatch[1];
           const targetName = receiverChain.split('.').at(-1);
           const callMethod = delayMatch[2];
-          const jobId = resolveCeleryJob(file, receiverChain);
+          const jobId = resolveCeleryFunction(file, receiverChain);
           if (jobId) {
             trackAddEdge({
               source: sourceId,
@@ -1572,7 +1665,7 @@ export function detectAsync(files, graph, builder, options = {}) {
                 method: 'beat_schedule',
                 detail: `Schedules Celery task '${taskRef}'`,
               });
-              const resolvedJob = resolveCeleryJob(file, taskRef) ?? resolveCeleryJob(file, shortName);
+              const resolvedJob = resolveCeleryTaskName(file, taskRef);
               if (resolvedJob) {
                 trackAddEdge({
                   source: schedId,

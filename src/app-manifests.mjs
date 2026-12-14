@@ -62,13 +62,15 @@ function tomlValueComplete(text) {
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (quote) {
+      // A backslash escapes the next character in basic strings (single- and multi-line),
+      // so `\"` must NOT close the string. Handle escapes BEFORE the close check — the
+      // previous escape branch was dead code nested inside the startsWith(quote) guard.
+      if (quote[0] === '"' && ch === '\\') { i++; continue; }
       if (text.startsWith(quote, i)) {
         // Multi-line strings close on a doubled delimiter.
         if (quote.length === 3) {
           if (text.startsWith(quote, i + 3)) i += 2;
           quote = null;
-        } else if (quote === '"' && ch === '\\') {
-          i++;
         } else {
           quote = null;
         }

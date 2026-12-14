@@ -320,7 +320,10 @@ function extractJsDeclSignatureMap(graph, files) {
         }
       }
       if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
-        for (const el of stmt.exportClause.elements) exported.add((el.propertyName ?? el.name).text);
+        // G-DIFF-01: the PUBLIC export name is el.name (for `export { local as exported }`,
+        // propertyName=local, name=exported). Recording propertyName hid removed aliased
+        // exports and fabricated breaks on benign backward-compat aliases.
+        for (const el of stmt.exportClause.elements) exported.add(el.name.text);
       }
     }
     exportedNamesByFile.set(file, exported);
