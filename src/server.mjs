@@ -17,6 +17,35 @@ import { createFormatter } from './term.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const EXPLORER_DIST = resolve(HERE, '../explorer/dist');
+
+// SEC-01: the server binds loopback, but a DNS-rebinding attacker domain can
+// resolve to 127.0.0.1 and become same-origin with it. Validate Host (and Origin
+// when present) against loopback names so private code intelligence is not
+// readable cross-origin. Any port is accepted; only the hostname is constrained.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+function hostnameWithoutPort(value) {
+  if (!value) return '';
+  const v = String(value).trim().toLowerCase();
+  if (v.startsWith('[')) {
+    const end = v.indexOf(']');
+    return end >= 0 ? v.slice(0, end + 1) : v;
+  }
+  return v.split(':')[0];
+}
+export function isLoopbackHostHeader(header, extraHost) {
+  const h = hostnameWithoutPort(header);
+  if (!h) return false;
+  return LOOPBACK_HOSTS.has(h) || (extraHost ? h === hostnameWithoutPort(extraHost) : false);
+}
+export function isLoopbackOriginHeader(origin) {
+  if (!origin) return true; // absent Origin (same-origin GET / non-browser client) is fine
+  try {
+    const u = new URL(origin);
+    return LOOPBACK_HOSTS.has(hostnameWithoutPort(u.host));
+  } catch {
+    return false;
+  }
+}
 const DELTA_RING_LIMIT = 10;
 // ST-12: commit-revision graphs are immutable; a small LRU bounds memory.
 const GRAPH_CACHE_LIMIT = 8;
@@ -464,6 +493,12 @@ export async function startServer({
 
   const server = http.createServer(async (req, res) => {
     try {
+      // SEC-01: reject DNS-rebinding / cross-origin requests before any data access.
+      if (!isLoopbackHostHeader(req.headers.host, host) || !isLoopbackOriginHeader(req.headers.origin)) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden: Weavex serves loopback only (invalid Host/Origin).');
+        return;
+      }
       const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? `${host}:${port}`}`);
       const pathname = reqUrl.pathname;
 

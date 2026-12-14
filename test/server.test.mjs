@@ -104,3 +104,36 @@ test('CW-20: static serving hardens traversal and tolerates malformed URIs', asy
   const malformed = await rawGet(port, '/%ZZ');
   assert.ok(malformed.status < 500, `malformed URI should not 500 (got ${malformed.status})`);
 });
+
+test('SEC-01: server rejects non-loopback Host/Origin (DNS-rebinding defense)', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'weavex-serve-sec01-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q'], { cwd: root });
+  writeFileSync(join(root, 'index.js'), 'function greet(){return "hi";}\n');
+  initStore(root);
+  const store = openStore(root);
+  t.after(() => store.close());
+  await sync(root, store, analyze);
+  const srv = await startServer({ root, store, port: 0, openBrowser: false, enableWatch: false });
+  t.after(() => srv.close());
+  const port = new URL(srv.url).port;
+
+  const req = (headers) => new Promise((resolve, reject) => {
+    const r = http.request({ hostname: '127.0.0.1', port, path: '/api/graph', method: 'GET', headers }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+
+  assert.equal((await req({ Host: `127.0.0.1:${port}` })).status, 200, 'loopback Host allowed');
+  assert.equal((await req({ Host: `localhost:${port}` })).status, 200, 'localhost Host allowed');
+  const rebinding = await req({ Host: `weavex-attack.example:${port}` });
+  assert.equal(rebinding.status, 403, 'DNS-rebinding Host rejected');
+  assert.ok(!rebinding.body.includes('nodes'), 'must not leak graph data');
+  assert.equal((await req({ Host: `127.0.0.1:${port}`, Origin: 'http://weavex-attack.example' })).status, 403, 'cross-origin Origin rejected');
+  assert.equal((await req({ Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}` })).status, 200, 'same-origin Origin allowed');
+});
