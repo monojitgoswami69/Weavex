@@ -546,6 +546,33 @@ function pyImportTargetsFile(imp, importerFile, targetFile) {
 }
 
 /**
+ * K-4: resolve a Python import entry to an actual file in `fileSet` (`.py` module or
+ * package `__init__.py`), mirroring the analyzer's module resolution. Used to decide whether
+ * a deleted module's import still resolves to a SURVIVING alternative in the AFTER state.
+ * Full module-path resolution (absolute + relative); no base-name heuristics.
+ */
+function resolvePyModuleTarget(importerFile, imp, fileSet) {
+  const level = imp.level ?? 0;
+  const modPath = String(imp.module ?? '').replace(/\./g, '/');
+  let baseDir;
+  if (level === 0) {
+    baseDir = '';
+  } else {
+    const impDir = path.posix.dirname(importerFile);
+    baseDir = impDir === '.' ? '' : impDir;
+    for (let i = 1; i < level; i++) {
+      baseDir = baseDir ? path.posix.dirname(baseDir) : '';
+      if (baseDir === '.') baseDir = '';
+    }
+  }
+  const base = path.posix.normalize(path.posix.join(baseDir, modPath));
+  for (const cand of [`${base}.py`, `${base}/__init__.py`]) {
+    if (fileSet.has(cand)) return cand;
+  }
+  return null;
+}
+
+/**
  * E-DIFF-01: find surviving consumers that still reference a renamed-away OLD name.
  *
  * A confident rename (diff.mjs detectRenames) was previously treated as fully benign:
@@ -567,7 +594,6 @@ function findUnmigratedRenameConsumers(rename, afterGraph, afterFiles, getSf, de
   const oldName = rename.fromName;
   if (!oldName || oldName === rename.toName) return [];
   const renamedFile = clean(rename.file);
-  const renamedBase = path.posix.basename(renamedFile).replace(/\.py$/i, '');
   const consumers = [];
   const seen = new Set();
   const pushConsumer = (file, line) => {
@@ -609,15 +635,28 @@ function findUnmigratedRenameConsumers(rename, afterGraph, afterFiles, getSf, de
       const importsRenamed = (afterGraph?.edges ?? []).some((e) =>
         canonicalLabel(e.label) === 'imports' && e.source === `file:${file}` && e.target === `file:${renamedFile}`);
       if (!importsRenamed) continue;
-      const targetsRenamed = (imp) =>
-        pyImportTargetsFile(imp, file, renamedFile) || String(imp.module ?? '').split('.').at(-1) === renamedBase;
-      // `from <renamed> import <oldName>` — the imported binding no longer exists.
+      // K-2: target the renamed module by FULL module-path resolution only. The previous
+      // last-segment base-name fallback over-matched an unrelated same-named module in a
+      // different package (a/util.py vs b/util.py) and fabricated a break.
+      const targetsRenamed = (imp) => pyImportTargetsFile(imp, file, renamedFile);
+      // `from <renamed> import <oldName>` — the imported SYMBOL no longer exists.
+      // K-1: only n.name (the imported symbol) matters, NOT n.asname (the local alias).
+      // `from mod import other as load` is a valid compat-alias migration (it imports the NEW
+      // symbol `other` and binds it locally as `load`), so it must NOT be flagged — mirror the
+      // JS importsBindingNamed guard. `from mod import load [as x]` still imports the gone old
+      // symbol and IS unmigrated.
       const fromImport = (py.imports ?? []).find((imp) => imp.kind === 'from' && targetsRenamed(imp) &&
-        (imp.names ?? []).some((n) => n.name === oldName || n.asname === oldName));
+        (imp.names ?? []).some((n) => n.name === oldName));
       if (fromImport) { pushConsumer(file, fromImport.line ?? 1); continue; }
-      // `import <renamed>` + `<renamed>.<oldName>` attribute call.
-      const attrCall = (py.calls ?? []).find((c) => Array.isArray(c.callee) && c.callee[0] === renamedBase && c.callee[1] === oldName);
-      if (attrCall) pushConsumer(file, attrCall.line ?? 1);
+      // `import <renamed>` (optionally aliased) + `<alias>.<oldName>` attribute call.
+      // K-2: gate on an import that actually targets the renamed module and use its local
+      // alias (asname, else the bound top-level package name), not a base-name guess.
+      const moduleImport = (py.imports ?? []).find((imp) => imp.kind === 'import' && targetsRenamed(imp));
+      if (moduleImport) {
+        const localAlias = (moduleImport.names ?? [])[0]?.asname || String(moduleImport.module ?? '').split('.')[0];
+        const attrCall = (py.calls ?? []).find((c) => Array.isArray(c.callee) && c.callee[0] === localAlias && c.callee[1] === oldName);
+        if (attrCall) pushConsumer(file, attrCall.line ?? 1);
+      }
     }
   }
   return consumers;
@@ -993,27 +1032,50 @@ export function buildChangeReport({
     }
   }
 
-  // J-3: whole-module deletion — even a declaration-less module (only a `file:` node,
-  // e.g. `export default {…}`) breaks surviving importers (runtime module-not-found).
-  // The removed-export check above requires the file to SURVIVE and relies on AFTER
-  // import edges, which vanish once the target is deleted. Resolve each surviving
-  // importer's AFTER specifier against the BEFORE file set (which still contains the
-  // deleted module) using the recorded import surface (I-DIFF-01) instead.
+  // J-3 / K-3 / K-4: whole-module deletion — even a declaration-less module (only a `file:`
+  // node, e.g. `export default {…}` or a constants-only .py) breaks surviving importers
+  // (runtime module-not-found / ModuleNotFoundError). The removed-export check above requires
+  // the file to SURVIVE and relies on AFTER import edges, which vanish once the target is
+  // deleted. Discover importers of the deleted module and fire ONLY when the import no longer
+  // resolves to a SURVIVING file in AFTER:
+  //   K-3: a .js->.ts or dir-index alternative still satisfies the specifier -> NO break.
+  //   K-4: Python importers are discovered via BEFORE resolved imports edges (ground truth).
   const beforeFileSet = new Set(Object.keys(beforeFileMap).map(clean));
+  const afterFileSet = new Set(Object.keys(afterFileMap).map(clean));
+  const survives = (f) => f != null && Object.hasOwn(afterFileMap, f);
   for (const rawFile of Object.keys(beforeFileMap)) {
     const file = clean(rawFile);
     if (Object.hasOwn(afterFileMap, file)) continue;   // module survives
     if (renamedByOld.has(file)) continue;              // file rename, not a deletion
     const importers = [];
     const seenImporters = new Set();
+    const addImporter = (impFile, line, imported) => {
+      if (impFile === file || !Object.hasOwn(afterFileMap, impFile) || seenImporters.has(impFile)) return;
+      seenImporters.add(impFile);
+      importers.push({ id: `file:${impFile}`, name: impFile, file: impFile, line, imported, context: contextOf(afterGraph, impFile)?.category ?? 'production' });
+    };
+    // JS/TS importers: AFTER import surface (migration-safe). The specifier must have targeted
+    // the deleted module in BEFORE and must NOT resolve to a surviving alternative in AFTER (K-3).
     for (const [impFile, impList] of afterSigs.importedNamesByFile) {
       if (impFile === file || !Object.hasOwn(afterFileMap, impFile)) continue;
       for (const item of impList) {
         if (resolveJsModuleTarget(impFile, item.source, beforeFileSet) !== file) continue;
-        if (!seenImporters.has(impFile)) {
-          seenImporters.add(impFile);
-          importers.push({ id: `file:${impFile}`, name: impFile, file: impFile, line: item.line, imported: item.imported, context: contextOf(afterGraph, impFile)?.category ?? 'production' });
-        }
+        if (survives(resolveJsModuleTarget(impFile, item.source, afterFileSet))) continue; // K-3: satisfied
+        addImporter(impFile, item.line, item.imported);
+        break;
+      }
+    }
+    // K-4: Python importers via BEFORE resolved imports edges (ground truth). A surviving
+    // importer that still imports the deleted module and no longer resolves it breaks.
+    for (const e of beforeGraph?.edges ?? []) {
+      if (canonicalLabel(e.label) !== 'imports' || e.target !== `file:${file}` || !e.source.startsWith('file:')) continue;
+      const impFile = clean(e.source.slice(5));
+      if (path.posix.extname(impFile).toLowerCase() !== '.py' || !Object.hasOwn(afterFileMap, impFile)) continue;
+      const pyA = afterGraph?._fileFacts?.[impFile]?.py ?? afterGraph?._pythonMeta?.[impFile];
+      for (const imp of pyA?.imports ?? []) {
+        if (resolvePyModuleTarget(impFile, imp, beforeFileSet) !== file) continue;
+        if (survives(resolvePyModuleTarget(impFile, imp, afterFileSet))) continue; // still resolves
+        addImporter(impFile, imp.line, (imp.names ?? [])[0]?.name);
         break;
       }
     }

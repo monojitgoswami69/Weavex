@@ -209,20 +209,39 @@ function parseSourceFile(file, source, program) {
  * Strip Python line comments and triple-quoted docstrings/strings so
  * line-based regex scans don't match commented-out or docstring code.
  */
+// Find the closing triple-quote delimiter at/after `from`, skipping occurrences that
+// are backslash-escaped: an odd number of consecutive backslashes immediately before
+// the delimiter means its first quote is escaped, so it does NOT close the string
+// (e.g. '''x\'''' is the string x', closed by the final ''' — not the escaped quote).
+function findTripleClose(raw, from, tri) {
+  let p = raw.indexOf(tri, from);
+  while (p !== -1) {
+    let bs = 0;
+    for (let k = p - 1; k >= 0 && raw[k] === '\\'; k--) bs++;
+    if (bs % 2 === 0) return p;
+    p = raw.indexOf(tri, p + 1);
+  }
+  return -1;
+}
+
 function sanitizePythonLines(source) {
   const rawLines = source.split(/\r?\n/);
   const result = [];
   let inTriple = null; // '"""' or "'''"
+  let quote = null; // open single/double string, carried across backslash continuations
+  let continued = false; // previous physical line ended in an odd number of backslashes
 
   for (let i = 0; i < rawLines.length; i++) {
     const raw = rawLines[i];
     let code = '';
     let idx = 0;
-    let quote = null;
+    // Reset the open string only when this is NOT a backslash continuation; a continued
+    // string keeps its quote state so a '#' inside it on the next line stays literal.
+    if (!continued) quote = null;
 
     while (idx < raw.length) {
       if (inTriple) {
-        const endIdx = raw.indexOf(inTriple, idx);
+        const endIdx = findTripleClose(raw, idx, inTriple);
         if (endIdx === -1) {
           idx = raw.length;
           break;
@@ -251,7 +270,7 @@ function sanitizePythonLines(source) {
         // Keep a placeholder so decorators/assignments still see valid syntax
         inTriple = tri;
         idx += 3;
-        const closeIdx = raw.indexOf(tri, idx);
+        const closeIdx = findTripleClose(raw, idx, tri);
         if (closeIdx !== -1) {
           idx = closeIdx + 3;
           inTriple = null;
@@ -275,6 +294,14 @@ function sanitizePythonLines(source) {
       code += ch;
       idx++;
     }
+
+    // A physical line ending in an odd number of backslashes continues the logical line:
+    // carry the open string into the next line (do not reset it / treat its '#' as a
+    // comment). Triple-quoted strings span lines via inTriple on their own, so no
+    // backslash carry is needed while one is open.
+    let trailing = 0;
+    for (let k = code.length - 1; k >= 0 && code[k] === '\\'; k--) trailing++;
+    continued = !inTriple && trailing % 2 === 1;
 
     result.push({ line: i + 1, raw, code, indent: raw.search(/\S/) });
   }
