@@ -1406,58 +1406,70 @@ export function detectAsync(files, graph, builder, options = {}) {
 
     // Resolve a Celery task from a caller file. `receiver` is the dotted chain before
     // .delay/.apply_async (e.g. `tasks.send_email`, `tasklib.tasks.send_email`, or a
-    // bare `send_email`), or a beat_schedule task reference. Resolution prefers the
-    // caller's import binding (module-qualified or direct), then same-file, then any
-    // task the caller may legitimately import. A sibling application's same-named
-    // task is never reached on an unimported bare name (anti-fabrication).
+    // bare `send_email`), or a beat_schedule task reference (which may be a custom
+    // `name=` string such as `proj.tasks.send_email`). A module-qualified receiver
+    // denotes the imported module's task and never the caller's own same-named task;
+    // an exact registered custom task-name key beats a last-segment function-name
+    // collision. A sibling application's same-named task is never reached on an
+    // unimported bare name (anti-fabrication).
     const resolveCeleryJob = (callerFile, receiver) => {
       if (!receiver) return null;
-      const parts = String(receiver).split('.');
+      const full = String(receiver);
+      const parts = full.split('.');
       const name = parts[parts.length - 1];
       const moduleParts = parts.slice(0, -1);
       if (!name) return null;
-      const candidates = new Map(); // jobId -> defining file
+      const callerOwner = ownerOf(appModel, callerFile);
 
-      // 1. Module-qualified call: resolve through the bound module's file table,
-      //    regardless of owner (the import edge already legitimizes the link).
+      // Look up a task in one file's table, preferring an exact custom task-name key
+      // (the full dotted receiver) over the bare function name.
+      const taskInFile = (file) => {
+        const tasks = celeryTasksByFile.get(file);
+        if (!tasks) return null;
+        return tasks.get(full) ?? tasks.get(name) ?? null;
+      };
+
+      // 1. Module-qualified receiver (`mod.func`): resolve through the bound module's
+      //    file table and return EXCLUSIVELY. A qualified receiver can never denote the
+      //    caller's own module-level task, so the own-file/bare-name merge is skipped.
       if (moduleParts.length) {
         const moduleFile = resolveBoundModuleFile(callerFile, moduleParts);
-        const j = moduleFile ? celeryTasksByFile.get(moduleFile)?.get(name) : null;
-        if (j) candidates.set(j, moduleFile);
-      }
-      // 2. Direct function import (`from mod import func`).
-      const binding = pyImportBindings.get(callerFile)?.get(name);
-      if (binding && binding.symbol !== '*') {
-        const j = celeryTasksByFile.get(binding.file)?.get(binding.symbol);
-        if (j) candidates.set(j, binding.file);
-      }
-      // 3. Same-file task.
-      const own = celeryTasksByFile.get(callerFile)?.get(name);
-      if (own) candidates.set(own, callerFile);
-
-      const callerOwner = ownerOf(appModel, callerFile);
-      if (candidates.size === 1) return [...candidates.keys()][0];
-      if (candidates.size > 1) {
-        const inApp = [...candidates.entries()].filter(([, f]) => ownerOf(appModel, f) === callerOwner);
-        const pool = (inApp.length ? inApp : [...candidates.entries()]).map(([j]) => j);
-        return pool.sort()[0];
+        if (moduleFile) return taskInFile(moduleFile);
+        // No module binding: a dotted beat/custom reference. Fall through to the
+        // full-name / name-only search below (never the caller's own bare function).
+      } else {
+        // 2. Unqualified bare name: explicit function import, then same-file task.
+        const binding = pyImportBindings.get(callerFile)?.get(name);
+        if (binding && binding.symbol !== '*') {
+          const j = celeryTasksByFile.get(binding.file)?.get(binding.symbol);
+          if (j) return j;
+        }
+        const own = taskInFile(callerFile);
+        if (own) return own;
       }
 
-      // 4. Name-only reference (bare unimported name or beat string): allow tasks in
-      //    the caller's own application or in shared/enclosing/library owners it may
-      //    import, never a sibling application it cannot import.
-      const nameMatches = new Map(); // jobId -> defining file
+      // 3. Name-only / custom-name reference (bare unimported name or beat string):
+      //    search tasks the caller may legitimately import (own application or
+      //    shared/enclosing/library owners), never a sibling application. Prefer an
+      //    exact full dotted custom-name match over a last-segment collision.
+      const fullMatches = new Map(); // jobId -> defining file (exact custom name)
+      const nameMatches = new Map(); // jobId -> defining file (last-segment name)
       for (const [taskFile, tasks] of celeryTasksByFile) {
         if (!importModel.allows(callerFile, taskFile)) continue;
-        const j = tasks.get(name);
-        if (j) nameMatches.set(j, taskFile);
+        const fj = tasks.get(full);
+        if (fj) fullMatches.set(fj, taskFile);
+        // A qualified receiver never denotes the caller's own bare function.
+        if (moduleParts.length && taskFile === callerFile) continue;
+        const nj = tasks.get(name);
+        if (nj) nameMatches.set(nj, taskFile);
       }
-      if (nameMatches.size) {
-        const sameOwner = [...nameMatches.entries()].filter(([, f]) => ownerOf(appModel, f) === callerOwner);
-        const pool = (sameOwner.length ? sameOwner : [...nameMatches.entries()]).map(([j]) => j);
+      const pick = (matches) => {
+        if (!matches.size) return null;
+        const sameOwner = [...matches.entries()].filter(([, f]) => ownerOf(appModel, f) === callerOwner);
+        const pool = (sameOwner.length ? sameOwner : [...matches.entries()]).map(([j]) => j);
         return pool.sort()[0];
-      }
-      return null;
+      };
+      return pick(fullMatches) ?? pick(nameMatches);
     };
 
     // Second pass: Celery calls, beat_schedule, APScheduler, Redis/AMQP

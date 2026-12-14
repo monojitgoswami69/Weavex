@@ -410,6 +410,77 @@ function isBindingDeclarationName(id) {
   return false;
 }
 
+/**
+ * F-DIFF-01: true if an Identifier sits in a NON-reference position — a member name,
+ * property key, label, or import/export binding — rather than a genuine use of a binding.
+ *
+ * The E-DIFF-01 scan flagged ANY identifier equal to the old name, so unrelated symbols
+ * that merely share it (obj.oldName reads/writes, svc.oldName() method calls, <Comp oldName=…>
+ * JSX props, A.oldName qualified type names, labels) fabricated HIGH removed-used breaks and
+ * the strict guard rejected legitimate migrated renames. These positions name a MEMBER of some
+ * other object/type, not the renamed binding, so they are excluded. Genuine references — bare
+ * identifiers, call targets, arguments, shorthand property values ({ oldName }), computed keys
+ * (obj[oldName]), the object side of a member access (oldName.foo), and JSX tag names — are kept.
+ * Import/export specifiers are excluded here because export removal is covered by the
+ * removed-export check (avoids both fabrication for unrelated modules and double-counting).
+ */
+function isNonReferencePosition(id) {
+  const p = id.parent;
+  if (!p) return false;
+  // Member-access name: obj.oldName, svc.oldName(), obj.oldName = …, obj?.oldName
+  if (ts.isPropertyAccessExpression(p) && p.name === id) return true;
+  // Qualified type name right side: A.oldName
+  if (ts.isQualifiedName(p) && p.right === id) return true;
+  // JSX attribute/prop name: <Comp oldName=…>
+  if (ts.isJsxAttribute(p) && p.name === id) return true;
+  // Labels: oldName: … / break oldName / continue oldName
+  if (ts.isLabeledStatement(p) && p.label === id) return true;
+  if ((ts.isBreakStatement(p) || ts.isContinueStatement(p)) && p.label === id) return true;
+  // Accessor member names: get oldName() / set oldName()
+  if ((ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) && p.name === id) return true;
+  // Import/export specifier bindings (name and propertyName); export removal handled elsewhere.
+  if (ts.isImportSpecifier(p) || ts.isExportSpecifier(p) || ts.isImportEqualsDeclaration(p)) return true;
+  return false;
+}
+
+/**
+ * F-DIFF-01: true if a file binds `name` as a LOCAL import (default, namespace, or named
+ * specifier local name). In such a file, references to `name` resolve to that import — not
+ * to the renamed-away symbol — so they must not be blamed as un-migrated rename callers.
+ * An un-migrated importer of the renamed EXPORT is still reported by the removed-export
+ * check, so skipping it here neither hides a real break nor double-counts it.
+ */
+function importsBindingNamed(sf, name) {
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !stmt.importClause) continue;
+    const clause = stmt.importClause;
+    if (clause.name && clause.name.text === name) return true;
+    const bindings = clause.namedBindings;
+    if (!bindings) continue;
+    if (ts.isNamespaceImport(bindings) && bindings.name.text === name) return true;
+    if (ts.isNamedImports(bindings) && bindings.elements.some((el) => el.name.text === name)) return true;
+  }
+  return false;
+}
+
+/**
+ * F-DIFF-01: true if a file declares `name` as a top-level binding (function/class/variable).
+ * References to `name` in that file resolve to this local declaration, not the renamed-away
+ * symbol, so they must not be blamed as un-migrated rename callers (an unrelated same-named
+ * function elsewhere is a different symbol).
+ */
+function declaresTopLevelBindingNamed(sf, name) {
+  for (const stmt of sf.statements) {
+    if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name?.text === name) return true;
+    if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.name.text === name) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Innermost surviving declaration node covering file:line (for rename consumer attribution). */
 function enclosingDeclarationNode(graph, file, line, declarationTypes) {
   let best = null;
@@ -432,8 +503,14 @@ function enclosingDeclarationNode(graph, file, line, declarationTypes) {
  * runtime). Cross-file internal references have no graph `calls` edge, so we scan the
  * surviving AFTER source with the parser for identifier references to the old name
  * (comments/strings/JSX text are excluded by the AST; binding declarations are excluded
- * so an unrelated same-named symbol is not blamed). A genuinely migrated rename has no
- * surviving reference to the old name and yields no consumers (stays benign).
+ * so an unrelated same-named symbol is not blamed, and F-DIFF-01 non-reference member
+ * positions — obj.oldName, svc.oldName(), JSX props, qualified type names, labels — are
+ * excluded so unrelated member accesses do not fabricate breaks). A genuinely migrated
+ * rename has no surviving reference to the old name and yields no consumers (stays benign).
+ * Files that bind the old name as a local import are skipped (references resolve to that
+ * import; export-removal breaks are covered by removed-export).
+ * Files that declare the old name as a top-level binding are skipped likewise (references
+ * resolve to that local declaration, a different symbol).
  */
 function findUnmigratedRenameConsumers(rename, afterGraph, afterFiles, getSf, declarationTypes) {
   const oldName = rename.fromName;
@@ -446,8 +523,11 @@ function findUnmigratedRenameConsumers(rename, afterGraph, afterFiles, getSf, de
     if (!AST_EXTS.has(ext) || file.endsWith('.d.ts')) continue;
     const sf = getSf(file);
     if (!sf) continue;
+    // Skip files where the old name is a LOCAL binding (import or top-level declaration):
+    // references there resolve to that binding, not to the renamed-away symbol.
+    if (importsBindingNamed(sf, oldName) || declaresTopLevelBindingNamed(sf, oldName)) continue;
     const visit = (node) => {
-      if (ts.isIdentifier(node) && node.text === oldName && !isBindingDeclarationName(node)) {
+      if (ts.isIdentifier(node) && node.text === oldName && !isBindingDeclarationName(node) && !isNonReferencePosition(node)) {
         const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
         const owner = enclosingDeclarationNode(afterGraph, file, line, declarationTypes);
         const consumer = owner

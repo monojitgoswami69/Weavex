@@ -491,6 +491,23 @@ export function computeJsonConfigEdit({
  * comments outside quotes, and reports per-line syntax errors. `bracketDepth`
  * in each state is the depth AFTER processing that line.
  */
+/**
+ * Escape-aware search for the closing `"""` of a multiline basic string starting
+ * at `from`. A `"""` preceded by an odd number of consecutive backslashes is
+ * escaped content, not a close: each backslash consumes exactly the next char,
+ * so pairing consecutive backslashes yields the correct parity (F-CFG-01).
+ * Multiline literal strings (`'''`) have no escapes and use indexOf instead.
+ */
+function findTomlBasicStringClose(line, from) {
+  let j = from;
+  while (j < line.length) {
+    if (line[j] === '\\') { j += 2; continue; }
+    if (line[j] === '"' && line[j + 1] === '"' && line[j + 2] === '"') return j;
+    j++;
+  }
+  return -1;
+}
+
 function scanTomlLines(rawText) {
   const text = String(rawText ?? '');
   const lines = text.split(/\r?\n/);
@@ -501,7 +518,11 @@ function scanTomlLines(rawText) {
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
     if (inMultiline) {
-      if (line.includes(inMultiline)) inMultiline = null;
+      // Escape-aware close for basic strings; literal strings have no escapes.
+      const closed = inMultiline === '"""'
+        ? findTomlBasicStringClose(line, 0) >= 0
+        : line.includes(inMultiline);
+      if (closed) inMultiline = null;
       states.push({ idx, clean: '', skipped: true, bracketDepth, inMultiline, error: null });
       continue;
     }
@@ -540,7 +561,7 @@ function scanTomlLines(rawText) {
         continue;
       }
       if (ch === '"' && line.slice(i, i + 3) === '"""') {
-        const closeSameLine = line.indexOf('"""', i + 3);
+        const closeSameLine = findTomlBasicStringClose(line, i + 3);
         if (closeSameLine >= 0) {
           trimmed += line.slice(i, closeSameLine + 3);
           i = closeSameLine + 2;
@@ -942,6 +963,24 @@ function implicitTomlMcpDefs(assignments, serverName) {
 }
 
 /**
+ * Defense-in-depth (F-CFG-01): return the canonical path of an UNRELATED explicit
+ * table (anything other than mcp_servers.<serverName> and its sub-tables) that
+ * exists in `beforeText` but is missing from `afterText`, or null. Lets the editor
+ * refuse any edit that would silently drop unrelated data (e.g. a scanner
+ * overshoot), even if syntax validation and the duplicate recheck both pass.
+ */
+export function findDroppedUnrelatedTomlTable(beforeText, afterText, serverName) {
+  const isTarget = (keys) => keys.length >= 2 && keys[0] === 'mcp_servers' && keys[1] === serverName;
+  const before = collectTomlDefinitions(beforeText).headers.filter((h) => !isTarget(h.keys));
+  const after = new Set(collectTomlDefinitions(afterText).headers.map((h) => JSON.stringify(h.keys)));
+  for (const h of before) {
+    const path = JSON.stringify(h.keys);
+    if (!after.has(path)) return h.keys.join('.');
+  }
+  return null;
+}
+
+/**
  * Inspect whether `[mcp_servers.<serverName>]` exists in Codex `config.toml` and extract its lines.
  * Header matching is canonical (quoted and bare key segments compare equal), and
  * quoted headers such as `[projects."/path#frag"]` correctly end the section.
@@ -1074,6 +1113,8 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
     }
     const cleaned = nextLines.join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '').replace(/\s*$/, '');
     const nextText = cleaned ? `${cleaned}\n` : '';
+    const dropped = findDroppedUnrelatedTomlTable(text, nextText, serverName);
+    if (dropped) return { ok: false, error: `Refused: edit would drop unrelated TOML table [${dropped}]` };
     return { ok: true, changed: nextText !== text, nextText };
   }
 
@@ -1085,6 +1126,8 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
     if (!recheck.ok) return { ok: false, error: recheck.error };
     const dup = findDuplicateTomlTable(nextText);
     if (dup) return { ok: false, error: `Refused invalid TOML result: duplicate table [${dup}]` };
+    const dropped = findDroppedUnrelatedTomlTable(text, nextText, serverName);
+    if (dropped) return { ok: false, error: `Refused: edit would drop unrelated TOML table [${dropped}]` };
     return { ok: true, changed: nextText !== text, nextText };
   }
 
@@ -1116,6 +1159,8 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
     if (!recheck.ok) return { ok: false, error: recheck.error };
     const dup = findDuplicateTomlTable(nextText);
     if (dup) return { ok: false, error: `Refused invalid TOML result: duplicate table [${dup}]` };
+    const dropped = findDroppedUnrelatedTomlTable(text, nextText, serverName);
+    if (dropped) return { ok: false, error: `Refused: edit would drop unrelated TOML table [${dropped}]` };
     return { ok: true, changed: nextText !== text, nextText };
   }
 
@@ -1128,6 +1173,8 @@ export function computeTomlMcpEdit({ currentText, serverName = 'weavex', entry =
   if (!recheck.ok) return { ok: false, error: recheck.error };
   const dup = findDuplicateTomlTable(nextText);
   if (dup) return { ok: false, error: `Refused invalid TOML result: duplicate table [${dup}]` };
+  const dropped = findDroppedUnrelatedTomlTable(text, nextText, serverName);
+  if (dropped) return { ok: false, error: `Refused: edit would drop unrelated TOML table [${dropped}]` };
   return { ok: true, changed: nextText !== text, nextText };
 }
 
