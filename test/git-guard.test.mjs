@@ -32,7 +32,10 @@ function makeRepo() {
     git('-c', 'user.name=Test', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', msg);
     return git('rev-parse', 'HEAD').trim();
   };
-  git('init', '-q');
+  // Explicit branch so fixtures are deterministic across environments (CI git defaults to
+  // 'master'; GG-09 checks out origin/main). Matches the local default and avoids relying on
+  // the runner's init.defaultBranch.
+  git('init', '-q', '-b', 'main');
   return { dir, git, write, commit, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 

@@ -205,7 +205,10 @@ test('terminal formatter enables color only on interactive TTY without NO_COLOR 
 import os, pty, select, subprocess, sys
 def run_pty(extra_env):
     master, slave = pty.openpty()
-    env = dict(os.environ, **extra_env)
+    # Strip inherited NO_COLOR/WEAVEX_PLAIN so the "color" case is not suppressed by the
+    # ambient environment (CI sets NO_COLOR=1 globally for the test step).
+    env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "WEAVEX_PLAIN")}
+    env.update(extra_env)
     proc = subprocess.Popen([sys.argv[1], sys.argv[2], "doctor"], stdin=slave, stdout=slave, stderr=slave, env=env)
     os.close(slave)
     chunks = []
