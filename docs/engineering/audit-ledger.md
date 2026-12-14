@@ -178,7 +178,8 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 - Cycle C (fresh read-only review, 3 reviewers): COMPLETE — 3 NEW high; analyzer scope CLEAN (differential A/B over 58 Python/JS cases, cycle B regression-free). C-H2-01 (incomplete H2 regex stripper, statement-position), C-SEC-02 (SSE `connected` unsanitized secret leak), C-CFG-01 (Codex TOML quote-aware corruption). All FIXED checkpoint 22 (`bf8b583`); lead-verified FULL SUITE 370/370. Stale landing docs (`--affected`, false OpenAI claim) also corrected.
 - Cycle D (fresh read-only review, 3 reviewers): COMPLETE — 6 NEW high. D-AN-01 (Python class scope leaks into methods), D-HT-01 (Vite escaped-slash rewrite), D-AN-02 (unaliased dotted imports), D-AS-01 (Celery global task map), D-H2-01 (regex after `export default`), D-CFG-01 (implicit TOML tables). All FIXED checkpoint 24 (`fd682b7`); lead-verified FULL SUITE 433/433. Cycle C fixes confirmed regression-free by the D reviewers.
 - Cycle E (fresh read-only review, 3 reviewers): COMPLETE — 4 NEW high; surface scope CLEAN (D-CFG-01 regression-free via 20-case adversarial + multiline tomllib batteries). E-H2-01 (template-interpolation regex), E-H2-02 (JSX text as comments), E-DIFF-01 (confident rename suppresses removed-used), E-AS-01 (D-AS-01 Celery over-correction regression). All FIXED checkpoint 26 (`fd4599c`); lead-verified FULL SUITE 472/472. formattingOnly now uses the TypeScript parser to identify true comments (eliminates the hand-rolled-lexer hiding class).
-- Cycles F–G: pending (run until two consecutive cycles find no new critical/high; B/C/D/E each found new high, so the clean streak has not started).
+- Cycle F (fresh read-only review, 3 reviewers): COMPLETE — 4 NEW high. F-AS-01 (beat `name=` custom-task full-name match), F-AS-02 (module-qualified priority over own task), F-DIFF-01 (rename check fabricates for member accesses), F-CFG-01 (TOML multiline escaped-quote phantom swallows tables). All FIXED checkpoint 28 (`43be515`); lead-verified FULL SUITE 527/527. E-H2 parser-based formattingOnly confirmed robust (16-case adversarial, 0 hidden). Disclosed below-bar limits: namespace-member access of a renamed export; nested-scope shadowing; TOML line-ending backslash parity across continuation lines (safety net refuses).
+- Cycles G–H: pending (run until two consecutive cycles find no new critical/high; B/C/D/E/F each found new high, so the clean streak has not started).
 
 ### Cycle B findings (fresh review; distinct from the 87 cycle-A IDs)
 
@@ -220,6 +221,15 @@ Environment: macOS, Node v26.13.1, structural mode. Scale: WeCertify (286 tracke
 | E-H2-02 | high | change-intelligence.mjs stripJsComments:120-130 | JSX text children lexed as JS comments (`/*` text, `//` URL) → over-strips real code | same parser path; JsxText-overlap filter discards misread ranges; ScriptKind JSX/TSX | verified (checkpoint 26) |
 | E-DIFF-01 | high | diff.mjs detectRenames:129; change-intelligence.mjs:455-496,632 | confident same-span rename suppresses removed-used check; un-migrated callers break but reported benign LOW | findUnmigratedRenameConsumers AST old-name reference scan → HIGH removed-used-symbol; migrated renames stay benign | verified (checkpoint 26) |
 | E-AS-01 | high | async.mjs resolveCeleryJob:1374-1402 (D-AS-01 regression) | bare-name binding + same-owner wall dropped cross-owner module-qualified/beat edges; phantom job fabricated | full dotted receiver + module-binding resolution via import-model `allows`; phantom fallback removed | verified (checkpoint 26) |
+
+### Cycle F findings (fresh review)
+
+| ID | Sev | Evidence | Root cause | Correction | Status |
+|----|-----|----------|------------|------------|--------|
+| F-AS-01 | high | async.mjs resolveCeleryJob:1416 (E-AS-01 regression) | only last dotted segment matched; full custom `name=` key never queried → beat triggers edge dropped/mis-targeted | taskInFile prefers exact full dotted receiver key; fullMatches over nameMatches | verified (checkpoint 28) |
+| F-AS-02 | high | async.mjs:1423-1443 | module-qualified step-1 result overridden by own-file merge + inApp tiebreak | module-qualified resolves exclusively; own-file fallback only for unqualified bare names | verified (checkpoint 28) |
+| F-DIFF-01 | high | change-intelligence.mjs findUnmigratedRenameConsumers:450 (E-DIFF-01 regression) | flagged any matching Identifier incl. member-access/JSX-attr/qualified-name → fabricated HIGH break | isNonReferencePosition excludes non-reference positions + local-binding shadowing guard | verified (checkpoint 28) |
+| F-CFG-01 | high | config-editor.mjs scanTomlLines:543 | multiline close indexOf ignores backslash escapes → phantom multiline swallows tables → install/remove deletes unrelated tables | escape-aware findTomlBasicStringClose + findDroppedUnrelatedTomlTable safety net on all 4 write paths | verified (checkpoint 28) |
 
 ## Independent perf verification (lead, isolated WeCertify clone; original untouched)
 
