@@ -75,7 +75,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
           code={`weavex check --explain\nweavex test\nweavex guard status`}
         />
         <p>
-          <code>weavex check</code> compares <code>HEAD</code> against <code>WORKTREE</code> unless you pass <code>--staged</code>, <code>--incoming</code>, <code>--pre-push</code>, or explicit <code>--base</code> / <code>--target</code>. Strict mode is opt-in and exits <code>1</code> only for CRITICAL or HIGH findings.
+          <code>weavex check</code> compares <code>HEAD</code> against <code>WORKTREE</code> unless you pass <code>--staged</code>, <code>--incoming</code>, <code>--pre-push</code>, or explicit <code>--base</code> / <code>--target</code>. Strict mode is opt-in and exits <code>1</code> for CRITICAL or HIGH findings, or when a <code>--pre-push</code> analysis cannot be baselined against the remote (incomplete).
         </p>
       </>
     ),
@@ -324,7 +324,7 @@ export const DOC_PAGES: Record<string, DocPageSpec> = {
               <ul>
                 <li>Compares <code>HEAD -&gt; WORKTREE</code> by default, or <code>--staged</code> (<code>HEAD -&gt; INDEX</code>), <code>--incoming</code>, <code>--pre-push</code>, or explicit <code>--base</code> / <code>--target</code>.</li>
                 <li><code>--explain</code> adds consumer locations and remediation steps; <code>--json</code> emits v1 JSON report.</li>
-                <li><code>--strict</code> exits <code>1</code> when CRITICAL or HIGH breaking findings exist (advisory mode exits <code>0</code>).</li>
+                <li><code>--strict</code> exits <code>1</code> when CRITICAL or HIGH breaking findings exist, or when <code>--pre-push</code> analysis is incomplete (missing remote baseline); advisory mode exits <code>0</code>.</li>
               </ul>
             ),
           },

@@ -1,6 +1,6 @@
 {
   "name": "@monojitgoswami69/weavex",
-  "version": "1.0.0",
+  "version": "1.0.0-dev.0",
   "description": "Local-first architecture graph, API contract checker, and MCP server for codebases",
   "license": "MIT",
   "homepage": "https://weavex.mgbuilds.in/",
@@ -35,10 +35,12 @@
     "demo:guard": "node scripts/demo-guard.mjs"
   },
   "dependencies": {
-    "pyright": "1.1.414",
     "tree-sitter-wasms": "0.1.13",
     "typescript": "5.9.3",
     "web-tree-sitter": "0.25.10"
+  },
+  "optionalDependencies": {
+    "pyright": "1.1.414"
   },
   "files": [
     "bin/weavex.js",

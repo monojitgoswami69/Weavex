@@ -1,7 +1,7 @@
 export const SITE = {
   name: 'Weavex',
   packageName: '@monojitgoswami69/weavex',
-  packageVersion: '1.0.0',
+  packageVersion: '1.0.0-dev.0',
   // Release gate: the package is NOT yet published to npm. Flip to true only
   // after a real publication; all install claims/links key off this flag.
   npmPublished: false,
