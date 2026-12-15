@@ -479,8 +479,10 @@ export async function taskContext({ root, store, graph, client, task, limit = 8,
   return base;
 }
 
-/** Record an engineering memory (decision / failed_approach / fix / risk). Dedup by content hash. */
-export async function recordMemory({ root, store, client, kind, text, refs = [], verified = false, session = null }) {
+/** Record an engineering memory (decision / failed_approach / fix / risk). Dedup by content hash.
+ *  `meta` adds structured labels (e.g. why/instead for a failed approach, guard/blocked for a Git
+ *  Guard block) so recall and the briefing can surface the cause and the remedy, not just the text. */
+export async function recordMemory({ root, store, client, kind, text, refs = [], verified = false, session = null, meta = {} }) {
   if (!client) return { ok: false, error: 'Geniffy not configured/enabled or GENIFFY_API_KEY missing; memory not recorded. Local graph unaffected.' };
   const config = loadMemoryConfig(store);
   const repoId = config.repoId || repoIdFor(root);
@@ -493,14 +495,61 @@ export async function recordMemory({ root, store, client, kind, text, refs = [],
   const labels = { project: labelName(project), category, verified: verified ? 'true' : 'false' };
   if (refs[0]) labels.entity = String(refs[0]).slice(0, 300);
   if (session) labels.session = String(session).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60);
+  for (const [k, v] of Object.entries(meta ?? {})) {
+    if (v === undefined || v === null || v === '') continue;
+    labels[String(k).slice(0, 40)] = String(v).slice(0, 300);
+  }
   // The top-level `session` param goes with `messages` (session turns); a standalone session id
   // is rejected (422). Keep the session identifier in labels.session instead.
   const res = await client.addMemory({ text: body.slice(0, 2000000), title: `${category}: ${body.slice(0, 80)}`, external_id: externalId, labels, said_at: new Date().toISOString() });
   const source = res?.source ?? res;
   const manifest = loadManifest(store);
-  manifest.records[externalId] = { external_id: externalId, hash: sha(body), sourceId: source?.id ?? null, kind: category, file: null, title: `${category}`, nodeId: refs[0] ?? null, refs, updatedAt: new Date().toISOString(), memory: true };
+  const entry = { external_id: externalId, hash: sha(body), sourceId: source?.id ?? null, kind: category, file: null, title: `${category}`, nodeId: refs[0] ?? null, refs, updatedAt: new Date().toISOString(), memory: true };
+  if (meta?.guard) { entry.guard = String(meta.guard).slice(0, 40); if (meta.summary) entry.summary = String(meta.summary).slice(0, 200); }
+  manifest.records[externalId] = entry;
   saveManifest(store, manifest);
   return { ok: true, external_id: externalId, sourceId: source?.id ?? null, status: source?.status ?? 'reading', category, verified };
+}
+
+/** When Git Guard blocks a commit/push in strict mode, remember WHY as a verified failed_approach so
+ *  the next agent's MCP briefing (get_session_briefing / get_task_context) instantly warns about this
+ *  kind of change. Deterministic text (no timestamp) → dedup by content hash; opt-in (memory enabled +
+ *  client); best-effort — Geniffy being down never changes the block, it just isn't enriched. Only the
+ *  CRITICAL/HIGH findings (the ones that actually block) are recorded. */
+export async function recordGuardBlock({ root, store, client, findings = [], mode = 'pre-commit', breakingCount = 0, incomplete = false }) {
+  if (!client) return { ok: false, skipped: true, reason: 'Memory disabled/unconfigured or GENIFFY_API_KEY missing; block not recorded (the local guard block stands).' };
+  const breaking = (Array.isArray(findings) ? findings : []).filter((f) => f && (f.severity === 'CRITICAL' || f.severity === 'HIGH'));
+  if (!breaking.length && !incomplete) return { ok: false, skipped: true, reason: 'No breaking findings to record.' };
+  const modeLabel = mode === 'pre-push' ? 'push' : mode === 'incoming' ? 'incoming change' : 'commit';
+  const lines = [`Git Guard blocked a ${modeLabel} (strict mode): ${breakingCount || breaking.length} breaking change(s) detected against the current code graph.`];
+  for (const f of breaking.slice(0, 6)) {
+    const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ''})` : '';
+    lines.push(`- [${f.severity}] ${f.title ?? f.category ?? 'breaking change'}${loc}. ${f.explanation ?? ''}${f.remediation ? ` Fix: ${f.remediation}` : ''}`.replace(/\s+$/g, ''));
+  }
+  if (incomplete) lines.push('- Pre-push analysis was incomplete (an outgoing ref could not be baselined against the remote); strict mode holds the push until it can be analyzed.');
+  lines.push('Do not commit/push this kind of change without repairing affected consumers/tests first; keep removed or changed APIs backward-compatible.');
+  const text = lines.join('\n');
+  const why = breaking[0]?.explanation ?? (incomplete ? 'Pre-push analysis incomplete; the outgoing ref could not be baselined against the remote.' : 'Breaking change detected against the current graph.');
+  const instead = breaking[0]?.remediation ?? 'Repair affected consumers/tests and keep APIs backward-compatible before committing/pushing.';
+  const refs = [...new Set(breaking.flatMap((f) => [...(f.nodeIds ?? []), ...(f.file ? [f.file] : [])]))].slice(0, 20);
+  try {
+    const res = await recordMemory({ root, store, client, kind: 'failed_approach', text, refs, verified: true, meta: { why, instead, guard: mode, blocked: 'true', summary: breaking[0]?.title ?? 'Incomplete pre-push analysis' } });
+    return { ...res, recorded: res.ok === true, mode, breakingCount: breakingCount || breaking.length, incomplete };
+  } catch (err) {
+    return { ok: false, error: err.message, code: err.code ?? null, requestId: err.requestId ?? null, mode };
+  }
+}
+
+/** List Git Guard blocks remembered locally (offline, from the manifest) — what kinds of change get
+ *  blocked in this repo, newest first. No network: the deterministic local record of recorded blocks. */
+export function listGuardBlocks({ store, limit = 50 }) {
+  const manifest = loadManifest(store);
+  const blocks = Object.values(manifest.records ?? {})
+    .filter((r) => r && r.guard && r.kind === 'failed_approach')
+    .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))
+    .slice(0, limit)
+    .map((r) => ({ external_id: r.external_id, guard: r.guard, summary: r.summary ?? null, refs: r.refs ?? [], sourceId: r.sourceId ?? null, updatedAt: r.updatedAt ?? null }));
+  return { ok: true, blocks, total: blocks.length };
 }
 
 /** Record a session handover (done / next / blocked). New source per session preserves history. */

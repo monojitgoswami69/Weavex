@@ -267,7 +267,7 @@ weavex memory status [--probe] [--json] [--dir <path>]
 weavex memory sync [--wait <seconds>] [--dry-run] [--json] [--dir <path>]
 weavex memory search <query> [--limit N] [--json] [--dir <path>]
 weavex memory briefing [--cue <text>] [--budget <chars>] [--json] [--dir <path>]
-weavex memory record --kind <decision|failed_approach|fix|risk> --text <text> [--refs a,b] [--verified] [--session <id>]
+weavex memory record --kind <decision|failed_approach|fix|risk> --text <text> [--refs a,b] [--verified] [--why <text>] [--instead <text>] [--session <id>]
 weavex memory handover --done <text> --next <text> [--blocked <a|b>] [--session <id>] [--note <text>]
 weavex memory forget [--space] --yes [--dir <path>]
 weavex memory match "<error>" [--command <cmd>] [--project <name>] [--json] [--dir <path>]
@@ -275,6 +275,7 @@ weavex memory session --transcript <file.json> [--session-id <id>] [--tool <name
 weavex memory skills [--check] [--state <active|retired>] [--project <name>] [--json] [--dir <path>]
 weavex memory outcome --id <skill id> (--helped|--failed) [--json]
 weavex memory correct --id <memory id> --text <text> [--json]
+weavex memory blocks [--limit N] [--json] [--dir <path>]   # Git Guard blocks remembered locally (auto-recorded on strict blocks)
 ```
 
 ### MCP workflow tools
@@ -282,7 +283,7 @@ weavex memory correct --id <memory id> --text <text> [--json]
 With memory configured, `weavex mcp` also exposes:
 - `get_task_context` — Geniffy briefing + recall resolved against the current graph (currency: `current`/`stale`/`missing`), 1-hop relationships, and recorded failed approaches. Compact and bounded.
 - `get_session_briefing` — fast project briefing + failed attempts (no model call).
-- `record_engineering_memory` — save a decision/failed_approach/fix/risk (write).
+- `record_engineering_memory` — save a decision/failed_approach/fix/risk, with optional `why`/`instead` for failed approaches (write). Git Guard strict-mode blocks are auto-recorded as failed approaches and surfaced in the briefing tools.
 - `record_session_handover` — save done/next/blocked for the next session (write).
 - `match_skills` — on a failed tool/command, the proven fix (skill card) + prior failed attempts matched by the error's own words; each skill's mentions validated against the current graph (currency: `current`/`partial`/`stale`).
 - `record_session` — save a whole coding session WITH its tool calls so Geniffy learns proven skills + failed attempts (write).
@@ -293,6 +294,10 @@ With memory configured, `weavex mcp` also exposes:
 ### The skills loop (PS-05: never repeat a failed fix)
 
 Geniffy learns **skills** (proven fixes) and **attempts** (failed fixes) from whole sessions saved with their tool calls (`record_session` / `weavex memory session`). When a tool or command fails, `match_skills` / `weavex memory match "<error>"` returns the proven fix as a ready-to-read card plus prior failed attempts matched by the error's own words — so an agent skips the dead end and applies the fix that worked. Weavex adds deterministic grounding: each skill's mentions (files/symbols) are validated against the **current local graph** (`current`/`partial`/`stale`), and `check_skills` reports which mentions are gone so Geniffy can set aside or retire stale skills. `record_skill_outcome` closes the loop (three failures without a success retire a skill), and `correct_memory` marks a mistaken recall wrong and saves the fix.
+
+### Git Guard blocks become shared memory (PS-05: know what causes errors)
+
+Weavex's **Git Guard** (`weavex guard install --strict`) blocks commits/pushes that introduce CRITICAL/HIGH breaking changes (e.g. removing an export that consumers still import). When memory is enabled, each strict-mode block is **auto-recorded as a verified `failed_approach`** — the breaking findings, the affected files/symbols, *why* it breaks, and *what to do instead* — deduplicated by content. Any agent connecting via MCP then instantly sees it in `get_session_briefing` / `get_task_context` as a prior failed attempt, so it knows what kind of change gets blocked **before** trying it. The recording is best-effort and bounded (short timeout, no retries): it never hangs the hook or changes the block, and degrades silently when Geniffy is unavailable. List what has been remembered locally with `weavex memory blocks` (offline). Disable auto-recording by setting `recordGuardBlocks:false` in the memory config.
 
 ### Reproduce the demo & benchmark
 
@@ -314,7 +319,7 @@ The benchmark reports **measured** retrieval-payload size, tool calls, latency, 
 
 ### Inherited baseline vs new Buildathon work
 
-Weavex is derived from the author's earlier **Relio** project (MIT; see [NOTICE](NOTICE)). The local graph engine, detectors, impact/contract analysis, Explorer, Git Guard, and MCP query tools are the **inherited baseline**. The **new Studio1 Buildathon work** is the Geniffy engineering-memory integration above: client, representations, incremental sync, recall + validation, record/handover/forget, the skills loop (session save → skill match → graph-validated check → outcome → correct), the `weavex memory` CLI, the 9 MCP workflow tools, benchmark, demo, and tests.
+Weavex is derived from the author's earlier **Relio** project (MIT; see [NOTICE](NOTICE)). The local graph engine, detectors, impact/contract analysis, Explorer, Git Guard, and MCP query tools are the **inherited baseline**. The **new Studio1 Buildathon work** is the Geniffy engineering-memory integration above: client, representations, incremental sync, recall + validation, record/handover/forget, the skills loop (session save → skill match → graph-validated check → outcome → correct), Git Guard block reasons auto-recorded to shared memory and surfaced in agent briefings, the `weavex memory` CLI, the 9 MCP workflow tools, benchmark, demo, and tests.
 
 ## Privacy & Intake Boundaries
 

@@ -32,7 +32,7 @@ function getPositionalArgs() {
   const result = [];
   const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--analysis', '--base', '--target', '--client', '--agent', '--agent-name', '--skills', '--scope',
     '--dir', '--space', '--project', '--wait', '--limit', '--budget', '--query', '--kind', '--text', '--refs', '--session', '--done', '--next', '--blocked', '--note', '--cue',
-    '--error', '--command', '--transcript', '--messages', '--session-id', '--tool', '--branch', '--commits', '--title', '--id', '--state']);
+    '--error', '--command', '--transcript', '--messages', '--session-id', '--tool', '--branch', '--commits', '--title', '--id', '--state', '--why', '--instead']);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (takesValue.has(arg)) { i++; continue; }
@@ -197,14 +197,15 @@ ${fmt.bold('Memory (Geniffy, opt-in)')}
   ${c('weavex memory sync')} [--dry-run] [--wait N] [--dir DIR] [--json]
   ${c('weavex memory search "<query>"')} [--limit N] [--budget N] [--dir DIR] [--json]
   ${c('weavex memory briefing')} [--cue "task"] [--dir DIR] [--json]
-  ${c('weavex memory record')} --kind <decision|failed_approach|fix|risk> --text "..." [--refs id1,id2] [--verified] [--session S] [--dir DIR] [--json]
+  ${c('weavex memory record')} --kind <decision|failed_approach|fix|risk> --text "..." [--refs id1,id2] [--verified] [--why "..."] [--instead "..."] [--session S] [--dir DIR] [--json]
   ${c('weavex memory handover')} [--done "a|b"] [--next "a|b"] [--blocked "a|b"] [--session S] [--note "..."] [--dir DIR] [--json]
   ${c('weavex memory forget')} [--space] [--yes] [--dir DIR] [--json]
   ${c('weavex memory match "<error>"')} [--command CMD] [--project NAME] [--dir DIR] [--json]
   ${c('weavex memory session')} --transcript <file.json> [--session-id S] [--tool T] [--branch B] [--commits C] [--title T] [--json]
   ${c('weavex memory skills')} [--check] [--state active|retired] [--project NAME] [--dir DIR] [--json]
   ${c('weavex memory outcome')} --id <skill id> (--helped|--failed) [--json]
-  ${c('weavex memory correct')} --id <memory id> --text "what is true" [--json]`);
+  ${c('weavex memory correct')} --id <memory id> --text "what is true" [--json]
+  ${c('weavex memory blocks')} [--limit N] [--dir DIR] [--json]  ${fmt.dim('# Git Guard blocks remembered locally (auto-recorded on strict blocks)')}`);
 }
 
 function analyzeWorkingTree() {
@@ -245,7 +246,7 @@ try {
     '--dir', '--space', '--project', '--wait', '--limit', '--budget', '--query',
     '--kind', '--text', '--refs', '--session', '--done', '--next', '--blocked',
     '--note', '--cue', '--probe', '--verified',
-    '--error', '--command', '--transcript', '--messages', '--session-id', '--tool', '--branch', '--commits', '--title', '--id', '--state',
+    '--error', '--command', '--transcript', '--messages', '--session-id', '--tool', '--branch', '--commits', '--title', '--id', '--state', '--why', '--instead',
     '--check', '--helped', '--failed',
   ]);
   const KNOWN_SHORT = new Set(['-h', '-v', '-y']);
@@ -647,6 +648,23 @@ try {
     const { analyzeChangeReport, formatChangeReportText } = await import('./change-intelligence.mjs');
     if (existsSync(databasePath(root))) store = openStore(root);
 
+    // Best-effort shared memory (PS-05): when strict mode BLOCKS, remember WHY so the next agent's
+    // MCP briefing warns about this kind of change. Opt-in (memory enabled + key), bounded (short
+    // timeout, no retries), and never changes the block exit code or hangs the hook.
+    const rememberBlock = async (findings, mode, { breakingCount = 0, incomplete = false } = {}) => {
+      try {
+        if (!store) return;
+        const memory = await import('./memory.mjs');
+        const config = memory.loadMemoryConfig(store);
+        if (!config.enabled || config.recordGuardBlocks === false) return;
+        const { clientFromEnv } = await import('./geniffy.mjs');
+        const client = clientFromEnv(config, { timeoutMs: 4000, maxRetries: 0 });
+        if (!client) return;
+        const res = await memory.recordGuardBlock({ root, store, client, findings, mode, breakingCount, incomplete });
+        if (res?.recorded && !jsonOut) fmtErr.print("weavex: block reason saved to memory — the next agent's briefing will warn about this kind of change.");
+      } catch { /* best-effort: the deterministic block stands regardless of Geniffy */ }
+    };
+
     if (prePush) {
       const { readFileSync } = await import('node:fs');
       const { parsePrePushRefs } = await import('./git-guard.mjs');
@@ -682,7 +700,10 @@ try {
           fmt.print(`${fmt.warn(`${fmt.sym.warn} Pre-push analysis incomplete`)} ${fmt.dim('— some outgoing refs could not be baselined against the remote; strict mode holds the push.')}`);
         }
       }
-      if (strict && (totalBreaking > 0 || parsed.incomplete)) process.exitCode = 1;
+      if (strict && (totalBreaking > 0 || parsed.incomplete)) {
+        process.exitCode = 1;
+        await rememberBlock(reports.flatMap((r) => r.findings ?? []), 'pre-push', { breakingCount: totalBreaking, incomplete: !!parsed.incomplete });
+      }
     } else if (incoming) {
       const transition = store?.getMeta?.('last_head_transition') ?? null;
       if (!transition?.previousHead || !transition?.currentHead) {
@@ -707,7 +728,10 @@ try {
           fmt.blank();
           fmt.print(formatChangeReportText(report, { explain, strict, color: fmt.useColor, unicode: fmt.useUnicode }));
         }
-        if (strict && (report.summary?.breakingChanges ?? 0) > 0) process.exitCode = 1;
+        if (strict && (report.summary?.breakingChanges ?? 0) > 0) {
+          process.exitCode = 1;
+          await rememberBlock(report.findings ?? [], 'incoming', { breakingCount: report.summary?.breakingChanges ?? 0 });
+        }
       }
     } else {
       const report = await analyzeChangeReport({
@@ -724,6 +748,7 @@ try {
       }
       if (strict && (report.summary?.breakingChanges ?? 0) > 0) {
         process.exitCode = 1;
+        await rememberBlock(report.findings ?? [], staged ? 'pre-commit' : 'check', { breakingCount: report.summary?.breakingChanges ?? 0 });
       }
     }
   } else if (command === 'guard') {

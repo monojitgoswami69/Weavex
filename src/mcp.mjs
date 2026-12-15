@@ -32,7 +32,7 @@ const SERVER_INSTRUCTIONS = 'Weavex exposes local code-graph tools (read-only) p
   + 'Call get_weavex_status first; if uninitialized call initialize_weavex then analyze_repository, and if stale call analyze_repository to refresh. '
   + 'Large collections are capped: read each collection\'s total/truncated flags and use limit/offset to page. '
   + 'search_symbols tokenizes natural-language queries and ranks exact name matches first. '
-  + 'Memory tools (get_task_context, get_session_briefing, record_engineering_memory, record_session_handover, match_skills, record_session, check_skills, record_skill_outcome, correct_memory) use Geniffy only when memory is enabled and GENIFFY_API_KEY is set; otherwise they report unavailable and all local graph tools still work. record_*/correct_memory write to your Geniffy project space. match_skills returns proven fixes + failed attempts on an error, validated against the current graph; record_session saves whole sessions with tool calls so Geniffy learns skills.';
+  + 'Memory tools (get_task_context, get_session_briefing, record_engineering_memory, record_session_handover, match_skills, record_session, check_skills, record_skill_outcome, correct_memory) use Geniffy only when memory is enabled and GENIFFY_API_KEY is set; otherwise they report unavailable and all local graph tools still work. record_*/correct_memory write to your Geniffy project space. match_skills returns proven fixes + failed attempts on an error, validated against the current graph; record_session saves whole sessions with tool calls so Geniffy learns skills. Git Guard strict-mode commit/push blocks are auto-remembered as failed approaches and surfaced in get_session_briefing/get_task_context so agents know what causes errors.';
 const NODE_TYPE_SET = new Set(Object.keys(NODE_TYPES));
 const SEARCH_STOPWORDS = new Set([
   'where', 'is', 'are', 'was', 'were', 'be', 'the', 'a', 'an', 'what', 'which', 'how', 'does', 'do', 'did',
@@ -294,7 +294,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'record_engineering_memory',
-    description: 'Record an engineering memory to the project Geniffy space: a decision, a failed approach (with why it failed), a verified fix (with evidence), or a risk. Deduplicated by content. Requires memory enabled + GENIFFY_API_KEY; otherwise returns ok=false without affecting local tools.',
+    description: 'Record an engineering memory to the project Geniffy space: a decision, a failed approach (with why it failed and what to do instead), a verified fix (with evidence), or a risk. Deduplicated by content. Git Guard strict-mode blocks are auto-recorded as failed approaches, so get_session_briefing/get_task_context warn agents about changes that get blocked. Requires memory enabled + GENIFFY_API_KEY; otherwise returns ok=false without affecting local tools.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -303,6 +303,8 @@ export const MCP_TOOLS = [
         refs: { type: 'string', description: 'Comma-separated Weavex entity ids this memory concerns (e.g. function:src/api.mjs:listUsers).' },
         verified: { type: 'boolean', description: 'True only if proven (tested/observed), not a guess.' },
         session: { type: 'string' },
+        why: { type: 'string', description: 'For failed_approach: why it failed / what causes the error (surfaced in the briefing).' },
+        instead: { type: 'string', description: 'For failed_approach: what to do instead / the remedy (surfaced in the briefing).' },
       },
       required: ['kind', 'text'],
       additionalProperties: false,
@@ -1072,7 +1074,7 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
       const client = clientFromEnv(config);
       const refs = String(args.refs ?? '').split(',').map((s) => s.trim()).filter(Boolean);
       try {
-        const result = await recordMemory({ root: absRoot, store, client, kind: args.kind, text: String(args.text), refs, verified: Boolean(args.verified), session: args.session ?? null });
+        const result = await recordMemory({ root: absRoot, store, client, kind: args.kind, text: String(args.text), refs, verified: Boolean(args.verified), session: args.session ?? null, meta: { why: args.why, instead: args.instead } });
         return sanitizeValue(result);
       } catch (err) {
         return sanitizeValue({ ok: false, error: err.message, code: err.code ?? null, requestId: err.requestId ?? null });

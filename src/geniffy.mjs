@@ -304,10 +304,10 @@ export function createGeniffyClient(opts = {}) {
  * Resolve a client from the environment + config without ever exposing the key.
  * Returns null when memory is unconfigured/disabled or no key is present (offline-safe).
  */
-export function clientFromEnv(config, { fetchImpl, baseUrl, timeoutMs } = {}) {
+export function clientFromEnv(config, { fetchImpl, baseUrl, timeoutMs, maxRetries } = {}) {
   const apiKey = process.env.GENIFFY_API_KEY;
   if (!config?.enabled || !config?.space || typeof apiKey !== 'string' || !apiKey) return null;
-  return createGeniffyClient({ apiKey, space: config.space, fetchImpl, baseUrl: baseUrl || config.apiBase || GENIFFY_BASE_URL, timeoutMs });
+  return createGeniffyClient({ apiKey, space: config.space, fetchImpl, baseUrl: baseUrl || config.apiBase || GENIFFY_BASE_URL, timeoutMs, maxRetries });
 }
 
 /**

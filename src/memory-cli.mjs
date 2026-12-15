@@ -16,8 +16,8 @@ const MEMORY_USAGE = `Weavex memory (Geniffy, opt-in) — shared engineering mem
       Retrieve task context: Geniffy recall resolved + validated against the current local graph.
   weavex memory briefing [--cue "task"] [--dir DIR] [--json]
       Session briefing: goal, open items, decisions, and prior failed attempts.
-  weavex memory record --kind <decision|failed_approach|fix|risk> --text "..." [--refs id1,id2] [--verified] [--session S] [--dir DIR] [--json]
-      Record an engineering memory (failed approach with reason, verified fix, decision, risk).
+  weavex memory record --kind <decision|failed_approach|fix|risk> --text "..." [--refs id1,id2] [--verified] [--why "..."] [--instead "..."] [--session S] [--dir DIR] [--json]
+      Record an engineering memory (failed approach with reason + remedy, verified fix, decision, risk).
   weavex memory handover [--done "a|b"] [--next "a|b"] [--blocked "a|b"] [--session S] [--note "..."] [--dir DIR] [--json]
       Save a session handover (done / next / blocked) for the next agent to resume.
   weavex memory forget [--space] [--yes] [--dir DIR] [--json]
@@ -32,6 +32,9 @@ const MEMORY_USAGE = `Weavex memory (Geniffy, opt-in) — shared engineering mem
       Report whether a matched skill helped or failed again (3 fails without help retires it).
   weavex memory correct --id <memory id> --text "what is actually true" [--json]
       Mark a recalled memory wrong (never used again) and save the correction.
+  weavex memory blocks [--limit N] [--dir DIR] [--json]
+      List Git Guard blocks remembered locally (what kinds of change get blocked, newest first).
+      Strict-mode commit/push blocks are auto-recorded when memory is enabled; agents see them in briefings.
 
 Local analysis, Explorer and Git Guard work fully without Geniffy. The API key stays in the
 environment (GENIFFY_API_KEY) and is never written to disk, logs, or results.`;
@@ -161,7 +164,7 @@ export async function runMemoryCommand({ subcommand, args, root, fmt, flagValue,
       const text = flagValue('--text') || positional[1];
       if (!text) throw new Error('Memory text is required: --text "..."');
       const refs = (flagValue('--refs') || '').split(',').map((s) => s.trim()).filter(Boolean);
-      const res = await memory.recordMemory({ root, store, client, kind, text, refs, verified: args.includes('--verified'), session: flagValue('--session') || null });
+      const res = await memory.recordMemory({ root, store, client, kind, text, refs, verified: args.includes('--verified'), session: flagValue('--session') || null, meta: { why: flagValue('--why') || undefined, instead: flagValue('--instead') || undefined } });
       if (!res.ok) { out(json, res, [`${fmt.sym.fail} ${res.error}`]); process.exitCode = 1; return; }
       out(json, res, [`${fmt.sym.ok} Recorded ${res.category}${res.verified ? ' (verified)' : ''}: ${res.external_id}`, `  source: ${res.sourceId ?? '(pending)'} status: ${res.status}`]);
       return;
@@ -257,6 +260,15 @@ export async function runMemoryCommand({ subcommand, args, root, fmt, flagValue,
       const res = await memory.correctMemory({ root, store, client, id, text });
       if (!res.ok) { out(json, res, [`${fmt.sym.fail} ${res.error}`]); process.exitCode = 1; return; }
       out(json, res, [`${fmt.sym.ok} Corrected memory ${res.id}: marked wrong (never used again); correction saved.`]);
+      return;
+    }
+
+    if (sub === 'blocks') {
+      const res = memory.listGuardBlocks({ store, limit: Number(flagValue('--limit')) || 50 });
+      const lines = [`${fmt.bold('Remembered Git Guard blocks')} (${res.total}) — changes that get blocked in this repo:`];
+      if (!res.blocks.length) lines.push('  (none yet — a strict-mode block is remembered automatically when memory is enabled)');
+      for (const b of res.blocks) lines.push(`  • [${b.guard}] ${b.summary ?? '(breaking change)'}${b.refs?.length ? ` — ${b.refs.slice(0, 4).join(', ')}` : ''} ${fmt.dim(`(${b.updatedAt ?? '?'})`)}`);
+      out(json, res, lines);
       return;
     }
 
