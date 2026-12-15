@@ -281,7 +281,7 @@ export function loadMemoryEnv(root) {
     if (!existsSync(file)) return;
     const text = readFileSync(file, 'utf8');
     for (const line of text.split(/\r?\n/)) {
-      const m = /^\s*(GENIFFY_API_KEY|GENIFFY_API_BASE)\s*=\s*(.*)$/.exec(line);
+      const m = /^\s*(?:export\s+)?(GENIFFY_API_KEY|GENIFFY_API_BASE)\s*=\s*(.*)$/.exec(line);
       if (!m) continue;
       const key = m[1];
       let val = m[2].trim();

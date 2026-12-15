@@ -12,7 +12,7 @@ import { headRevision, sync } from './sync.mjs';
 import { fingerprintTree, readEligibleWorktreeFiles } from './intake.mjs';
 import { selectAffectedTests } from './test-selector.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
-import { loadMemoryConfig, taskContext, recordMemory, recordHandover } from './memory.mjs';
+import { loadMemoryConfig, loadManifest, taskContext, recordMemory, recordHandover, isFailedApproachMemory } from './memory.mjs';
 import { clientFromEnv, loadMemoryEnv } from './geniffy.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
@@ -985,6 +985,7 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
     if (name === 'get_session_briefing') {
       const config = loadMemoryConfig(store);
       const client = clientFromEnv(config);
+      const manifest = loadManifest(store);
       if (!client) {
         return sanitizeValue({ available: false, source: 'local', message: config.enabled ? 'Geniffy unavailable or GENIFFY_API_KEY missing.' : 'Memory not enabled; enable with "weavex memory setup --yes".', briefing: null, attempts: [] });
       }
@@ -995,7 +996,7 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
         const seen = new Set(); const attempts = [];
         const push = (text, why, instead) => { const t = String(text ?? '').trim().slice(0, 400); const k = t.toLowerCase(); if (t && !seen.has(k)) { seen.add(k); attempts.push({ text: t, why: why ?? null, instead: instead ?? null }); } };
         for (const a of (res?.attempts ?? [])) push(a.text ?? a.what, a.why ?? a.reason, a.instead ?? a.what_worked);
-        for (const m of (res?.memories ?? [])) { const ml = m.labels ?? m.source?.labels ?? {}; if (ml.category === 'failed_approach') push(m.text, ml.why, ml.instead); }
+        for (const m of (res?.memories ?? [])) { const ml = m.labels ?? m.source?.labels ?? {}; if (isFailedApproachMemory(m, manifest)) push(m.text, ml.why, ml.instead); }
         return sanitizeValue({ available: true, source: 'geniffy', briefing: res?.briefing ?? null, now: res?.now ?? null, due: res?.due ?? null, attempts: attempts.slice(0, 8), lessons: (res?.lessons ?? []).slice(0, 8), memories: (res?.memories ?? []).slice(0, 8) });
       } catch (err) {
         return sanitizeValue({ available: false, source: 'geniffy', error: err.message, code: err.code ?? null, requestId: err.requestId ?? null, briefing: null, attempts: [] });

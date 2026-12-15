@@ -27,7 +27,8 @@ function languageOf(file) {
 }
 
 // Label names allow only letters, digits, dot, dash, underscore (Geniffy bad_labels otherwise).
-function labelName(value) {
+// Exported so memory.mjs uses the IDENTICAL project-label sanitization for search/forget filters.
+export function labelName(value) {
   return String(value ?? '').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60) || 'unknown';
 }
 
@@ -42,6 +43,7 @@ const REL_LABELS = new Set([
   'calls', 'imports', 'imports_from', 'requests', 'calls_service', 'handles', 'exposes',
   'reads_from', 'writes_to', 'queries', 'enqueues', 'consumes', 'publishes', 'subscribes_to',
   'tests', 'depends_on', 'renders', 'fetches', 'schedules', 'triggers', 'decorated_by',
+  'protects', 'intercepts', 'routes', 'deletes_from',
 ]);
 
 function buildAdjacency(graph) {
@@ -144,7 +146,7 @@ export function buildRepresentations(graph, opts = {}) {
   for (const app of apps) {
     const exposed = (out.get(app.id) ?? []).filter((e) => e.label === 'exposes' || e.label === 'routes');
     const deps = relList((out.get(app.id) ?? []).filter((e) => e.label === 'depends_on' || e.label === 'imports_from'), nodesById, 'out', 8);
-    const appRoutes = routes.filter((r) => r.communityId === app.communityId).slice(0, 10);
+    const appRoutes = routes.filter((r) => app.communityId != null && r.communityId === app.communityId).slice(0, 10);
     const root = app.metadata?.root || app.file || '';
     const text = [
       `Service '${app.name}' (${app.metadata?.kind || app.type})${root ? ` rooted at ${root}` : ''}.`,
@@ -161,7 +163,7 @@ export function buildRepresentations(graph, opts = {}) {
     const path = route.metadata?.path || route.name;
     const handlerEdges = (out.get(route.id) ?? []).filter((e) => e.label === 'handles');
     const handler = handlerEdges.length ? nameOf(nodesById, handlerEdges[0].target) : (route.metadata?.handler || null);
-    const serviceNode = apps.find((a) => a.communityId === route.communityId);
+    const serviceNode = apps.find((a) => route.communityId != null && a.communityId === route.communityId);
     const downstream = relList((out.get(route.id) ?? []).filter((e) => e.label === 'requests' || e.label === 'calls_service'), nodesById, 'out', 5);
     const guards = relList((inc.get(route.id) ?? []).filter((e) => e.label === 'protects' || e.label === 'intercepts'), nodesById, 'in', 4);
     const loc = route.file ? `${route.file}${route.line ? `:${route.line}` : ''}` : '';
@@ -190,7 +192,7 @@ export function buildRepresentations(graph, opts = {}) {
   for (const sym of important.slice(0, maxSymbols)) {
     const calls = relList((out.get(sym.id) ?? []).filter((e) => e.label === 'calls'), nodesById, 'out', 6);
     const callers = relList((inc.get(sym.id) ?? []).filter((e) => e.label === 'calls'), nodesById, 'in', 6);
-    const serviceNode = apps.find((a) => a.communityId === sym.communityId);
+    const serviceNode = apps.find((a) => sym.communityId != null && a.communityId === sym.communityId);
     const loc = sym.file ? `${sym.file}${sym.line ? `:${sym.line}` : ''}${sym.endLine ? `-${sym.endLine}` : ''}` : '';
     const doc = sym.docstring ? ` Documentation: "${String(sym.docstring).replace(/\s+/g, ' ').trim().slice(0, 400)}".` : '';
     const sig = sym.signature ? ` Signature: ${String(sym.signature).replace(/\s+/g, ' ').trim().slice(0, 300)}.` : '';

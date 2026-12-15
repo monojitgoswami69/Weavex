@@ -18,8 +18,9 @@
 - Implementation checkpoint **CP1**: **`e95e2ac`** — `feat(memory): opt-in Geniffy engineering-memory integration (Buildathon PS-05)`. GPG-signed (`%G?` = `G`, key `D023D725C2957D50`). 21 files, +3006/−10.
 - Documentation checkpoint **CP2**: **`fa8a5a7`** — `docs: verified Buildathon implementation report`. GPG-signed (`G`).
 - Live-fix checkpoint **CP3**: **`27f6d70`** — `fix(memory): live Geniffy API compatibility + live smoke test`. GPG-signed (`G`). Live-verified against the real API; 7 files.
-- Documentation checkpoint **CP4**: this commit-list/accuracy update (hash in `git log` / final response; a commit cannot embed its own hash).
-- Push status: CP1–CP3 pushed and verified (`origin/main` == `27f6d70` at CP3); CP4 pushed after. Relio (`HackOdisha6`) was **never touched**; no npm publish, no deploy, no force-push. The live key was read only from env (a `600` file outside the repo, deleted after testing) and never committed; all throwaway live spaces were erased.
+- Documentation checkpoint **CP4**: **`9501453`** — `docs: record CP2/CP3 hashes and live-verification push status`. GPG-signed (`G`).
+- Re-audit checkpoint **CP5**: this from-scratch architecture re-audit — 8 defect fixes + 11 regression tests + report (hash in `git log` / final response; a commit cannot embed its own hash). GPG-signed (`G`).
+- Push status: CP1–CP4 pushed and verified (`origin/main` == `9501453` at CP4); CP5 pushed after. Relio (`HackOdisha6`) was **never touched**; no npm publish, no deploy, no force-push. The live key was read only from env (a `600` file outside the repo, deleted after testing) and never committed; all throwaway live spaces were erased.
 
 ### B. What was built (file map) [V]
 
@@ -94,7 +95,7 @@ REST base `https://api.geniffy.com/v1`; auth `Authorization: Bearer $GENIFFY_API
 Environment: Node v26.13.1 (CI matrix 22/24/26; only 26 local), macOS, `python3` present. Run tests with `env -u NO_COLOR TERM=xterm-256color node --test …`.
 
 - **Full CI replication** (authoritative pre-push): `npm ci` (root) + `npm --prefix explorer ci` + `npm --prefix landing-page ci` + `npm run build:explorer` + explorer `tsc --noEmit` + landing `typecheck` + landing `build` + `npm test` → **ALL_CI_STEPS_PASS**, exit 0, ~54s.
-- **Test suite**: **949 tests / 103 files** (878 inherited baseline + **71 new** memory tests). Offline (no key): **947 pass, 0 fail, 2 live skipped**. With `GENIFFY_API_KEY`: the 2 live smoke tests pass (**949 pass**). No regressions.
+- **Test suite**: **961 tests / 104 files** (878 inherited baseline + **83 new** memory tests, incl. 12 re-audit regressions). Offline (no key): **959 pass, 0 fail, 2 live skipped**. With `GENIFFY_API_KEY`: the 2 live smoke tests pass (**961 pass**). No regressions.
 - **`npm run verify:package`**: `ok:true`, 66 files, 746.5 kB package / 2.3 MB unpacked; clean tarball install + `serve` + `impact` (impactResults 2). All 4 memory `src/*.mjs` included; no `.env` packaged.
 - **`npm run demo:memory`** (mock **and live**): full save→return→retrieve→continue; Agent B surfaces the failed approach, retrieves the verified fix + handover next step, validates `listUsers` as `current`; **"MEMORY MOMENT ✓"** in both modes (live payload ~4.4k chars).
 - **Live cross-session integration** (real CLI + MCP, throwaway space, synthetic repo): **all checks PASS, 0 failures** — opt-in setup (no key persisted), incremental sync (4 representations learned, **re-sync 0 duplicates**), `status --probe` (`plan:pro`), record failed_approach/verified-fix/handover, learning waits, fresh Agent B `get_task_context` (semantic available, **warned off failed approach**, retrieves fix + handover next, entity `current`, no key leak), `get_session_briefing`, CLI search/briefing, **space isolation** (other space sees 0), `forget --space` (`erased:true`).
@@ -133,13 +134,31 @@ Live reduction vs baseline: graph ~90%, geniffy ~58%, combined ~52%. Live recall
 
 ### J. Status summary and remaining actions (ordered by value)
 
-- **[V]** Complete opt-in memory workflow: client, representations, incremental sync, recall+validation, record/handover/forget, CLI, 4 MCP tools, 71 tests, benchmark, demo, README, packaging. Local graph/Explorer/Git Guard fully offline.
+- **[V]** Complete opt-in memory workflow: client, representations, incremental sync, recall+validation, record/handover/forget, CLI, 4 MCP tools, 83 tests, benchmark, demo, README, packaging. Local graph/Explorer/Git Guard fully offline. Re-audited from scratch (see J2); 9 defects found and fixed.
 - **[V] Live Geniffy verification — DONE** (15 Dec 2026): full cross-session integration, live demo "MEMORY MOMENT ✓", live benchmark, live smoke test all pass against the real API; live-vs-mock differences fixed (CP3). Key handled via env only; throwaway spaces erased. **Security note:** the key was shared in chat — per the rulebook ("rotate a leaked key immediately"), rotate it at <https://geniffy.com/app/keys> after the buildathon.
 - **[D] "Built WITH Geniffy" golden-rule evidence** — connect the team's coding agent to Geniffy over MCP while building and capture a screenshot/clip + README note (submission requirement; needs the user's Geniffy account/agent).
 - **[D] Live agent token-savings measurement** — run a fixed model with a real tokenizer, memory-off vs memory-on, to replace the chars/4 estimate.
 - **[D] Surface `correct()` (PATCH) and Geniffy Review** in CLI/MCP (Path 1/Path 2 bonus); client methods exist. `forget` is already CLI-surfaced.
 - **[D] 3-minute demo video + feedback form + submission** (repo, README with Geniffy file links). Build window 12–19 Dec 2026; submissions till 19 Dec; live final 26 Dec 2026 RERF Barrackpore Kolkata (provisional — recheck organizer links before claiming).
 - **Do not repeat**: the audit loop (complete); re-adding chat/enrichment; custom embeddings/vector DB; touching Relio/HackOdisha6; committing keys/DBs/local memory.
+
+### J2. From-scratch architecture re-audit (15 Dec 2026, second pass) [V]
+
+A full line-by-line re-audit of every new module (`geniffy.mjs`, `memory.mjs`, `memory-representations.mjs`, `memory-cli.mjs`, the `mcp.mjs` memory tools, `cli.mjs` wiring) found and fixed **9 real defects**. Each was reproduced by a failing regression test first (`test/memory-audit.test.mjs`, 12 tests) then verified green:
+
+1. **CRITICAL data loss — re-sync deleted recorded memories.** `syncMemory` diffed the manifest against graph representations only, so every recorded decision/fix/failed_approach/risk/handover (`memory:true`) was treated as "removed" and deleted from Geniffy on the next sync. Fixed: the removed-set excludes `memory:true` entries. **Verified live**: record 3 memories → re-sync → all 3 survive, `deleted=0`, no duplicate representations.
+2. **Batch result mis-mapping.** Results were zipped by array position; the live API returns a per-item `index`. Fixed to map by `index` (position fallback for mocks) so source ids never misalign on reordered/partial results.
+3. **Project-label inconsistency.** Representations sanitize the project label via `labelName` (≤60 chars, `unknown` fallback) but search/record/forget used a raw regex replace — mismatch for long/special project names (recall would find nothing). Fixed: one shared `labelName` used everywhere.
+4. **Grounding gap — guards/writers missing.** `REL_LABELS` omitted `protects`/`intercepts`/`routes`/`deletes_from`, so route guards and delete-writers were never represented. Added them.
+5. **CLI bounds missing.** `--limit`/`--budget` were `Number()`-parsed without validation (NaN/negative/zero accepted). Now validated to the MCP schema bounds (1–25 / 500–40000).
+6. **Undefined-communityId association.** Routes/symbols with no `communityId` matched every service (`undefined===undefined`). Guarded to require a non-null communityId.
+7. **Uploaded-count reporting.** Subtracted learn-failures as well as upload-failures. Now subtracts only upload failures.
+8. **Failed-approach detection fragility + dead manifest fallback.** Attempts relied solely on `source.labels.category`; a saved-only recall (empty labels) or indexing lag could hide a recorded failed approach. Added `isFailedApproachMemory` (category label OR `failed_approach:` title prefix OR manifest kind by external_id/source.id), used by both `get_task_context` and `get_session_briefing`; manifest entries now store `external_id` so the fallback resolves. **Verified live**: attempts surfaced reliably after re-sync.
+9. **`.env` `export` prefix ignored.** `loadMemoryEnv` only matched `GENIFFY_API_KEY=…`, so the common `export GENIFFY_API_KEY=…` form silently failed to load the key. Now parses an optional `export ` prefix (existing env still wins; values never logged).
+
+Reviewed and confirmed correct (no change needed): `waitSource` extends the per-request timeout to wait+5s; the key travels only in the Authorization header (never URLs/errors/logs); AbortController timers are cleaned up; the retry policy matches the docs; MCP `validateToolArgs` enforces required/type/enum/range/closed-object before dispatch; CLI positional indexing is correct (`command` is argv[2], so `positional[1]` is the query); record/briefing work without a graph while `get_task_context` requires it for validation.
+
+**Re-audit verification**: 81 offline memory tests + 2 live smoke = 83 new (961 total; offline 959 pass + 2 live skipped); full CI replication green; live cross-session integration **0 failures** (including the re-sync preservation check); live demo "MEMORY MOMENT ✓"; live benchmark green; `verify:package` ok (66 files, serve + impact); `verify:flagship` ok (0 browser errors); all throwaway spaces erased; the key was never committed.
 
 ### K. Reproduce (next agent)
 

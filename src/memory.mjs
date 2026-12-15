@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { basename, resolve } from 'node:path';
-import { buildRepresentations } from './memory-representations.mjs';
+import { buildRepresentations, labelName } from './memory-representations.mjs';
 import { clientFromEnv, deriveSpaceName, isValidSpaceName, GeniffyError } from './geniffy.mjs';
 
 const CONFIG_KEY = 'memory_config';
@@ -144,7 +144,10 @@ export async function syncMemory({ root, store, graph, client, dryRun = false, w
     else if (prev[id].hash !== r.hash) updated.push(r);
     else unchanged += 1;
   }
-  for (const id of Object.keys(prev)) if (!current.has(id)) removed.push(id);
+  // Only structural graph representations are diffed/deleted here. Recorded engineering memories
+  // (decision/fix/failed_approach/risk/handover, flagged memory:true) are historical knowledge and
+  // MUST survive re-sync even though they are not part of buildRepresentations(graph).
+  for (const id of Object.keys(prev)) if (!current.has(id) && !prev[id]?.memory) removed.push(id);
 
   if (dryRun) {
     return {
@@ -174,14 +177,16 @@ export async function syncMemory({ root, store, graph, client, dryRun = false, w
     const results = res?.results ?? [];
     for (let i = 0; i < batch.length; i += 1) {
       const r = batch[i];
-      const item = results[i];
+      // Map by the API's per-item `index` when present (results may be reordered/partial);
+      // fall back to position for mocks that omit index.
+      const item = results.find((x) => x && x.index === i) ?? results[i];
       const sourceId = item?.source?.id ?? item?.id ?? null;
       if (item?.error || (!sourceId && res?.failed > 0 && !item?.source)) {
         failed.push({ external_id: r.external_id, error: item?.error?.message || item?.error || 'batch item failed', code: item?.error?.code ?? null });
         continue;
       }
       manifest.records[r.external_id] = {
-        hash: r.hash, sourceId, kind: r.kind, file: r.file, title: r.title,
+        external_id: r.external_id, hash: r.hash, sourceId, kind: r.kind, file: r.file, title: r.title,
         nodeId: r.nodeId, nodeHash: r.nodeHash, refs: r.refs, updatedAt: new Date().toISOString(),
       };
       if (sourceId) uploadedSourceIds.push(sourceId);
@@ -229,7 +234,7 @@ export async function syncMemory({ root, store, graph, client, dryRun = false, w
   saveMemoryConfig(store, { ...config, lastSyncAt: manifest.lastSyncAt, lastSyncRevision: manifest.lastSyncRevision });
   return {
     total: records.length, added: added.length, updated: updated.length, deleted, unchanged,
-    uploaded: toUpload.length - failed.filter((f) => f.phase !== 'delete').length,
+    uploaded: toUpload.length - failed.filter((f) => !f.phase).length,
     learned, pending, failed,
   };
 }
@@ -298,6 +303,18 @@ function expandRelationships(graph, byId, nodeId, max = 6) {
 function memLabels(memory) {
   return memory?.labels ?? memory?.source?.labels ?? {};
 }
+/** Detect a failed-approach memory robustly via every available signal: the category label
+ *  (learned facts), the source title prefix, or the local manifest kind (verbatim saved entries
+ *  carry empty labels). Live Geniffy may surface a recorded failed approach in any of these forms. */
+export function isFailedApproachMemory(memory, manifest) {
+  if (memLabels(memory).category === 'failed_approach') return true;
+  if (/^failed_approach:/i.test(String(memory?.source?.title ?? memory?.title ?? ''))) return true;
+  const ext = memory?.external_id ?? memory?.source?.external_id ?? memory?.source_external_id;
+  const sid = memory?.source?.id ?? memory?.source_id;
+  const recs = manifest?.records ? Object.values(manifest.records) : [];
+  const rec = (ext && manifest?.records?.[ext]) || recs.find((r) => (sid && r.sourceId === sid) || (ext && r.external_id === ext));
+  return rec?.kind === 'failed_approach';
+}
 function memoryEntityId(memory, manifest) {
   const labels = memLabels(memory);
   if (labels.entity) return labels.entity;
@@ -346,7 +363,7 @@ export async function taskContext({ root, store, graph, client, task, limit = 8,
   try {
     const [b, s] = await Promise.all([
       client.briefing({ project, cue: String(task).slice(0, 4000), budget_chars: Math.min(Math.max(budgetChars, 500), 40000), tool: 'weavex' }).catch((e) => ({ __error: e })),
-      client.search({ q: String(task).slice(0, 2000), limit: Math.min(limit * 3, 50), labels: { project: project.replace(/[^A-Za-z0-9._-]/g, '_') } }).catch((e) => ({ __error: e })),
+      client.search({ q: String(task).slice(0, 2000), limit: Math.min(limit * 3, 50), labels: { project: labelName(project) } }).catch((e) => ({ __error: e })),
     ]);
     briefingRes = b?.__error ? null : b;
     searchRes = s?.__error ? null : s;
@@ -386,7 +403,7 @@ export async function taskContext({ root, store, graph, client, task, limit = 8,
   for (const a of (briefingRes?.attempts ?? [])) pushAttempt(a.text ?? a.what, a.why ?? a.reason, a.instead ?? a.what_worked);
   for (const m of candidates) {
     const ml = memLabels(m);
-    if (ml.category === 'failed_approach') pushAttempt(m.text, ml.why, ml.instead);
+    if (isFailedApproachMemory(m, manifest)) pushAttempt(m.text, ml.why, ml.instead);
   }
   base.attempts = attempts.slice(0, 5);
   const tokens = tokenize(task);
@@ -473,7 +490,7 @@ export async function recordMemory({ root, store, client, kind, text, refs = [],
   const body = String(text ?? '').trim();
   if (!body) return { ok: false, error: 'Memory text is required.' };
   const externalId = `weavex:${repoId}:memory:${category}:${sha(body + JSON.stringify(refs)).slice(0, 24)}`;
-  const labels = { project: project.replace(/[^A-Za-z0-9._-]/g, '_'), category, verified: verified ? 'true' : 'false' };
+  const labels = { project: labelName(project), category, verified: verified ? 'true' : 'false' };
   if (refs[0]) labels.entity = String(refs[0]).slice(0, 300);
   if (session) labels.session = String(session).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60);
   // The top-level `session` param goes with `messages` (session turns); a standalone session id
@@ -481,7 +498,7 @@ export async function recordMemory({ root, store, client, kind, text, refs = [],
   const res = await client.addMemory({ text: body.slice(0, 2000000), title: `${category}: ${body.slice(0, 80)}`, external_id: externalId, labels, said_at: new Date().toISOString() });
   const source = res?.source ?? res;
   const manifest = loadManifest(store);
-  manifest.records[externalId] = { hash: sha(body), sourceId: source?.id ?? null, kind: category, file: null, title: `${category}`, nodeId: refs[0] ?? null, refs, updatedAt: new Date().toISOString(), memory: true };
+  manifest.records[externalId] = { external_id: externalId, hash: sha(body), sourceId: source?.id ?? null, kind: category, file: null, title: `${category}`, nodeId: refs[0] ?? null, refs, updatedAt: new Date().toISOString(), memory: true };
   saveManifest(store, manifest);
   return { ok: true, external_id: externalId, sourceId: source?.id ?? null, status: source?.status ?? 'reading', category, verified };
 }
@@ -501,12 +518,12 @@ export async function recordHandover({ root, store, client, done = [], next = []
   const externalId = `weavex:${repoId}:handover:${session || Date.now()}`;
   if (!client) return { ok: false, error: 'Geniffy not configured/enabled or GENIFFY_API_KEY missing; handover not recorded.' };
   const project = config.project || projectName(root);
-  const labels = { project: project.replace(/[^A-Za-z0-9._-]/g, '_'), category: 'handover' };
+  const labels = { project: labelName(project), category: 'handover' };
   if (session) labels.session = String(session).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60);
   const res = await client.addMemory({ text, title: `handover ${session || ''}`.trim(), external_id: externalId, labels, said_at: new Date().toISOString() });
   const source = res?.source ?? res;
   const manifest = loadManifest(store);
-  manifest.records[externalId] = { hash: sha(text), sourceId: source?.id ?? null, kind: 'handover', file: null, title: 'handover', nodeId: null, refs: [], updatedAt: new Date().toISOString(), memory: true };
+  manifest.records[externalId] = { external_id: externalId, hash: sha(text), sourceId: source?.id ?? null, kind: 'handover', file: null, title: 'handover', nodeId: null, refs: [], updatedAt: new Date().toISOString(), memory: true };
   saveManifest(store, manifest);
   return { ok: true, external_id: externalId, sourceId: source?.id ?? null, status: source?.status ?? 'reading' };
 }
@@ -520,7 +537,7 @@ export async function forgetMemory({ root, store, client, wholeSpace = false }) 
     saveManifest(store, { records: {}, lastSyncAt: null, lastSyncRevision: null });
     return { ok: true, mode: 'space', space: config.space, erased: res?.erased ?? true, deleted: res?.sources_removed ?? res?.deleted ?? null };
   }
-  const project = (config.project || projectName(root)).replace(/[^A-Za-z0-9._-]/g, '_');
+  const project = labelName(config.project || projectName(root));
   let res = await client.deleteSourcesByLabel([`project:${project}`]);
   let more = res?.more;
   let guard = 0;

@@ -124,8 +124,10 @@ export async function runMemoryCommand({ subcommand, args, root, fmt, flagValue,
       if (sub === 'search' && !query) throw new Error('A search query is required: weavex memory search "<query>".');
       const limitRaw = flagValue('--limit');
       const limit = limitRaw !== undefined ? Number(limitRaw) : 8;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 25) throw new Error('--limit must be an integer between 1 and 25.');
       const budgetRaw = flagValue('--budget');
       const budgetChars = budgetRaw !== undefined ? Number(budgetRaw) : 6000;
+      if (!Number.isInteger(budgetChars) || budgetChars < 500 || budgetChars > 40000) throw new Error('--budget must be an integer between 500 and 40000.');
       const res = await memory.taskContext({ root, store, graph, client, task: String(query), limit, budgetChars });
       const lines = [
         `${fmt.bold('Task context')} — ${res.task}`,
