@@ -146,7 +146,7 @@ weavex guard uninstall             # Restore preserved original hook and remove 
 - **Interactive Guard Demo**: run `npm run demo:guard` to walk offline through baseline -> breaking `username` removal -> Live Change Radar & deterministic explanation -> rejected breaking commit -> staged consumer/test repair -> clean commit -> Time Machine history.
 - **Offline Architecture Walkthrough**: run `npm run demo` to launch a live sample storefront + Express API and toggle `loadOrders` filter changes live in the Explorer.
 - **Local Stdio MCP Server** (`weavex mcp [directory]`): runs over clean newline-delimited JSON-RPC 2.0 on stdout (diagnostics on stderr) and works even in a fresh, uninitialized repository with **zero automatic indexing or LLM calls on connect**. It exposes repository-scoped lifecycle tools (`get_weavex_status`, `initialize_weavex`, `analyze_repository`) plus 11 read-only architectural query tools (`search_symbols`, `get_node`, `get_dependencies`, `get_dependents`, `get_blast_radius`, `get_worktree_changes`, `get_breaking_changes`, `get_affected_tests`, `compare_revisions`, `get_service_map`, `trace_request`). Never edits source code or executes arbitrary shell commands.
-- **Optional Geniffy memory workflow tools** (when `weavex memory setup` is configured): `get_task_context`, `get_session_briefing` (read), and `record_engineering_memory`, `record_session_handover` (write). Without a key/config they degrade gracefully and every local graph tool keeps working. See [Shared Engineering Memory](#shared-engineering-memory-geniffy--studio1-buildathon-ps-05).
+- **Optional Geniffy memory workflow tools** (when `weavex memory setup` is configured): `get_task_context`, `get_session_briefing`, `match_skills`, `check_skills` (read), and `record_engineering_memory`, `record_session_handover`, `record_session`, `record_skill_outcome`, `correct_memory` (write). Without a key/config they degrade gracefully and every local graph tool keeps working. See [Shared Engineering Memory](#shared-engineering-memory-geniffy--studio1-buildathon-ps-05).
 
 ## Coding Agent Integrations & Skills
 
@@ -270,6 +270,11 @@ weavex memory briefing [--cue <text>] [--budget <chars>] [--json] [--dir <path>]
 weavex memory record --kind <decision|failed_approach|fix|risk> --text <text> [--refs a,b] [--verified] [--session <id>]
 weavex memory handover --done <text> --next <text> [--blocked <a|b>] [--session <id>] [--note <text>]
 weavex memory forget [--space] --yes [--dir <path>]
+weavex memory match "<error>" [--command <cmd>] [--project <name>] [--json] [--dir <path>]
+weavex memory session --transcript <file.json> [--session-id <id>] [--tool <name>] [--branch <b>] [--commits <c>] [--title <t>]
+weavex memory skills [--check] [--state <active|retired>] [--project <name>] [--json] [--dir <path>]
+weavex memory outcome --id <skill id> (--helped|--failed) [--json]
+weavex memory correct --id <memory id> --text <text> [--json]
 ```
 
 ### MCP workflow tools
@@ -279,6 +284,15 @@ With memory configured, `weavex mcp` also exposes:
 - `get_session_briefing` — fast project briefing + failed attempts (no model call).
 - `record_engineering_memory` — save a decision/failed_approach/fix/risk (write).
 - `record_session_handover` — save done/next/blocked for the next session (write).
+- `match_skills` — on a failed tool/command, the proven fix (skill card) + prior failed attempts matched by the error's own words; each skill's mentions validated against the current graph (currency: `current`/`partial`/`stale`).
+- `record_session` — save a whole coding session WITH its tool calls so Geniffy learns proven skills + failed attempts (write).
+- `check_skills` — validate each active skill's mentions (files/symbols) against the current graph and report found/missing to Geniffy.
+- `record_skill_outcome` — report whether a matched skill helped or failed again (write).
+- `correct_memory` — mark a recalled memory wrong (never used again) and save the correction (write).
+
+### The skills loop (PS-05: never repeat a failed fix)
+
+Geniffy learns **skills** (proven fixes) and **attempts** (failed fixes) from whole sessions saved with their tool calls (`record_session` / `weavex memory session`). When a tool or command fails, `match_skills` / `weavex memory match "<error>"` returns the proven fix as a ready-to-read card plus prior failed attempts matched by the error's own words — so an agent skips the dead end and applies the fix that worked. Weavex adds deterministic grounding: each skill's mentions (files/symbols) are validated against the **current local graph** (`current`/`partial`/`stale`), and `check_skills` reports which mentions are gone so Geniffy can set aside or retire stale skills. `record_skill_outcome` closes the loop (three failures without a success retire a skill), and `correct_memory` marks a mistaken recall wrong and saves the fix.
 
 ### Reproduce the demo & benchmark
 
@@ -300,7 +314,7 @@ The benchmark reports **measured** retrieval-payload size, tool calls, latency, 
 
 ### Inherited baseline vs new Buildathon work
 
-Weavex is derived from the author's earlier **Relio** project (MIT; see [NOTICE](NOTICE)). The local graph engine, detectors, impact/contract analysis, Explorer, Git Guard, and MCP query tools are the **inherited baseline**. The **new Studio1 Buildathon work** is the Geniffy engineering-memory integration above: client, representations, incremental sync, recall + validation, record/handover/forget, the `weavex memory` CLI, the 4 MCP workflow tools, benchmark, demo, and tests.
+Weavex is derived from the author's earlier **Relio** project (MIT; see [NOTICE](NOTICE)). The local graph engine, detectors, impact/contract analysis, Explorer, Git Guard, and MCP query tools are the **inherited baseline**. The **new Studio1 Buildathon work** is the Geniffy engineering-memory integration above: client, representations, incremental sync, recall + validation, record/handover/forget, the skills loop (session save → skill match → graph-validated check → outcome → correct), the `weavex memory` CLI, the 9 MCP workflow tools, benchmark, demo, and tests.
 
 ## Privacy & Intake Boundaries
 

@@ -241,6 +241,46 @@ export function createGeniffyClient(opts = {}) {
     forgetSpace(targetSpace = space) {
       return request('DELETE', `/spaces/${encodeURIComponent(targetSpace)}`, { idempotent: true });
     },
+    // --- Sessions: whole conversations WITH tool calls → Geniffy learns skills + attempts ---
+    saveSession(input = {}) {
+      const body = { space };
+      for (const key of ['messages', 'session', 'session_meta', 'project', 'title', 'said_at', 'timezone', 'external_id', 'labels', 'tool']) {
+        if (input[key] !== undefined) body[key] = input[key];
+      }
+      return request('POST', '/memories', { body, idempotent: Boolean(input.external_id || input.session) });
+    },
+    listSessions(input = {}) {
+      return request('GET', '/sessions', { query: { space, project: input.project, tool: input.tool, q: input.q, result: input.result, failed: input.failed, limit: input.limit, before: input.before }, read: true });
+    },
+    getSession(id) {
+      return request('GET', `/sessions/${encodeURIComponent(id)}`, { query: { space }, read: true });
+    },
+    // --- Skills (proven fixes) + attempts (failed fixes), matched by the error's own words ---
+    matchSkills(input = {}) {
+      const body = { space };
+      // The command goes INTO text on its own "$ " line; the API matches on the error's own words.
+      for (const key of ['project', 'text', 'k', 'tool', 'session']) if (input[key] !== undefined) body[key] = input[key];
+      return request('POST', '/skills/match', { body, read: true });
+    },
+    listSkills(input = {}) {
+      return request('GET', '/skills', { query: { space, project: input.project, tool: input.tool, limit: input.limit }, read: true });
+    },
+    listRetiredSkills(input = {}) {
+      return request('GET', '/skills/retired', { query: { space, project: input.project, limit: input.limit }, read: true });
+    },
+    listAttempts(input = {}) {
+      return request('GET', '/attempts', { query: { space, project: input.project, tool: input.tool, live_only: input.live_only, limit: input.limit }, read: true });
+    },
+    /** Say whether every file/name a skill uses was found (ok) and what was not (missing, ≤12). */
+    checkSkill(id, input = {}) {
+      const body = { ok: Boolean(input.ok) };
+      if (input.missing !== undefined) body.missing = input.missing;
+      return request('POST', `/skills/${encodeURIComponent(id)}/check`, { body, idempotent: true });
+    },
+    /** Record whether a matched skill helped (true) or failed again (false). Counts toward retirement. */
+    skillOutcome(id, helped) {
+      return request('POST', `/skills/${encodeURIComponent(id)}/outcome`, { body: { helped: Boolean(helped) } });
+    },
     // --- Keys / usage ---
     createKey(input = {}) {
       const body = { space: input.space || space };

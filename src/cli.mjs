@@ -31,7 +31,8 @@ function flagValue(name) {
 function getPositionalArgs() {
   const result = [];
   const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--analysis', '--base', '--target', '--client', '--agent', '--agent-name', '--skills', '--scope',
-    '--dir', '--space', '--project', '--wait', '--limit', '--budget', '--query', '--kind', '--text', '--refs', '--session', '--done', '--next', '--blocked', '--note', '--cue']);
+    '--dir', '--space', '--project', '--wait', '--limit', '--budget', '--query', '--kind', '--text', '--refs', '--session', '--done', '--next', '--blocked', '--note', '--cue',
+    '--error', '--command', '--transcript', '--messages', '--session-id', '--tool', '--branch', '--commits', '--title', '--id', '--state']);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (takesValue.has(arg)) { i++; continue; }
@@ -198,7 +199,12 @@ ${fmt.bold('Memory (Geniffy, opt-in)')}
   ${c('weavex memory briefing')} [--cue "task"] [--dir DIR] [--json]
   ${c('weavex memory record')} --kind <decision|failed_approach|fix|risk> --text "..." [--refs id1,id2] [--verified] [--session S] [--dir DIR] [--json]
   ${c('weavex memory handover')} [--done "a|b"] [--next "a|b"] [--blocked "a|b"] [--session S] [--note "..."] [--dir DIR] [--json]
-  ${c('weavex memory forget')} [--space] [--yes] [--dir DIR] [--json]`);
+  ${c('weavex memory forget')} [--space] [--yes] [--dir DIR] [--json]
+  ${c('weavex memory match "<error>"')} [--command CMD] [--project NAME] [--dir DIR] [--json]
+  ${c('weavex memory session')} --transcript <file.json> [--session-id S] [--tool T] [--branch B] [--commits C] [--title T] [--json]
+  ${c('weavex memory skills')} [--check] [--state active|retired] [--project NAME] [--dir DIR] [--json]
+  ${c('weavex memory outcome')} --id <skill id> (--helped|--failed) [--json]
+  ${c('weavex memory correct')} --id <memory id> --text "what is true" [--json]`);
 }
 
 function analyzeWorkingTree() {
@@ -239,6 +245,8 @@ try {
     '--dir', '--space', '--project', '--wait', '--limit', '--budget', '--query',
     '--kind', '--text', '--refs', '--session', '--done', '--next', '--blocked',
     '--note', '--cue', '--probe', '--verified',
+    '--error', '--command', '--transcript', '--messages', '--session-id', '--tool', '--branch', '--commits', '--title', '--id', '--state',
+    '--check', '--helped', '--failed',
   ]);
   const KNOWN_SHORT = new Set(['-h', '-v', '-y']);
   for (const token of args) {

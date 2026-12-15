@@ -546,4 +546,149 @@ export async function forgetMemory({ root, store, client, wholeSpace = false }) 
   return { ok: true, mode: 'project-label', deleted: res?.deleted ?? null };
 }
 
+// --- Skills / sessions / correct: the Path-2 "proven fix returns when the same error appears" loop ---
+
+/** Classify a skill's mentions against the CURRENT local graph (Weavex's deterministic truth).
+ *  Geniffy mentions are an object {files, symbols, commands, errors}; a legacy array is also accepted.
+ *  Files and top-level symbols are verified found/missing; commands, error text, and method-call
+ *  expressions (e.g. cache.delete) are not graph-checkable and are reported found, so a skill is never
+ *  parked for something the structural graph cannot see. */
+export function validateMentions(graph, mentions) {
+  const files = Object.keys(graph?.files ?? {});
+  const fileSet = new Set(files);
+  const baseSet = new Set(files.map((f) => f.split(/[/\\]/).pop()));
+  const nameSet = new Set((graph?.nodes ?? []).map((n) => String(n.name ?? '').toLowerCase()).filter(Boolean));
+  const found = []; const missing = [];
+  const isFileThere = (m) => fileSet.has(m) || baseSet.has(m.split(/[/\\]/).pop());
+  const items = [];
+  if (Array.isArray(mentions)) {
+    for (const raw of mentions) items.push({ m: String(raw ?? '').trim(), kind: null });
+  } else if (mentions && typeof mentions === 'object') {
+    for (const f of mentions.files ?? []) items.push({ m: String(f ?? '').trim(), kind: 'file' });
+    for (const s of mentions.symbols ?? []) items.push({ m: String(s ?? '').trim(), kind: 'symbol' });
+    for (const c of mentions.commands ?? []) items.push({ m: String(c ?? '').trim(), kind: 'command' });
+    // mentions.errors is error text, not structural — skip.
+  }
+  for (const { m, kind } of items) {
+    if (!m) continue;
+    if (kind === 'command') { found.push(m); continue; }
+    if (kind === 'file') { (isFileThere(m) ? found : missing).push(m); continue; }
+    if (kind === 'symbol') {
+      if (/[.()]/.test(m)) { found.push(m); continue; } // method/call expression: graph tracks top-level symbols only
+      (nameSet.has(m.toLowerCase()) ? found : missing).push(m); continue;
+    }
+    // legacy array entry: classify by shape
+    const isFile = /[/\\]/.test(m) || /\.[A-Za-z0-9]{1,8}$/.test(m);
+    if (isFile) (isFileThere(m) ? found : missing).push(m);
+    else if (nameSet.has(m.toLowerCase())) found.push(m);
+    else if (!/\s/.test(m)) missing.push(m);
+    else found.push(m);
+  }
+  return { found, missing };
+}
+
+/** Save a WHOLE session with its tool calls so Geniffy can learn proven skills + failed attempts.
+ *  messages = [{role:'user'|'assistant'|'tool_call'|'tool', content, name?}, ...] (OpenAI/Anthropic
+ *  tool shapes also accepted); session = {id?, tool?, branch?, commits?, model?, finished?, ...}.
+ *  Per the Geniffy API, `session` is the STRING session id and `session_meta` carries the metadata. */
+export async function recordSession({ root, store, client, messages, session = {}, title, project, refs = [] }) {
+  const config = loadMemoryConfig(store);
+  const repoId = config.repoId || repoIdFor(root);
+  if (!client) return { ok: false, error: 'Geniffy not configured/enabled or GENIFFY_API_KEY missing; session not recorded.' };
+  if (!Array.isArray(messages) || messages.length === 0) return { ok: false, error: 'messages must be a non-empty array of session turns (role/content, tool calls included).' };
+  const proj = project || config.project || projectName(root);
+  const sessionId = String(session.id || `weavex-${repoId}-${Date.now().toString(36)}`).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
+  const sessionMeta = { tool: String(session.tool || 'agent').slice(0, 64), finished: session.finished !== false };
+  for (const k of ['branch', 'commits', 'model', 'remote', 'head', 'tool_version', 'usage']) if (session[k] !== undefined) sessionMeta[k] = session[k];
+  const externalId = `weavex:${repoId}:session:${sessionId}`;
+  const labels = { project: labelName(proj), category: 'session' };
+  // The session id IS the source's idempotency key — the API rejects session + external_id together,
+  // and said_at is incompatible with sessions (each turn is dated as it arrives).
+  const res = await client.saveSession({ messages, session: sessionId, session_meta: sessionMeta, project: proj, title: title || `session ${sessionId}`, labels });
+  const source = res?.source ?? res;
+  const manifest = loadManifest(store);
+  manifest.records[externalId] = { external_id: externalId, hash: sha(JSON.stringify(messages).slice(0, 100000)), sourceId: source?.id ?? null, kind: 'session', file: null, title: title || 'session', nodeId: null, refs, updatedAt: new Date().toISOString(), memory: true };
+  saveManifest(store, manifest);
+  // sessionRef (not "sessionId"): the MCP sanitizer redacts keys matching secret patterns like session_id.
+  return { ok: true, external_id: externalId, sessionRef: sessionId, sourceId: source?.id ?? null, status: source?.status ?? 'reading' };
+}
+
+/** When a tool/command fails, retrieve the proven fix (skill card) + prior failed attempts matched by
+ *  the error's own words, then VALIDATE each skill's mentions against the current graph (currency). */
+export async function matchSkills({ root, store, graph, client, error, command, project }) {
+  const config = loadMemoryConfig(store);
+  const proj = project || config.project || projectName(root);
+  const base = { project: proj, error: String(error ?? '').slice(0, 8000), command: command ?? null, skills: [], attempts: [], semantic: { available: false, source: 'geniffy' } };
+  if (!client) {
+    base.semantic = { available: false, source: 'local', message: config.enabled ? 'Geniffy unavailable or GENIFFY_API_KEY missing.' : 'Memory not enabled; enable with "weavex memory setup --yes".' };
+    return base;
+  }
+  let res;
+  try {
+    // The API matches on the error's own words; the command goes on its own "$ " line (text ≤ 4000).
+    let errText = String(error ?? '');
+    if (errText.length > 3500) errText = errText.slice(0, 1750) + '\n…\n' + errText.slice(-1750);
+    const text = (errText + (command ? `\n$ ${String(command)}` : '')).slice(0, 4000);
+    res = await client.matchSkills({ project: proj, text, k: 3, tool: 'weavex' });
+  } catch (err) {
+    base.semantic = { available: false, source: 'geniffy', error: err.message, code: err.code ?? null, requestId: err.requestId ?? null };
+    return base;
+  }
+  base.semantic = { available: true, source: 'geniffy' };
+  for (const s of (res?.skills ?? [])) {
+    const { found, missing } = validateMentions(graph, s.mentions);
+    base.skills.push({
+      id: s.id, title: s.title ?? s.statement ?? null, trigger: s.applies_when ?? null, steps: s.steps ?? null,
+      check: s.check ?? null, why: s.why ?? null, card: s.card ?? null, review: s.review ?? null,
+      mentions: s.mentions ?? null, mentionsFound: found, mentionsMissing: missing,
+      currency: missing.length === 0 ? 'current' : (found.length ? 'partial' : 'stale'),
+      learned_from: s.proof?.[0]?.source?.id ?? null,
+    });
+  }
+  for (const a of (res?.attempts ?? [])) {
+    base.attempts.push({ id: a.id, line: a.line ?? null, result: a.result ?? null, instead: a.instead ?? null, why: a.why ?? null, mentions: a.mentions ?? null });
+  }
+  return base;
+}
+
+/** Keep skills true to the code: for each active skill, check its mentions against the current graph
+ *  and report found/missing to Geniffy (all present → live; something gone → set aside/retired). */
+export async function checkSkills({ root, store, graph, client, project }) {
+  const config = loadMemoryConfig(store);
+  const proj = project || config.project || projectName(root);
+  if (!client) return { ok: false, error: 'Geniffy not configured/enabled or GENIFFY_API_KEY missing; nothing checked.' };
+  const list = await client.listSkills({ project: proj, limit: 100 });
+  const checked = [];
+  for (const s of (list?.skills ?? [])) {
+    const { found, missing } = validateMentions(graph, s.mentions);
+    try {
+      const r = await client.checkSkill(s.id, { ok: missing.length === 0, missing: missing.slice(0, 12) });
+      // skillState (not "state"/"review" alone): the MCP sanitizer redacts the bare key "state".
+      checked.push({ id: s.id, title: s.title ?? s.statement ?? null, mentionsFound: found, mentionsMissing: missing, skillState: r?.review ?? null, status: r?.status ?? null, checkedAt: r?.checked_at ?? null });
+    } catch (err) {
+      checked.push({ id: s.id, title: s.title ?? s.statement ?? null, mentionsFound: found, mentionsMissing: missing, error: err.message, code: err.code ?? null });
+    }
+  }
+  return { ok: true, project: proj, checked, total: checked.length };
+}
+
+/** Report whether a matched skill helped (true) or failed again (false); 3 fails without help retires it. */
+export async function skillOutcome({ client, id, helped }) {
+  if (!client) return { ok: false, error: 'Geniffy not configured/enabled or GENIFFY_API_KEY missing.' };
+  if (id === undefined || id === null || id === '') return { ok: false, error: 'skill id is required.' };
+  const res = await client.skillOutcome(id, Boolean(helped));
+  return { ok: true, id, helped: Boolean(helped), helpedCount: res?.helped ?? null, failed: res?.failed ?? null, status: res?.status ?? null };
+}
+
+/** Mark a recalled memory wrong (never used again) and save what is right as a new "Correction" memory.
+ *  id is the NUMERIC memory id from search results, not the source id. */
+export async function correctMemory({ root, store, client, id, text }) {
+  if (!client) return { ok: false, error: 'Geniffy not configured/enabled or GENIFFY_API_KEY missing; nothing corrected.' };
+  if (id === undefined || id === null || id === '') return { ok: false, error: 'memory id is required (the numeric id from search results).' };
+  const body = String(text ?? '').trim();
+  if (!body) return { ok: false, error: 'correction text is required.' };
+  const res = await client.correctMemory(id, body.slice(0, 2000000));
+  return { ok: true, id, corrected: true, result: res ?? null };
+}
+
 export { GeniffyError, clientFromEnv };

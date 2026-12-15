@@ -1,7 +1,7 @@
 // `weavex memory` subcommands — opt-in Geniffy engineering memory.
 // Mirrors the runMcpCommand delegation pattern. All commands degrade safely to offline/local
 // when memory is disabled/unconfigured or GENIFFY_API_KEY is absent. The key is never printed.
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const MEMORY_USAGE = `Weavex memory (Geniffy, opt-in) — shared engineering memory for coding agents.
 
@@ -22,6 +22,16 @@ const MEMORY_USAGE = `Weavex memory (Geniffy, opt-in) — shared engineering mem
       Save a session handover (done / next / blocked) for the next agent to resume.
   weavex memory forget [--space] [--yes] [--dir DIR] [--json]
       Delete this project's synced memories (by label), or the whole space with --space. Requires --yes.
+  weavex memory match "<error text>" [--command CMD] [--project NAME] [--dir DIR] [--json]
+      On a failed tool/command: proven fix (skill card) + prior failed attempts, graph-validated.
+  weavex memory session --transcript <file.json> [--session-id S] [--tool T] [--branch B] [--commits C] [--title T] [--project NAME] [--json]
+      Save a whole session WITH tool calls so Geniffy learns proven skills + failed attempts.
+  weavex memory skills [--check] [--state active|retired] [--project NAME] [--dir DIR] [--json]
+      List learned skills; --check validates each skill's mentions against the current graph.
+  weavex memory outcome --id <skill id> (--helped|--failed) [--json]
+      Report whether a matched skill helped or failed again (3 fails without help retires it).
+  weavex memory correct --id <memory id> --text "what is actually true" [--json]
+      Mark a recalled memory wrong (never used again) and save the correction.
 
 Local analysis, Explorer and Git Guard work fully without Geniffy. The API key stays in the
 environment (GENIFFY_API_KEY) and is never written to disk, logs, or results.`;
@@ -177,6 +187,76 @@ export async function runMemoryCommand({ subcommand, args, root, fmt, flagValue,
       const res = await memory.forgetMemory({ root, store, client, wholeSpace: args.includes('--space') });
       if (!res.ok) { out(json, res, [`${fmt.sym.fail} ${res.error}`]); process.exitCode = 1; return; }
       out(json, res, [`${fmt.sym.ok} Forgot ${res.mode === 'space' ? `whole space ${res.space}` : 'project memories'} (deleted: ${res.deleted ?? '?'}).`]);
+      return;
+    }
+
+    if (sub === 'match') {
+      if (!graph) throw new Error('No graph found. Run "weavex sync" to analyze the repository first.');
+      const error = flagValue('--error') || positional[1];
+      if (!error) throw new Error('An error/command is required: weavex memory match "<error text>".');
+      const res = await memory.matchSkills({ root, store, graph, client, error: String(error), command: flagValue('--command') || null, project: flagValue('--project') || null });
+      const lines = [`${fmt.bold('Skill match')} — ${res.error.slice(0, 120)}`, `  semantic: ${res.semantic.available ? 'Geniffy' : `unavailable (${res.semantic.source})`}`];
+      if (res.attempts?.length) { lines.push('  ✗ prior failed attempts (do not repeat):'); for (const a of res.attempts) lines.push(`    ${a.line ?? a.result ?? ''}${a.instead ? ` → instead: ${a.instead}` : ''}`); }
+      if (res.skills?.length) { lines.push('  ✓ proven fixes:'); for (const s of res.skills) { lines.push(`    [${s.currency}] ${s.title ?? s.id}${s.mentionsMissing?.length ? ` (missing: ${s.mentionsMissing.join(', ')})` : ''}`); if (s.card) lines.push(`        ${String(s.card).slice(0, 300)}`); } }
+      else lines.push('  no proven skill matched yet.');
+      out(json, res, lines);
+      return;
+    }
+
+    if (sub === 'session') {
+      const transcript = flagValue('--transcript');
+      const messagesRaw = flagValue('--messages');
+      let messages = null;
+      if (transcript) messages = JSON.parse(readFileSync(transcript, 'utf8'));
+      else if (messagesRaw) messages = JSON.parse(messagesRaw);
+      else throw new Error('Session turns are required: --transcript <file.json> or --messages <json array>.');
+      if (messages && !Array.isArray(messages) && Array.isArray(messages.messages)) messages = messages.messages;
+      const session = { id: flagValue('--session-id') || flagValue('--session') || undefined, tool: flagValue('--tool') || undefined, branch: flagValue('--branch') || undefined, commits: flagValue('--commits') || undefined };
+      const res = await memory.recordSession({ root, store, client, messages, session, title: flagValue('--title') || null, project: flagValue('--project') || null });
+      if (!res.ok) { out(json, res, [`${fmt.sym.fail} ${res.error}`]); process.exitCode = 1; return; }
+      out(json, res, [`${fmt.sym.ok} Session saved: ${res.sessionRef} (Geniffy learns skills/attempts from the tool calls).`, `  source: ${res.sourceId ?? '(pending)'} status: ${res.status}`]);
+      return;
+    }
+
+    if (sub === 'skills') {
+      if (args.includes('--check')) {
+        if (!graph) throw new Error('No graph found. Run "weavex sync" first.');
+        const res = await memory.checkSkills({ root, store, graph, client, project: flagValue('--project') || null });
+        if (!res.ok) { out(json, res, [`${fmt.sym.fail} ${res.error}`]); process.exitCode = 1; return; }
+        const lines = [`${fmt.bold('Skill check')} — ${res.total} skill(s) validated against the current graph:`];
+        for (const c of res.checked) lines.push(`  • ${c.title ?? c.id}: ${c.skillState ?? c.error ?? '?'}${c.mentionsMissing?.length ? ` (missing: ${c.mentionsMissing.join(', ')})` : ''}`);
+        out(json, res, lines);
+        return;
+      }
+      if (!client) { const res = { ok: false, error: 'Geniffy not configured/enabled or GENIFFY_API_KEY missing.' }; out(json, res, [`${fmt.sym.fail} ${res.error}`]); process.exitCode = 1; return; }
+      const proj = flagValue('--project') || memory.loadMemoryConfig(store).project;
+      const res = (flagValue('--state') === 'retired') ? await client.listRetiredSkills({ project: proj, limit: 50 }) : await client.listSkills({ project: proj, limit: 50 });
+      const skills = res?.skills ?? [];
+      const lines = [`${fmt.bold('Skills')} (${skills.length}):`];
+      for (const s of skills) lines.push(`  • [${s.review ?? 'live'}] ${s.title ?? s.statement ?? s.id} (helped ${s.helped ?? 0}, failed ${s.failed ?? 0})`);
+      out(json, { ok: true, skills }, lines);
+      return;
+    }
+
+    if (sub === 'outcome') {
+      const id = flagValue('--id');
+      if (!id) throw new Error('A skill id is required: --id <skill id>.');
+      const helped = args.includes('--helped') ? true : (args.includes('--failed') ? false : null);
+      if (helped === null) throw new Error('Specify --helped or --failed.');
+      const res = await memory.skillOutcome({ client, id, helped });
+      if (!res.ok) { out(json, res, [`${fmt.sym.fail} ${res.error}`]); process.exitCode = 1; return; }
+      out(json, res, [`${fmt.sym.ok} Outcome recorded for ${res.id}: ${res.helped ? 'helped' : 'failed'} (failed count: ${res.failed ?? '?'}).`]);
+      return;
+    }
+
+    if (sub === 'correct') {
+      const id = flagValue('--id');
+      const text = flagValue('--text') || positional[1];
+      if (!id) throw new Error('A memory id is required: --id <numeric memory id from search>.');
+      if (!text) throw new Error('Correction text is required: --text "what is actually true".');
+      const res = await memory.correctMemory({ root, store, client, id, text });
+      if (!res.ok) { out(json, res, [`${fmt.sym.fail} ${res.error}`]); process.exitCode = 1; return; }
+      out(json, res, [`${fmt.sym.ok} Corrected memory ${res.id}: marked wrong (never used again); correction saved.`]);
       return;
     }
 

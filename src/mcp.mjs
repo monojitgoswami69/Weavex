@@ -12,7 +12,7 @@ import { headRevision, sync } from './sync.mjs';
 import { fingerprintTree, readEligibleWorktreeFiles } from './intake.mjs';
 import { selectAffectedTests } from './test-selector.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
-import { loadMemoryConfig, loadManifest, taskContext, recordMemory, recordHandover, isFailedApproachMemory } from './memory.mjs';
+import { loadMemoryConfig, loadManifest, taskContext, recordMemory, recordHandover, isFailedApproachMemory, matchSkills, recordSession, checkSkills, skillOutcome, correctMemory } from './memory.mjs';
 import { clientFromEnv, loadMemoryEnv } from './geniffy.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
@@ -32,7 +32,7 @@ const SERVER_INSTRUCTIONS = 'Weavex exposes local code-graph tools (read-only) p
   + 'Call get_weavex_status first; if uninitialized call initialize_weavex then analyze_repository, and if stale call analyze_repository to refresh. '
   + 'Large collections are capped: read each collection\'s total/truncated flags and use limit/offset to page. '
   + 'search_symbols tokenizes natural-language queries and ranks exact name matches first. '
-  + 'Memory tools (get_task_context, get_session_briefing, record_engineering_memory, record_session_handover) use Geniffy only when memory is enabled and GENIFFY_API_KEY is set; otherwise they report unavailable and all local graph tools still work. record_* write to your Geniffy project space.';
+  + 'Memory tools (get_task_context, get_session_briefing, record_engineering_memory, record_session_handover, match_skills, record_session, check_skills, record_skill_outcome, correct_memory) use Geniffy only when memory is enabled and GENIFFY_API_KEY is set; otherwise they report unavailable and all local graph tools still work. record_*/correct_memory write to your Geniffy project space. match_skills returns proven fixes + failed attempts on an error, validated against the current graph; record_session saves whole sessions with tool calls so Geniffy learns skills.';
 const NODE_TYPE_SET = new Set(Object.keys(NODE_TYPES));
 const SEARCH_STOPWORDS = new Set([
   'where', 'is', 'are', 'was', 'were', 'be', 'the', 'a', 'an', 'what', 'which', 'how', 'does', 'do', 'did',
@@ -320,6 +320,70 @@ export const MCP_TOOLS = [
         session: { type: 'string' },
         note: { type: 'string' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'match_skills',
+    description: 'When a tool call or command FAILS, retrieve the proven fix (a skill card) and prior failed attempts matched by the error\'s own words, then validate each skill\'s mentions (files/symbols) against the CURRENT local graph (currency: current/partial/stale). Read the card before retrying; read the attempts line before re-running the same command. Requires memory enabled + GENIFFY_API_KEY; otherwise available=false.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        error: { type: 'string', description: 'The error text and/or the command that failed (its own words are used to match).' },
+        command: { type: 'string', description: 'The command that failed, if any (matched against recorded attempts).' },
+        project: { type: 'string', description: 'Project name (defaults to the configured project).' },
+      },
+      required: ['error'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'record_session',
+    description: 'Save a WHOLE coding session WITH its tool calls so Geniffy learns proven skills and failed attempts from it (a how-to becomes a skill only when a later turn shows a test/build/command passed). messages = the turns [{role, content, name?, tool_calls?}, ...]; session = {id?, tool?, branch?, commits?, model?}. Requires memory enabled + GENIFFY_API_KEY.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        messages: { type: 'array', items: { type: 'object' }, description: 'The session turns in order, tool calls and results included.' },
+        session: { type: 'object', description: 'Session metadata: {id?, tool? (claude-code|cursor|codex|opencode|agent), branch?, commits?, model?, remote?, head?}.' },
+        title: { type: 'string' },
+        project: { type: 'string' },
+      },
+      required: ['messages'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'check_skills',
+    description: 'Keep learned skills true to the code: for each active skill, check its mentions (files/symbols) against the CURRENT local graph and report found/missing to Geniffy (all present → live; something gone → set aside, then retired). Requires memory enabled + GENIFFY_API_KEY.',
+    inputSchema: {
+      type: 'object',
+      properties: { project: { type: 'string', description: 'Project name (defaults to the configured project).' } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'record_skill_outcome',
+    description: 'After following a matched skill, report whether it helped (true) or failed again (false). Three failures without a success retire the skill. Requires memory enabled + GENIFFY_API_KEY.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { description: 'The skill id (from match_skills).' },
+        helped: { type: 'boolean', description: 'True if the fix worked; false if the same error came back.' },
+      },
+      required: ['id', 'helped'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'correct_memory',
+    description: 'Mark a recalled memory WRONG (it is kept but never used again) and save what is right as a new "Correction" memory. Use when a recalled fact/decision is mistaken, not merely outdated. id is the numeric memory id from search/get_task_context results. Requires memory enabled + GENIFFY_API_KEY.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { description: 'The numeric memory id to correct (from search results).' },
+        text: { type: 'string', description: 'What is actually true (saved as a new Correction memory).' },
+      },
+      required: ['id', 'text'],
       additionalProperties: false,
     },
   },
@@ -1021,6 +1085,61 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
       const splitList = (v) => String(v ?? '').split('|').map((s) => s.trim()).filter(Boolean);
       try {
         const result = await recordHandover({ root: absRoot, store, client, done: splitList(args.done), next: splitList(args.next), blocked: splitList(args.blocked), session: args.session ?? null, note: args.note ?? '' });
+        return sanitizeValue(result);
+      } catch (err) {
+        return sanitizeValue({ ok: false, error: err.message, code: err.code ?? null, requestId: err.requestId ?? null });
+      }
+    }
+
+    if (name === 'match_skills') {
+      const { graph, err } = requireGraph('WORKTREE');
+      if (err) return err;
+      const config = loadMemoryConfig(store);
+      const client = clientFromEnv(config);
+      const result = await matchSkills({ root: absRoot, store, graph, client, error: String(args.error), command: args.command ?? null, project: args.project ?? null });
+      return sanitizeValue(result);
+    }
+
+    if (name === 'record_session') {
+      const config = loadMemoryConfig(store);
+      const client = clientFromEnv(config);
+      try {
+        const result = await recordSession({ root: absRoot, store, client, messages: args.messages, session: args.session ?? {}, title: args.title ?? null, project: args.project ?? null });
+        return sanitizeValue(result);
+      } catch (err) {
+        return sanitizeValue({ ok: false, error: err.message, code: err.code ?? null, requestId: err.requestId ?? null });
+      }
+    }
+
+    if (name === 'check_skills') {
+      const { graph, err } = requireGraph('WORKTREE');
+      if (err) return err;
+      const config = loadMemoryConfig(store);
+      const client = clientFromEnv(config);
+      try {
+        const result = await checkSkills({ root: absRoot, store, graph, client, project: args.project ?? null });
+        return sanitizeValue(result);
+      } catch (err) {
+        return sanitizeValue({ ok: false, error: err.message, code: err.code ?? null, requestId: err.requestId ?? null });
+      }
+    }
+
+    if (name === 'record_skill_outcome') {
+      const config = loadMemoryConfig(store);
+      const client = clientFromEnv(config);
+      try {
+        const result = await skillOutcome({ client, id: args.id, helped: args.helped });
+        return sanitizeValue(result);
+      } catch (err) {
+        return sanitizeValue({ ok: false, error: err.message, code: err.code ?? null, requestId: err.requestId ?? null });
+      }
+    }
+
+    if (name === 'correct_memory') {
+      const config = loadMemoryConfig(store);
+      const client = clientFromEnv(config);
+      try {
+        const result = await correctMemory({ root: absRoot, store, client, id: args.id, text: String(args.text) });
         return sanitizeValue(result);
       } catch (err) {
         return sanitizeValue({ ok: false, error: err.message, code: err.code ?? null, requestId: err.requestId ?? null });
