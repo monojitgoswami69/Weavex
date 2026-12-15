@@ -9,7 +9,7 @@
 
 ## Implementation report (verified · 15 December 2026)
 
-> This section records what was **actually built, tested, committed and pushed**, verified against the checkout. The planning/history sections below (1–16) are preserved unchanged. Status labels: **[V]** implemented and verified offline/mocked · **[L]** implemented but **not live-verified** (no `GENIFFY_API_KEY` in this environment) · **[D]** deferred · **[B]** blocked.
+> This section records what was **actually built, tested, committed and pushed**, verified against the checkout. The planning/history sections below (1–16) are preserved unchanged. Status labels: **[V]** implemented and verified (offline/mocked **and live** against the real Geniffy API on 15 Dec 2026) · **[D]** deferred · **[B]** blocked. Live verification used a real `pro`-trial key read only from `GENIFFY_API_KEY` (env), throwaway spaces with synthetic data, all erased afterwards; the key was never written to the repo or printed.
 
 ### A. Repository state and commits
 
@@ -64,7 +64,8 @@ REST base `https://api.geniffy.com/v1`; auth `Authorization: Bearer $GENIFFY_API
 - **Used in the core workflow** [V] mocked · [L] live: `POST /memories/batch` (≤100 items), `POST /memories` (single record/handover), `GET /sources/{id}?wait=N` (≤50s, learning status), `DELETE /sources?external_id=` (removed entities), `DELETE /sources?label=k:v` (forget project), `DELETE /spaces/{space}` (forget whole space), `POST /search`, `POST /briefing`, `GET /usage` (status probe).
 - **Available in the client, not yet surfaced in CLI/MCP core flow** [D]: `POST /context`, `POST /ask`, `PATCH /memories/{id}` (correct), `DELETE /memories/{id}`, `POST /keys` (scoped teammate key), `GET /sources?external_id=`.
 - Error handling [V]: JSON `{error:{code,param,message,request_id}}`, `X-Request-ID`; reads retry on network/408/429/5xx; idempotent adds retry on 429/409/5xx (same `external_id` updates); non-idempotent adds do not retry 5xx; `AbortController` timeout; **key never carried in errors/logs**.
-- **Live behavior is [L]/[B]**: no `GENIFFY_API_KEY` was present, so real learning latency, semantic recall quality, rate limits, and `wait` semantics were **not** exercised against the live API. All HTTP verification used injected `fetchImpl`, an in-process mock, or a local `node:http` mock server.
+- **Live-verified [V]** (15 Dec 2026, real `pro` trial key via env; throwaway spaces erased after): learning ~5 s/source; `POST /memories`→201 `{source:{id,status:'reading'}}`; `GET /sources/{id}?wait`→`learned`; `POST /memories/batch`→202 `{results:[{index,source}],added,failed}`; `POST /search`→`{memories,counts,total,next,saved,lessons,episodes,intentions}`; `POST /briefing`→`{project,briefing,now,due,lessons,episodes,last,unread,memories,attempts,cursor}`; `DELETE /spaces/{space}`→`{erased:true,sources_removed:N}`; invalid key→401 `bad_key` with **no key leak**.
+- **Live-vs-mock differences found and fixed** (commit CP3): (1) recalled memories nest the uploaded labels under `memory.source.labels` — learned facts have **no** top-level `labels`/`external_id`; entity resolution now uses `source.labels.entity` and `source.id`→manifest `sourceId`. (2) The top-level `session` param must accompany `messages` (session turns); a standalone session string is rejected **422** (`session goes with messages`) — the session id is kept in `labels.session` instead. (3) `briefing.attempts` is **empty** for recorded failed approaches (Geniffy learns them as facts); attempts are now derived from memories labelled `category=failed_approach` in both `get_task_context` and `get_session_briefing`. (4) recalled memory `id` is numeric and facts are **rephrased**; demo/assertions use category+meaning, not verbatim strings.
 
 ### E. Stable identity, incremental sync, freshness [V]
 
@@ -91,14 +92,16 @@ REST base `https://api.geniffy.com/v1`; auth `Authorization: Bearer $GENIFFY_API
 Environment: Node v26.13.1 (CI matrix 22/24/26; only 26 local), macOS, `python3` present. Run tests with `env -u NO_COLOR TERM=xterm-256color node --test …`.
 
 - **Full CI replication** (authoritative pre-push): `npm ci` (root) + `npm --prefix explorer ci` + `npm --prefix landing-page ci` + `npm run build:explorer` + explorer `tsc --noEmit` + landing `typecheck` + landing `build` + `npm test` → **ALL_CI_STEPS_PASS**, exit 0, ~54s.
-- **Test suite**: **947 / 947 pass, 0 fail, 0 skipped** across **102 files** (878 inherited baseline + **69 new** memory tests). No regressions.
+- **Test suite**: **949 tests / 103 files** (878 inherited baseline + **71 new** memory tests). Offline (no key): **947 pass, 0 fail, 2 live skipped**. With `GENIFFY_API_KEY`: the 2 live smoke tests pass (**949 pass**). No regressions.
 - **`npm run verify:package`**: `ok:true`, 66 files, 746.5 kB package / 2.3 MB unpacked; clean tarball install + `serve` + `impact` (impactResults 2). All 4 memory `src/*.mjs` included; no `.env` packaged.
-- **`npm run demo:memory`** (mock): full save→return→retrieve→continue; Agent B surfaces the failed approach, retrieves the verified fix + handover next step, validates `listUsers` as `current`; "MEMORY MOMENT ✓"; compact payload (~3.3k chars).
-- **`npm run benchmark:memory`** (mock): see §I.
+- **`npm run demo:memory`** (mock **and live**): full save→return→retrieve→continue; Agent B surfaces the failed approach, retrieves the verified fix + handover next step, validates `listUsers` as `current`; **"MEMORY MOMENT ✓"** in both modes (live payload ~4.4k chars).
+- **Live cross-session integration** (real CLI + MCP, throwaway space, synthetic repo): **all checks PASS, 0 failures** — opt-in setup (no key persisted), incremental sync (4 representations learned, **re-sync 0 duplicates**), `status --probe` (`plan:pro`), record failed_approach/verified-fix/handover, learning waits, fresh Agent B `get_task_context` (semantic available, **warned off failed approach**, retrieves fix + handover next, entity `current`, no key leak), `get_session_briefing`, CLI search/briefing, **space isolation** (other space sees 0), `forget --space` (`erased:true`).
+- **Live smoke test** `test/memory-live.test.mjs` (skips without key): add→wait(learn)→search/briefing recall→forget; invalid-key rejection without leak. **2/2 pass** live.
+- **`npm run benchmark:memory`** (mock **and live**): see §I.
 - **`npm run verify:flagship`**: `ok:true` — full Playwright + CLI flagship demo (baseline → breaking change → Live Change Radar → rejected breaking commit → staged consumer/test repair → clean commit → Time Machine), 0 browser errors.
-- **Not run / [B]**: live Geniffy smoke (no `GENIFFY_API_KEY` in this environment).
+- **Live Geniffy smoke**: **done [V]** (see above). All throwaway live spaces erased (`sources_removed` confirmed); no real/user data stored.
 
-### I. Benchmark methodology and measurements [V] mock · [L] live
+### I. Benchmark methodology and measurements [V] mock + live
 
 Fixed realistic fixture (20 files, 94 nodes, 312 edges), 5 tasks with known target entities. Four arms: **baseline** (ingest whole files), **graph** (Weavex `search_symbols`), **geniffy** (recall only), **combined** (`get_task_context`).
 
@@ -109,16 +112,27 @@ Fixed realistic fixture (20 files, 94 nodes, 312 edges), 5 tasks with known targ
 | geniffy | 937 | ~235 | 5 | 3/5 | no |
 | combined | 2261 | ~566 | 5 | **4/5** | **yes** |
 
-Estimated retrieval-payload reduction vs baseline: graph ~90%, geniffy ~88%, combined ~70%. **Combined has the best correctness + currency validation.**
+Estimated retrieval-payload reduction vs baseline (mock): graph ~90%, geniffy ~88%, combined ~70%. **Combined has the best correctness + currency validation.**
+
+**Live Geniffy recall** (`--live`, real semantic search, same fixture/tasks):
+
+| arm | avg resp chars | avg est tokens | avg latency | correctness | validates currency |
+|---|---|---|---|---|---|
+| baseline | 7537 | ~1885 | 0 | n/a | no |
+| graph | 776 | ~194 | 9 ms | 3/5 | no |
+| geniffy (live) | 3174 | ~794 | 517 ms | 3/5 | no |
+| combined (live) | 3634 | ~909 | 203 ms | 3/5 | **yes** |
+
+Live reduction vs baseline: graph ~90%, geniffy ~58%, combined ~52%. Live recall returns rephrased facts + verbatim `saved` text (larger payloads than the mock) and includes real network latency. Correctness is reported honestly (3/5 live on this small fixture); only **combined** validates currency against the current graph.
 
 - **Measured**: response payload chars, tool calls, files inspected, latency, target-entity correctness, currency validation.
 - **Estimated (labelled)**: `estTokens = ceil(chars/4)` — **not** a real tokenizer count.
-- **Limitations**: offline recall is a deterministic token-overlap **mock** (semantic/paraphrase quality must be verified live); baseline correctness is model-dependent; mock latency excludes network; small fixed fixture. **Real agent steps/minutes/tokens saved vs memory-off requires a live model run** — not measured here. On a trivial 5-file repo the overhead can exceed savings (reported honestly; the value appears at realistic scale).
+- **Limitations**: offline recall is a deterministic token-overlap **mock**; live recall quality is measured separately (above). Baseline correctness is model-dependent; mock latency excludes network; small fixed fixture (20 files, 5 tasks). **Real agent steps/minutes/tokens saved vs memory-off requires a live model run** — not measured here. On a trivial 5-file repo the overhead can exceed savings (reported honestly; the value appears at realistic scale).
 
 ### J. Status summary and remaining actions (ordered by value)
 
-- **[V]** Complete opt-in memory workflow: client, representations, incremental sync, recall+validation, record/handover/forget, CLI, 4 MCP tools, 69 tests, benchmark, demo, README, packaging. Local graph/Explorer/Git Guard fully offline.
-- **[B] Live Geniffy verification** — blocked solely on `GENIFFY_API_KEY` (never request the secret in chat). Next agent: export the key, run `GENIFFY_API_KEY=… npm run demo:memory`, `weavex memory setup --space … --yes && weavex memory sync --wait 30 && weavex memory status --probe`, and a live `search`/`briefing`; confirm learning latency + recall quality.
+- **[V]** Complete opt-in memory workflow: client, representations, incremental sync, recall+validation, record/handover/forget, CLI, 4 MCP tools, 71 tests, benchmark, demo, README, packaging. Local graph/Explorer/Git Guard fully offline.
+- **[V] Live Geniffy verification — DONE** (15 Dec 2026): full cross-session integration, live demo "MEMORY MOMENT ✓", live benchmark, live smoke test all pass against the real API; live-vs-mock differences fixed (CP3). Key handled via env only; throwaway spaces erased. **Security note:** the key was shared in chat — per the rulebook ("rotate a leaked key immediately"), rotate it at <https://geniffy.com/app/keys> after the buildathon.
 - **[D] "Built WITH Geniffy" golden-rule evidence** — connect the team's coding agent to Geniffy over MCP while building and capture a screenshot/clip + README note (submission requirement; needs the user's Geniffy account/agent).
 - **[D] Live agent token-savings measurement** — run a fixed model with a real tokenizer, memory-off vs memory-on, to replace the chars/4 estimate.
 - **[D] Surface `correct()` (PATCH) and Geniffy Review** in CLI/MCP (Path 1/Path 2 bonus); client methods exist. `forget` is already CLI-surfaced.

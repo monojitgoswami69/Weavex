@@ -293,13 +293,27 @@ function expandRelationships(graph, byId, nodeId, max = 6) {
   return rels;
 }
 
+// Geniffy recall nests the uploaded labels under memory.source.labels (learned facts have no
+// top-level labels/external_id). Accept both shapes so mocks and the live API resolve identically.
+function memLabels(memory) {
+  return memory?.labels ?? memory?.source?.labels ?? {};
+}
 function memoryEntityId(memory, manifest) {
-  return memory?.labels?.entity
-    || memory?.external_id
-    || memory?.source?.external_id
-    || memory?.source_external_id
-    || (memory?.external_id && manifest.records?.[memory.external_id]?.nodeId)
-    || null;
+  const labels = memLabels(memory);
+  if (labels.entity) return labels.entity;
+  const recs = manifest?.records ? Object.values(manifest.records) : [];
+  const ext = memory?.external_id ?? memory?.source?.external_id ?? memory?.source_external_id;
+  if (ext) {
+    const rec = manifest?.records?.[ext] || recs.find((r) => r.external_id === ext);
+    if (rec?.nodeId) return rec.nodeId;
+  }
+  // Live recall carries source.id (UUID) which matches the manifest's stored sourceId.
+  const sid = memory?.source?.id ?? memory?.source_id;
+  if (sid) {
+    const rec = recs.find((r) => r.sourceId === sid);
+    if (rec?.nodeId) return rec.nodeId;
+  }
+  return null;
 }
 
 /**
@@ -351,15 +365,30 @@ export async function taskContext({ root, store, graph, client, task, limit = 8,
 
   base.semantic = { available: true, source: 'geniffy' };
   if (briefingRes?.briefing) base.briefing = String(briefingRes.briefing).slice(0, budgetChars);
-  if (Array.isArray(briefingRes?.attempts)) {
-    base.attempts = briefingRes.attempts.slice(0, 5).map((a) => ({ text: String(a.text ?? a.what ?? '').slice(0, 400), why: a.why ?? a.reason ?? null, instead: a.instead ?? a.what_worked ?? null }));
-  }
 
   const candidates = [
     ...(searchRes?.memories ?? []),
     ...(searchRes?.saved ?? []),
     ...(briefingRes?.memories ?? []),
   ];
+  // Failed approaches: Geniffy's native briefing.attempts PLUS any recalled memory explicitly
+  // labelled category=failed_approach. Live Geniffy learns recorded failed approaches as facts
+  // (in memories / briefing text), not in the native attempts array, so derive them from labels too.
+  const attemptSeen = new Set();
+  const attempts = [];
+  const pushAttempt = (text, why, instead) => {
+    const t = String(text ?? '').trim().slice(0, 400);
+    const k = t.toLowerCase();
+    if (!t || attemptSeen.has(k)) return;
+    attemptSeen.add(k);
+    attempts.push({ text: t, why: why ?? null, instead: instead ?? null });
+  };
+  for (const a of (briefingRes?.attempts ?? [])) pushAttempt(a.text ?? a.what, a.why ?? a.reason, a.instead ?? a.what_worked);
+  for (const m of candidates) {
+    const ml = memLabels(m);
+    if (ml.category === 'failed_approach') pushAttempt(m.text, ml.why, ml.instead);
+  }
+  base.attempts = attempts.slice(0, 5);
   const tokens = tokenize(task);
   const resolved = new Map();
   for (const mem of candidates) {
@@ -378,6 +407,7 @@ export async function taskContext({ root, store, graph, client, task, limit = 8,
     if (resolvedId) {
       const recs = Object.values(manifest.records ?? {});
       manifestRec = recs.find((r) => r.nodeId === resolvedId && r.nodeHash)
+        || recs.find((r) => r.sourceId && r.sourceId === (mem.source?.id ?? mem.source_id))
         || recs.find((r) => r.external_id && r.external_id === (mem.external_id ?? mem.source?.external_id))
         || null;
     }
@@ -389,7 +419,7 @@ export async function taskContext({ root, store, graph, client, task, limit = 8,
       currency = 'missing';
     }
     const key0 = node?.id || entityId || mem.id || String(mem.text ?? '').slice(0, 80);
-    const category0 = mem.labels?.category ?? manifestRec?.kind ?? null;
+    const category0 = memLabels(mem).category ?? manifestRec?.kind ?? null;
     const isEngineering = ['decision', 'failed_approach', 'fix', 'risk', 'handover'].includes(category0);
     // Engineering memories (fix/failed approach/decision/handover) carry distinct knowledge even
     // when they reference the same entity as a structural record — keep them separate; dedup
@@ -408,9 +438,10 @@ export async function taskContext({ root, store, graph, client, task, limit = 8,
       file: node?.file ?? manifestRec?.file ?? null,
       line: node?.line ?? null, endLine: node?.endLine ?? null,
       text: String(mem.text ?? '').slice(0, 500),
-      kind: mem.kind ?? null, category: mem.labels?.category ?? manifestRec?.kind ?? null,
-      service: mem.labels?.service ?? null,
-      currency, source: 'geniffy', verified: currency === 'current',
+      kind: mem.kind ?? null, category: memLabels(mem).category ?? manifestRec?.kind ?? null,
+      service: memLabels(mem).service ?? null,
+      currency, source: 'geniffy',
+      verified: memLabels(mem).verified != null ? String(memLabels(mem).verified) === 'true' : currency === 'current',
       memoryId: mem.id ?? null,
       relationships: node ? expandRelationships(graph, byId, node.id) : [],
       score,
@@ -445,7 +476,9 @@ export async function recordMemory({ root, store, client, kind, text, refs = [],
   const labels = { project: project.replace(/[^A-Za-z0-9._-]/g, '_'), category, verified: verified ? 'true' : 'false' };
   if (refs[0]) labels.entity = String(refs[0]).slice(0, 300);
   if (session) labels.session = String(session).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60);
-  const res = await client.addMemory({ text: body.slice(0, 2000000), title: `${category}: ${body.slice(0, 80)}`, external_id: externalId, labels, said_at: new Date().toISOString(), session: session || undefined });
+  // The top-level `session` param goes with `messages` (session turns); a standalone session id
+  // is rejected (422). Keep the session identifier in labels.session instead.
+  const res = await client.addMemory({ text: body.slice(0, 2000000), title: `${category}: ${body.slice(0, 80)}`, external_id: externalId, labels, said_at: new Date().toISOString() });
   const source = res?.source ?? res;
   const manifest = loadManifest(store);
   manifest.records[externalId] = { hash: sha(body), sourceId: source?.id ?? null, kind: category, file: null, title: `${category}`, nodeId: refs[0] ?? null, refs, updatedAt: new Date().toISOString(), memory: true };
@@ -470,7 +503,7 @@ export async function recordHandover({ root, store, client, done = [], next = []
   const project = config.project || projectName(root);
   const labels = { project: project.replace(/[^A-Za-z0-9._-]/g, '_'), category: 'handover' };
   if (session) labels.session = String(session).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60);
-  const res = await client.addMemory({ text, title: `handover ${session || ''}`.trim(), external_id: externalId, labels, said_at: new Date().toISOString(), session: session || undefined });
+  const res = await client.addMemory({ text, title: `handover ${session || ''}`.trim(), external_id: externalId, labels, said_at: new Date().toISOString() });
   const source = res?.source ?? res;
   const manifest = loadManifest(store);
   manifest.records[externalId] = { hash: sha(text), sourceId: source?.id ?? null, kind: 'handover', file: null, title: 'handover', nodeId: null, refs: [], updatedAt: new Date().toISOString(), memory: true };
@@ -485,7 +518,7 @@ export async function forgetMemory({ root, store, client, wholeSpace = false }) 
   if (wholeSpace) {
     const res = await client.forgetSpace(config.space);
     saveManifest(store, { records: {}, lastSyncAt: null, lastSyncRevision: null });
-    return { ok: true, mode: 'space', space: config.space, deleted: res?.deleted ?? null };
+    return { ok: true, mode: 'space', space: config.space, erased: res?.erased ?? true, deleted: res?.sources_removed ?? res?.deleted ?? null };
   }
   const project = (config.project || projectName(root)).replace(/[^A-Za-z0-9._-]/g, '_');
   let res = await client.deleteSourcesByLabel([`project:${project}`]);

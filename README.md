@@ -229,6 +229,8 @@ enabled = true
 
 Weavex optionally syncs an evidence-based summary of your code graph to **[Geniffy](https://geniffy.com)** (a hosted memory layer for coding agents) so multiple agents/sessions can **save → return → retrieve → continue** work on the same project. This is the Studio1 Buildathon **PS-05 "Shared Memory for Coding Agents" (Path 2)** integration. It is **opt-in and off by default**: the local graph, Explorer, impact analysis, and Git Guard all work fully offline with no Geniffy account.
 
+> **Verified live** against the real Geniffy API (15 Dec 2026): incremental sync, cross-session recall + graph validation, recording, handover, forget, and space isolation all pass; the live demo shows the full save→return→retrieve→continue "memory moment". The key is read only from `GENIFFY_API_KEY` (env), never committed.
+
 **Division of responsibility.** Weavex stays the deterministic source of truth (local SQLite graph + Git history). Geniffy manages semantic indexing/recall — Weavex does **not** build its own embeddings or vector store. Weavex uploads concise, grounded *representations* (overview, services, routes, important symbols, resources, tests) plus engineering memories (decisions, failed approaches, verified fixes, risks, handovers), then resolves Geniffy's recall back against the current graph, flagging stale/missing references.
 
 ### Where Geniffy is used (file map)
@@ -286,7 +288,7 @@ GENIFFY_API_KEY=gnf_live_… npm run demo:memory   # same flow against live Geni
 npm run benchmark:memory                         # 4 arms: baseline / graph / Geniffy / combined (--json for raw)
 ```
 
-The benchmark reports **measured** retrieval-payload size, tool calls, latency, target-entity correctness, and currency validation; token counts are a clearly-labeled `chars/4` **estimate**. Offline it uses a deterministic mock recall; live semantic quality and real agent token savings require `GENIFFY_API_KEY` and a model run (see the report's LIMITATIONS).
+The benchmark reports **measured** retrieval-payload size, tool calls, latency, target-entity correctness, and currency validation; token counts are a clearly-labeled `chars/4` **estimate**. Offline it uses a deterministic mock recall; with `GENIFFY_API_KEY`, `npm run benchmark:memory -- --live` measures real Geniffy semantic recall (verified 15 Dec 2026). Real agent token savings still require a model run (see the report's LIMITATIONS).
 
 ### Data & privacy (Geniffy)
 
@@ -322,6 +324,7 @@ npm run benchmark        # Synthetic expected/forbidden edge checks + optional -
 npm run benchmark:render # Playwright WebGL overview & full-detail benchmarks
 npm run benchmark:memory # Geniffy memory: 4-arm retrieval benchmark (baseline/graph/Geniffy/combined)
 npm run demo:memory      # Cross-session save→return→retrieve→continue demo (offline mock or live Geniffy)
+GENIFFY_API_KEY=gnf_live_… node --test test/memory-live.test.mjs   # live Geniffy smoke (auto-skipped without a key)
 npm run verify:package   # Clean isolated npm pack + tarball install verification
 npm run verify:flagship  # End-to-end Playwright + CLI flagship demo acceptance check
 ```

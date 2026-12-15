@@ -990,7 +990,13 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
       }
       try {
         const res = await client.briefing({ project: config.project, cue: String(args.cue ?? '').slice(0, 4000), budget_chars: args.budget_chars ?? 6000, tool: 'weavex' });
-        return sanitizeValue({ available: true, source: 'geniffy', briefing: res?.briefing ?? null, now: res?.now ?? null, due: res?.due ?? null, attempts: (res?.attempts ?? []).slice(0, 8), lessons: (res?.lessons ?? []).slice(0, 8), memories: (res?.memories ?? []).slice(0, 8) });
+        // Surface failed approaches from native attempts AND labelled memories (live Geniffy
+        // learns recorded failed approaches as facts, not in the native attempts array).
+        const seen = new Set(); const attempts = [];
+        const push = (text, why, instead) => { const t = String(text ?? '').trim().slice(0, 400); const k = t.toLowerCase(); if (t && !seen.has(k)) { seen.add(k); attempts.push({ text: t, why: why ?? null, instead: instead ?? null }); } };
+        for (const a of (res?.attempts ?? [])) push(a.text ?? a.what, a.why ?? a.reason, a.instead ?? a.what_worked);
+        for (const m of (res?.memories ?? [])) { const ml = m.labels ?? m.source?.labels ?? {}; if (ml.category === 'failed_approach') push(m.text, ml.why, ml.instead); }
+        return sanitizeValue({ available: true, source: 'geniffy', briefing: res?.briefing ?? null, now: res?.now ?? null, due: res?.due ?? null, attempts: attempts.slice(0, 8), lessons: (res?.lessons ?? []).slice(0, 8), memories: (res?.memories ?? []).slice(0, 8) });
       } catch (err) {
         return sanitizeValue({ available: false, source: 'geniffy', error: err.message, code: err.code ?? null, requestId: err.requestId ?? null, briefing: null, attempts: [] });
       }

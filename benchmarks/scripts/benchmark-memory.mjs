@@ -132,7 +132,7 @@ async function main() {
     // sync representations
     const st = openStore(dir);
     const g = st.load('WORKTREE');
-    const syncRes = await syncMemory({ root: dir, store: st, graph: g, client, wait: 0 });
+    const syncRes = await syncMemory({ root: dir, store: st, graph: g, client, wait: LIVE && savedKey ? 60 : 0 });
     st.close();
 
     const baselineBytes = Object.values(FILES).reduce((a, c) => a + c.length, 0);
@@ -198,7 +198,7 @@ async function main() {
         LIVE && savedKey ? 'Recall uses the live Geniffy API; quality reflects Geniffy semantic search.' : 'Recall uses a deterministic token-overlap MOCK standing in for Geniffy semantic search; recall QUALITY (paraphrase/semantic) must be verified live with GENIFFY_API_KEY.',
         'Baseline correctness is model-dependent and not asserted; baseline measures the untargeted ingestion cost floor (whole files).',
         'Latency for mock Geniffy excludes network time; live latency includes it.',
-        'This is a small, fixed fixture (5 files, 5 tasks). Broader claims require more repos/tasks and live agent runs.',
+        'This is a small, fixed fixture (20 files, 5 tasks). Broader claims require more repos/tasks and live agent runs.',
       ],
     };
     if (JSON_ONLY) {
