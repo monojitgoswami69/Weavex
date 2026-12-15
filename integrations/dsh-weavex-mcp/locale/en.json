@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Weavex code-graph MCP",
+    "description": "Connects the local Weavex MCP server (code graph, impact, breaking-change detection, Git Guard, engineering memory) so its tools are available to the agent.",
+    "detail": "docs/DETAIL.md"
+  }
+}

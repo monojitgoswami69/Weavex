@@ -1,0 +1,14 @@
+- insert:
+    - id: weavex-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: weavex
+        transport: stdio
+        command: /opt/homebrew/bin/node
+        args:
+          - /Users/monojitgoswami/projects/Weavex/bin/weavex.js
+          - mcp
+          - /Users/monojitgoswami/projects/Weavex
+        cwd: /Users/monojitgoswami/projects/Weavex
+        failOnStartupError: false
+        toolCallTimeoutMs: 60000
