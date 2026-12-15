@@ -16,8 +16,10 @@
 - Checkout: `/Users/monojitgoswami/projects/Weavex` (capital W). Branch `main`. Remote `origin` = `git@github.com:monojitgoswami69/Weavex.git`.
 - Base commit (start of this work): **`8a58de8`** (local == remote at start; working tree clean except the untracked planning handover).
 - Implementation checkpoint **CP1**: **`e95e2ac`** — `feat(memory): opt-in Geniffy engineering-memory integration (Buildathon PS-05)`. GPG-signed (`%G?` = `G`, key `D023D725C2957D50`). 21 files, +3006/−10.
-- Documentation checkpoint **CP2**: this report (hash in `git log` / final response; a commit cannot embed its own hash).
-- Push status: see the final response and `git rev-parse origin/main` after push. Relio (`HackOdisha6`) was **never touched**; no npm publish, no deploy, no force-push.
+- Documentation checkpoint **CP2**: **`fa8a5a7`** — `docs: verified Buildathon implementation report`. GPG-signed (`G`).
+- Live-fix checkpoint **CP3**: **`27f6d70`** — `fix(memory): live Geniffy API compatibility + live smoke test`. GPG-signed (`G`). Live-verified against the real API; 7 files.
+- Documentation checkpoint **CP4**: this commit-list/accuracy update (hash in `git log` / final response; a commit cannot embed its own hash).
+- Push status: CP1–CP3 pushed and verified (`origin/main` == `27f6d70` at CP3); CP4 pushed after. Relio (`HackOdisha6`) was **never touched**; no npm publish, no deploy, no force-push. The live key was read only from env (a `600` file outside the repo, deleted after testing) and never committed; all throwaway live spaces were erased.
 
 ### B. What was built (file map) [V]
 
