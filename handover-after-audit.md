@@ -20,8 +20,9 @@
 - Live-fix checkpoint **CP3**: **`27f6d70`** — `fix(memory): live Geniffy API compatibility + live smoke test`. GPG-signed (`G`). Live-verified against the real API; 7 files.
 - Documentation checkpoint **CP4**: **`9501453`** — `docs: record CP2/CP3 hashes and live-verification push status`. GPG-signed (`G`).
 - Re-audit checkpoint **CP5**: **`cf1d3c0`** — `fix(memory): from-scratch re-audit — 9 defects fixed + 12 regression tests`. GPG-signed (`G`). 7 files.
-- Deeper-integration checkpoint **CP6**: skills/sessions/correct loop (see J3) — `match_skills`, `record_session`, `check_skills`, `record_skill_outcome`, `correct_memory` + CLI + 22 tests (hash in `git log` / final response). GPG-signed (`G`).
-- Push status: CP1–CP5 pushed and verified (`origin/main` == `cf1d3c0` at CP5); CP6 pushed after. Relio (`HackOdisha6`) was **never touched**; no npm publish, no deploy, no force-push. The live key was read only from env (a `600` file outside the repo, deleted after testing) and never committed; all throwaway live spaces were erased.
+- Deeper-integration checkpoint **CP6**: **`a21590a`** — `feat(memory): Geniffy skills/sessions/correct loop — proven fixes return on the same error (PS-05 depth)`. 8 files, 22 tests. GPG-signed (`G`).
+- Documentation checkpoint **CP7**: records the CP6 hash + push status. GPG-signed (`G`).
+- Push status: CP1–CP7 pushed and verified (`origin/main` == `cf1d3c0` at CP5, `a21590a` at CP6). Relio (`HackOdisha6`) was **never touched**; no npm publish, no deploy, no force-push. The live key was read only from env (a `600` file outside the repo, deleted after testing) and never committed; all throwaway live spaces were erased.
 
 ### B. What was built (file map) [V]
 
