@@ -8,6 +8,7 @@ import { attachProgram, programFor, resolveTypeScript } from './typescript.mjs';
 import { analyzePython } from './python.mjs';
 import { GraphBuilder, mergeEdge, validateAndReconcile } from './schema.mjs';
 import { enrichGraph } from './metrics.mjs';
+import { extraLanguageFor } from './multilang.mjs';
 import { discoverApplications } from './applications.mjs';
 import { applyContexts, computeContexts } from './contexts.mjs';
 import { detectApplicationLinks, detectWorkspace } from './detectors/workspace.mjs';
@@ -22,7 +23,7 @@ import { detectInfra } from './detectors/infra.mjs';
 import { detectTesting } from './detectors/testing.mjs';
 import { detectExternalServices } from './detectors/external.mjs';
 
-const SOURCE_EXT = /\.(?:[cm]?[jt]sx?|py)$/i;
+const SOURCE_EXT = /\.(?:[cm]?[jt]sx?|py|go|java|rs|c|h|cpp|cc|cxx|hpp|hh)$/i;
 const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
 const compareStrings = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -73,7 +74,7 @@ export async function analyze(files, previous, onStructure, options = {}) {
     allFiles[cleanFile] = content;
     if (/(^|\/)[jt]sconfig(?:\.[^/]+)?\.json$/i.test(cleanFile)) {
       configs[cleanFile] = content;
-    } else if (SOURCE_EXT.test(cleanFile)) {
+    } else if (SOURCE_EXT.test(cleanFile) || /(^|\/)(go\.mod|Cargo\.toml)$/.test(cleanFile)) {
       sources[cleanFile] = content;
     }
   }
@@ -96,6 +97,7 @@ export async function analyze(files, previous, onStructure, options = {}) {
   const js = Object.create(null);
   const py = Object.create(null);
   for (const [file, text] of Object.entries(sources)) {
+    if (extraLanguageFor(file)) continue; // handled by the structural multi-language engines
     if (/\.py$/i.test(file)) py[file] = text;
     else js[file] = text;
   }

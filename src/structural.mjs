@@ -6,11 +6,12 @@ import { Language, Parser } from 'web-tree-sitter';
 import { extractPythonStructural } from './structural-python.mjs';
 import { extractJsStructural } from './structural-js.mjs';
 import { sanitizeFileFacts } from './sanitize.mjs';
+import { extraLanguageFor, extraConfig, buildCallHeritageEdges } from './multilang.mjs';
 
 const require = createRequire(import.meta.url);
 const WASM_ROOT = path.dirname(require.resolve('tree-sitter-wasms/package.json'));
 const EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'];
-const VERSION = 4;
+const VERSION = 5;
 const TREE_CACHE_LIMIT = 48;
 const disposeTrees = new FinalizationRegistry(tree => tree.delete());
 const hash = (source) => createHash('sha256').update(source).digest('hex');
@@ -18,6 +19,8 @@ const cleanPath = (value) => String(value).replace(/\\/g, '/').replace(/^\.\//, 
 const isPython = (file) => file.toLowerCase().endsWith('.py');
 const languageFor = (file) => {
   const lower = file.toLowerCase();
+  const extra = extraLanguageFor(file);
+  if (extra) return extra;
   if (lower.endsWith('.tsx') || lower.endsWith('.jsx')) return 'tsx';
   if (/\.(ts|mts|cts)$/.test(lower)) return 'typescript';
   if (isPython(file)) return 'python';
@@ -186,9 +189,11 @@ export async function structural(files, previous) {
     const tree = parser.parse(source, oldTree);
     oldTree?.delete?.();
     const parsed = extract(file, source, tree.rootNode, language);
-    const richFacts = language === 'python'
-      ? { py: extractPythonStructural(file, source, tree.rootNode) }
-      : { js: extractJsStructural(file, source, tree.rootNode, language) };
+    const richFacts = extraConfig(language)
+      ? {}
+      : language === 'python'
+        ? { py: extractPythonStructural(file, source, tree.rootNode) }
+        : { js: extractJsStructural(file, source, tree.rootNode, language) };
     facts[file] = { ...parsed.facts, ...richFacts, errors: parsed.errors };
     // Free uncached WASM trees immediately, even on very large snapshots.
     if (cachePaths.has(file)) {
@@ -252,9 +257,11 @@ export async function structural(files, previous) {
     return targets.find(candidate => Object.hasOwn(input, candidate)) ?? null;
   };
   for (const file of paths) for (const imp of facts[file]?.imports ?? []) {
-    const target = resolve(file, imp.specifier, imp.python);
+    const extra = extraConfig(extraLanguageFor(file));
+    const target = extra ? extra.resolveImport(file, imp.specifier, input) : resolve(file, imp.specifier, imp.python);
     if (target && target !== file) edges.push({ source: fileIds.get(file), target: fileIds.get(target), label: 'imports', provenance: 'EXTRACTED' });
   }
+  edges.push(...buildCallHeritageEdges(facts, input));
 
   const uniqueEdges = [...new Map(edges.map((edge) => [JSON.stringify(edge), edge])).values()];
   const result = { nodes, edges: uniqueEdges, files: hashes, diagnostics, _fileFacts: facts, _structuralVersion: VERSION };
@@ -263,6 +270,8 @@ export async function structural(files, previous) {
 }
 
 function extract(file, source, root, language) {
+  const extra = extraConfig(language);
+  if (extra) return { facts: extra.extract(file, source, root), errors: [] };
   const python = language === 'python';
   const definitions = [];
   const imports = [];
