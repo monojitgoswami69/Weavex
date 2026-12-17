@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { LruCache } from './cache.mjs';
 
 export const SOURCE_EXTENSIONS = new Set([
   '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.py',
@@ -200,7 +201,8 @@ export function runGitAsync(root, args, options = {}) {
 }
 
 // Stat-keyed worktree content cache (ST-03): unchanged files are never re-read.
-const worktreeFileCache = new Map();
+// Bounded LRU so a long-running watcher/MCP serving many roots cannot grow unbounded.
+const worktreeFileCache = new LruCache(16);
 
 /** Evict cached intake state for a root (or all roots) when a watcher closes. */
 export function clearIntakeCache(root) {

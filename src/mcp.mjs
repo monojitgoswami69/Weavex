@@ -6,6 +6,9 @@ import { resolveAnalysisMode } from './analysis-mode.mjs';
 import { analyzeChangeReport } from './change-intelligence.mjs';
 import { impact, normalizeImpactOptions } from './impact.mjs';
 import { assessChange } from './risk.mjs';
+import { verifyChange } from './verify.mjs';
+import { planChange } from './plan.mjs';
+import { symbolOwnership, fileChurn } from './ownership.mjs';
 import { sanitizeValue } from './sanitize.mjs';
 import { NODE_TYPES, canonicalLabel } from './schema.mjs';
 import { databasePath, initStore, openStore } from './store.mjs';
@@ -203,6 +206,52 @@ export const MCP_TOOLS = [
         revision: { type: 'string' },
       },
       required: ['symbol'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'verify_change',
+    description: 'Closed verify loop: run the deterministic breaking-change gate + identify (and optionally execute) the exact affected tests for the current diff, returning a verdict (pass/warn/fail), safeToCommit, findings, and proof. Call after editing, before claiming a change is safe. Tests run only when runTests=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        base: { type: 'string' },
+        target: { type: 'string' },
+        staged: { type: 'boolean' },
+        runTests: { type: 'boolean', description: 'Execute the affected test commands (default false: identify only).' },
+        testTimeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 },
+        budget_chars: { type: 'integer', minimum: 500, maximum: 40000 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'plan_change',
+    description: 'Return the safe, ordered sequence of steps for editing a symbol (blast radius, test gaps, compatibility shim for hubs, cross-service coordination, final verify), grounded in the graph and risk score.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        symbol: { type: 'string' },
+        intent: { type: 'string', description: 'What you intend to change (optional context).' },
+        depth: { type: 'integer', minimum: 1, maximum: 10 },
+        revision: { type: 'string' },
+        budget_chars: { type: 'integer', minimum: 500, maximum: 40000 },
+      },
+      required: ['symbol'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_owners',
+    description: 'Git-derived ownership and churn for a symbol or file: top authors by commit count, total commits, last-modified, and a churn level (none/low/medium/high). Answers "who owns this and how hot is it?".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        symbol: { type: 'string' },
+        file: { type: 'string', description: 'Repository-relative file path (alternative to symbol).' },
+        revision: { type: 'string' },
+        budget_chars: { type: 'integer', minimum: 500, maximum: 40000 },
+      },
       additionalProperties: false,
     },
   },
@@ -407,6 +456,35 @@ export const MCP_TOOLS = [
     },
   },
 ];
+
+/**
+ * Token-budgeting: shrink a response to fit an approximate character budget so
+ * agents never receive giant payloads. Recursively halves large arrays and clips
+ * long strings, then flags truncation. No-op when the response already fits.
+ */
+function applyBudget(value, budgetChars) {
+  if (!budgetChars || budgetChars <= 0) return value;
+  if (JSON.stringify(value).length <= budgetChars) return value;
+  const shrink = (v) => {
+    if (Array.isArray(v)) {
+      let arr = v.map(shrink);
+      while (arr.length > 1 && JSON.stringify(arr).length > budgetChars * 0.6) {
+        arr = arr.slice(0, Math.max(1, Math.floor(arr.length / 2)));
+      }
+      return arr;
+    }
+    if (typeof v === 'string') return v.length > 1500 ? `${v.slice(0, 1500)}…[truncated]` : v;
+    if (v && typeof v === 'object') {
+      const o = {};
+      for (const k of Object.keys(v)) o[k] = shrink(v[k]);
+      return o;
+    }
+    return v;
+  };
+  const out = shrink(value);
+  if (out && typeof out === 'object' && !Array.isArray(out)) return { ...out, truncated: true, budgetChars };
+  return { value: out, truncated: true, budgetChars };
+}
 
 function briefNode(n) {
   if (!n) return null;
@@ -871,6 +949,48 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
           proofLimit: args.proofLimit ?? 8,
         });
         return sanitizeValue(assessment);
+      } catch (e) {
+        return { error: String(e.message), ...(e.ambiguous ? { candidates: e.ambiguous } : {}) };
+      }
+    }
+
+    if (name === 'verify_change') {
+      const { err } = requireGraph('WORKTREE');
+      if (err) return err;
+      try {
+        const result = await verifyChange({
+          root: absRoot,
+          store,
+          base: args.base ?? 'HEAD',
+          target: args.staged ? 'INDEX' : (args.target ?? 'WORKTREE'),
+          runTests: Boolean(args.runTests),
+          testTimeoutMs: args.testTimeoutMs ?? 120000,
+        });
+        return sanitizeValue(applyBudget(result, args.budget_chars));
+      } catch (e) {
+        return { error: String(e.message) };
+      }
+    }
+
+    if (name === 'plan_change') {
+      const { graph, err } = requireGraph(args.revision || 'WORKTREE');
+      if (err) return err;
+      try {
+        const plan = planChange(graph, String(args.symbol), { intent: args.intent ?? null, depth: args.depth ?? 3 });
+        return sanitizeValue(applyBudget(plan, args.budget_chars));
+      } catch (e) {
+        return { error: String(e.message), ...(e.ambiguous ? { candidates: e.ambiguous } : {}) };
+      }
+    }
+
+    if (name === 'get_owners') {
+      const { graph, err } = requireGraph(args.revision || 'WORKTREE');
+      if (err) return err;
+      try {
+        const result = args.file
+          ? fileChurn(absRoot, String(args.file))
+          : symbolOwnership(graph, absRoot, String(args.symbol));
+        return sanitizeValue(applyBudget(result, args.budget_chars));
       } catch (e) {
         return { error: String(e.message), ...(e.ambiguous ? { candidates: e.ambiguous } : {}) };
       }

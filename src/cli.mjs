@@ -8,6 +8,18 @@ import { history, sync, watch } from './sync.mjs';
 import { createWorktreeAnalyzer } from './worktree.mjs';
 import { createFormatter, formatCount, formatShortDate, formatTimestamp } from './term.mjs';
 
+// New developer-workflow commands live as standalone modules under src/commands/
+// and are dispatched here. Each exports `run(ctx)`; ctx carries the parsed args,
+// formatter, and executeMcpTool so the CLI and MCP surfaces stay consistent.
+const COMMAND_MODULES = {
+  why: './commands/why.mjs',
+  trace: './commands/trace.mjs',
+  query: './commands/query.mjs',
+  review: './commands/review.mjs',
+  tests: './commands/tests.mjs',
+  owners: './commands/owners.mjs',
+};
+
 const [command, ...rawArgs] = process.argv.slice(2);
 // Normalize `--flag=value` into `--flag value` so every parser (flagValue,
 // getPositionalArgs, args.includes) treats both forms identically. Previously the
@@ -31,7 +43,7 @@ function flagValue(name) {
 function getPositionalArgs() {
   const result = [];
   const takesValue = new Set(['--revision', '--depth', '--edges', '--port', '--analysis', '--base', '--target', '--client', '--agent', '--agent-name', '--skills', '--scope',
-    '--dir', '--space', '--project', '--wait', '--limit', '--budget', '--query', '--kind', '--text', '--refs', '--session', '--done', '--next', '--blocked', '--note', '--cue',
+    '--dir', '--space', '--project', '--wait', '--limit', '--budget', '--query', '--kind', '--text', '--refs', '--session', '--done', '--next', '--blocked', '--note', '--cue', '--file', '--intent', '--filter',
     '--error', '--command', '--transcript', '--messages', '--session-id', '--tool', '--branch', '--commits', '--title', '--id', '--state', '--why', '--instead']);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -67,7 +79,9 @@ const root = resolve(
           ? positional[2]
           : command === 'impact' || command === 'risk'
             ? undefined
-            : command === 'memory'
+            : COMMAND_MODULES[command]
+              ? flagValue('--dir')
+              : command === 'memory'
               ? flagValue('--dir')
               : positional[0]) ?? process.cwd(),
 );
@@ -179,6 +193,12 @@ ${fmt.bold('Usage:')}
 ${fmt.bold('Inspect & Verify')}
   ${c('weavex impact <symbol>')} [--revision SHA] [--depth N] [--edges a,b] [--tests] [--scope all|production] [--json]
   ${c('weavex risk <symbol>')} [--revision SHA] [--depth N] [--scope all|production] [--json]  ${fmt.dim('# quantified change-risk score + verdict + proof paths')}
+  ${c('weavex why <symbol>')} [--depth N] [--json]  ${fmt.dim('# dossier: callers, callees, tests, metrics, risk-to-change')}
+  ${c('weavex trace <route-or-symbol>')} [--json]  ${fmt.dim('# frontend -> handler -> service -> table request trace')}
+  ${c('weavex query <expression>')} [--limit N] [--json]  ${fmt.dim('# filter the graph, e.g. "type:function fanIn>50 untested"')}
+  ${c('weavex review')} [--base REV] [--target REV] [--staged] [--run] [--json]  ${fmt.dim('# diff risk + breaking changes + affected tests + owners')}
+  ${c('weavex tests')} [--staged] [--run] [--json]  ${fmt.dim('# exact affected tests for the current diff; --run executes them')}
+  ${c('weavex owners <symbol>')} [--file PATH] [--json]  ${fmt.dim('# git ownership + churn for a symbol or file')}
   ${c('weavex check [directory]')} [--staged] [--incoming] [--pre-push] [--explain] [--json] [--strict] [--base REV] [--target REV] [--analysis auto|structural|full]
   ${c('weavex guard <install|status|uninstall> [directory]')} [--strict] [--pre-push] [--json]
   ${c('weavex test [directory]')} [--staged] [--json] [--base REV] [--target REV]
@@ -249,6 +269,7 @@ try {
     '--note', '--cue', '--probe', '--verified',
     '--error', '--command', '--transcript', '--messages', '--session-id', '--tool', '--branch', '--commits', '--title', '--id', '--state', '--why', '--instead',
     '--check', '--helped', '--failed',
+    '--run', '--file', '--intent', '--filter',
   ]);
   const KNOWN_SHORT = new Set(['-h', '-v', '-y']);
   for (const token of args) {
@@ -932,6 +953,10 @@ try {
   } else if (command === 'memory') {
     const { runMemoryCommand } = await import('./memory-cli.mjs');
     await runMemoryCommand({ subcommand: positional[0], args, root, fmt, flagValue, positional });
+  } else if (COMMAND_MODULES[command]) {
+    const mod = await import(COMMAND_MODULES[command]);
+    const { executeMcpTool } = await import('./mcp.mjs');
+    await mod.run({ root, args, positional, flagValue, fmt, asJson: args.includes('--json'), executeMcpTool, openStore, resolve });
   } else {
     usage();
     if (command) process.exitCode = 1;
