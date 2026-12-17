@@ -574,6 +574,17 @@ try {
       const stop = await watch(root, store, analyzeWorkingTree(), graph => {
         const stage = graph.phase === 'structural' ? 'Parsed' : 'Indexed';
         fmt.print(`${stage} ${formatCount(graph.nodes.length)} nodes and ${formatCount(graph.edges.length)} edges`);
+        if (graph.phase !== 'structural') {
+          const hot = graph.stats?.metrics?.topCentral ?? [];
+          if (hot.length) {
+            const byId = new Map(graph.nodes.map(n => [n.id, n]));
+            const names = hot.slice(0, 3).map(h => {
+              const n = byId.get(h.id);
+              return n ? `${n.name} (degree ${h.degree})` : h.id;
+            });
+            fmt.print(fmt.dim(`  hotspots: ${names.join(', ')}`));
+          }
+        }
       });
       await finished;
       await stop();
