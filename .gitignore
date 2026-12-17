@@ -5,3 +5,6 @@ explorer/node_modules/
 *.log
 .env
 .env.local
+
+# Internal engineering reports / handovers — local only, never shipped to users.
+.local-docs/
