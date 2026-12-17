@@ -12,8 +12,12 @@
  * is INFERRED (name-based, not type-bound); ambiguous names stay unresolved.
  */
 import go from './lang/go.mjs';
+import java from './lang/java.mjs';
+import c from './lang/c.mjs';
+import cpp from './lang/cpp.mjs';
+import rust from './lang/rust.mjs';
 
-export const EXTRA_LANGS = { go };
+export const EXTRA_LANGS = { go, java, c, cpp, rust };
 
 const EXT_TO_LANG = new Map();
 for (const cfg of Object.values(EXTRA_LANGS)) {
