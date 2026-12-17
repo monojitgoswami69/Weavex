@@ -33,6 +33,7 @@ const BLOCK_SCOPES = new Set([
 
 const WRAPPERS = new Set([
   'parenthesized_expression',
+  'await_expression',
   'as_expression',
   'satisfies_expression',
   'non_null_expression',
@@ -560,6 +561,18 @@ export function extractJsStructural(file, source, rootNode, _language) {
             if (modStr) {
               targetScope.bindings.set(nameNode.text, { kind: 'namespace', source: modStr, imported: '*', cjs: true, initializedAt: initAt, writes: [] });
               imports.push({ local: nameNode.text, imported: '*', source: modStr, line: vd.startPosition.row + 1, isTypeOnly: false, cjs: true });
+            } else {
+              targetScope.bindings.set(nameNode.text, null);
+            }
+          } else if (
+            valNode.type === 'call_expression' &&
+            valNode.childForFieldName('function')?.text === 'import'
+          ) {
+            // Dynamic import namespace: `const ns = await import('./mod')` then `ns.member()`.
+            const modStr = unquote(valNode.childForFieldName('arguments')?.namedChild(0));
+            if (modStr) {
+              targetScope.bindings.set(nameNode.text, { kind: 'namespace', source: modStr, imported: '*', dynamic: true, initializedAt: initAt, writes: [] });
+              imports.push({ local: nameNode.text, imported: '*', source: modStr, line: vd.startPosition.row + 1, isTypeOnly: false, dynamic: true });
             } else {
               targetScope.bindings.set(nameNode.text, null);
             }
