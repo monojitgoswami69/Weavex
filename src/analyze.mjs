@@ -7,6 +7,7 @@ import { resolveStructuralJs } from './structural-js.mjs';
 import { attachProgram, programFor, resolveTypeScript } from './typescript.mjs';
 import { analyzePython } from './python.mjs';
 import { GraphBuilder, mergeEdge, validateAndReconcile } from './schema.mjs';
+import { enrichGraph } from './metrics.mjs';
 import { discoverApplications } from './applications.mjs';
 import { applyContexts, computeContexts } from './contexts.mjs';
 import { detectApplicationLinks, detectWorkspace } from './detectors/workspace.mjs';
@@ -300,6 +301,9 @@ export async function analyze(files, previous, onStructure, options = {}) {
   }
   validateAndReconcile(graph);
   sortGraphDeterministically(graph);
+  // Quantitative trust layer: per-edge confidence + per-node metrics (fan-in/out,
+  // centrality, complexity, test linkage, provenance profile). Pure + deterministic.
+  enrichGraph(graph, { sources });
   graph.analysis = {
     mode,
     capabilityKey: cap.capabilityKey,
@@ -312,5 +316,5 @@ export async function analyze(files, previous, onStructure, options = {}) {
   return graph;
 }
 
-analyze.pipelineVersion = 12;
+analyze.pipelineVersion = 13;
 analyze.supportsAnalysisCapability = true;

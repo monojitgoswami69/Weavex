@@ -769,6 +769,7 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
       const edges = graph.edges ?? [];
       return sanitizeValue({
         node: briefNode(res.node),
+        metrics: res.node.metadata?.metrics ?? null,
         outgoingCount: edges.filter((e) => e.source === res.node.id).length,
         incomingCount: edges.filter((e) => e.target === res.node.id).length,
       });
@@ -795,7 +796,7 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
         if (labelFilter && lbl !== labelFilter) continue;
         const peer = byId.get(name === 'get_dependencies' ? e.target : e.source);
         if (!peer) continue;
-        out.push({ label: lbl, provenance: e.provenance, node: briefNode(peer) });
+        out.push({ label: lbl, provenance: e.provenance, confidence: e.confidence ?? null, node: briefNode(peer) });
       }
       const total = out.length;
       const items = out.slice(0, limit);
