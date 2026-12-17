@@ -318,5 +318,5 @@ export async function analyze(files, previous, onStructure, options = {}) {
   return graph;
 }
 
-analyze.pipelineVersion = 13;
+analyze.pipelineVersion = 14;
 analyze.supportsAnalysisCapability = true;

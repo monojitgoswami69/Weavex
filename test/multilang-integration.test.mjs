@@ -46,3 +46,17 @@ test('full analyze() pipeline extracts a polyglot repo (Go/Java/C/C++/Rust)', as
   const goFn = graph.nodes.find(n => n.name === 'GoFn');
   assert.ok(goFn.metadata.metrics, 'metrics attached to Go symbol');
 });
+
+test('external imports are labelled by language ecosystem, not always npm', async () => {
+  const files = {
+    'go.mod': 'module example.com/x\n',
+    'a.go': 'package main\nimport "fmt"\nfunc F() { fmt.Println("hi") }\n',
+    'm.rs': 'use serde::Serialize;\npub fn g() {}\n',
+    'Cargo.toml': '[package]\nname="x"\n',
+  };
+  const graph = await analyze(files);
+  const ext = graph.nodes.filter(n => n.type === 'external_package');
+  assert.ok(ext.some(n => n.id === 'extpkg:go:fmt'), 'Go stdlib fmt labelled go ecosystem');
+  assert.ok(ext.some(n => n.id === 'extpkg:cargo:serde'), 'Rust crate serde labelled cargo ecosystem');
+  assert.ok(!ext.some(n => n.id === 'extpkg:npm:fmt'), 'fmt must NOT be labelled npm');
+});

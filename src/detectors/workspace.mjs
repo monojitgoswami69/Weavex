@@ -619,6 +619,24 @@ export function detectWorkspace(files, graph, builder, options = {}) {
       if (!specifier || typeof specifier !== 'string') continue;
       const line = Number.isInteger(imp.line) && imp.line > 0 ? imp.line : undefined;
 
+      const langEco = ecosystemForFile(file);
+      if (langEco) {
+        const pkgName = externalPackageName(langEco, specifier);
+        if (pkgName) {
+          const extNode = ensureExternalPkg(langEco, pkgName, { declared: false, referenced: true });
+          builder.addEdge({
+            source: fileId,
+            target: extNode.id,
+            label: 'requires_package',
+            provenance: PROVENANCE.EXTRACTED,
+            detector: DETECTOR,
+            file,
+            line,
+          });
+        }
+        continue;
+      }
+
       if (imp.python || isPy) {
         if (specifier.startsWith('.')) continue;
         const modName = extractPyPkgName(specifier);
@@ -902,6 +920,35 @@ const DEP_SECTIONS = [
 ];
 
 const SOURCE_EXT_RE = /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|py|go|java|rs|c|h|cpp|cc|cxx|hpp|hh)$/i;
+
+// Map a source file's extension to its package ecosystem so external imports are
+// labelled correctly (Go stdlib is not an npm package, etc.).
+const LANG_ECOSYSTEM = {
+  '.go': 'go', '.rs': 'cargo', '.java': 'maven',
+  '.c': 'system', '.h': 'system', '.cpp': 'system', '.cc': 'system',
+  '.cxx': 'system', '.hpp': 'system', '.hh': 'system',
+};
+function ecosystemForFile(file) {
+  const dot = file.lastIndexOf('.');
+  return dot >= 0 ? (LANG_ECOSYSTEM[file.slice(dot).toLowerCase()] ?? null) : null;
+}
+function externalPackageName(ecosystem, specifier) {
+  if (ecosystem === 'go') return specifier.replace(/^"|"$/g, '') || null;
+  if (ecosystem === 'cargo') {
+    const seg = specifier.split('::')[0];
+    if (!seg || ['crate', 'self', 'super', 'std', 'core', 'alloc'].includes(seg)) return null;
+    return seg;
+  }
+  if (ecosystem === 'maven') {
+    const parts = specifier.split('.');
+    return parts.length >= 2 ? parts.slice(0, -1).join('.') : null;
+  }
+  if (ecosystem === 'system') {
+    const m = specifier.match(/^<(.+)>$/);
+    return m ? m[1] : null;
+  }
+  return null;
+}
 const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 
 function normalizePyName(name) {
