@@ -1,0 +1,23 @@
+{
+  "name": "weavex",
+  "version": "0.1.0",
+  "description": "Weavex code-graph workflow for Claude Code: change-risk scores with proof paths, request tracing, affected tests, a read-only pre-commit verifier agent, and a Git Guard hook that blocks commits containing breaking changes.",
+  "author": {
+    "name": "Monojit Goswami",
+    "url": "https://github.com/monojitgoswami69"
+  },
+  "homepage": "https://weavex.mgbuilds.in/",
+  "repository": "https://github.com/monojitgoswami69/Weavex",
+  "license": "MIT",
+  "keywords": [
+    "weavex",
+    "code-graph",
+    "mcp",
+    "impact-analysis",
+    "blast-radius",
+    "breaking-changes",
+    "git-guard",
+    "verification",
+    "architecture"
+  ]
+}

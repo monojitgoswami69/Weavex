@@ -1,0 +1,29 @@
+---
+description: Weavex code-graph safety workflow — check blast radius before refactors, plan risky edits, and verify changes before committing.
+globs: "**/*"
+alwaysApply: true
+---
+
+# Weavex change-safety rules
+
+This repository uses the Weavex MCP server (`weavex mcp serve`; see `.cursor/mcp.json`).
+Its tools are deterministic, local, and read-only — they never write source code.
+
+1. **Bootstrap**: call `get_weavex_status` before relying on graph data. If uninitialized,
+   call `initialize_weavex` then `analyze_repository` (or ask the user to run `weavex init`).
+   Re-run `analyze_repository` after pulls, branch switches, or edits made outside a watcher.
+2. **Before any refactor or edit to a shared symbol** (exported function, route, response
+   field, schema, table): call `get_blast_radius` (`symbol`) and `assess_change` (`symbol`).
+   Report the risk score/verdict and the proof paths (file:line) before editing.
+3. **Risky edits** (verdict high/critical, hubs, cross-service spread): call `plan_change`
+   (`symbol`, `intent`) and follow its safe edit sequence.
+4. **Unfamiliar flows**: call `trace_request` (`routeOrSymbol`) to map frontend -> endpoint
+   -> handler -> services/tables; `get_owners` for ownership/churn.
+5. **After editing, before claiming done or committing**: call `verify_change`
+   (`staged: true` for staged changes). Require verdict `pass` (`safeToCommit`) before
+   committing. `warn` means affected tests were not run — re-call with `runTests: true`.
+   `fail` means breaking changes or failed tests — fix them (`get_breaking_changes`),
+   then re-verify. `get_affected_tests` lists the exact tests to run.
+6. **Honesty**: `INFERRED`/`possible` edges are uncertain; state what static analysis could
+   not verify. Verdicts are grounded guidance, not formal proofs. Never bypass a blocked
+   commit (`weavex check --strict`) — fix the findings instead.

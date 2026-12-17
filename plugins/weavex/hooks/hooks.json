@@ -1,0 +1,29 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"Weavex: files were just edited. Project workflow: before claiming this change is done or committing it, run /weavex:weavex-review (MCP tool verify_change) to check the breaking-change gate and affected tests. For risky edits, call plan_change first for a safe edit sequence.\"}}'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(git commit:*)",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/git-commit-guard.sh\"",
+            "timeout": 180
+          }
+        ]
+      }
+    ]
+  }
+}

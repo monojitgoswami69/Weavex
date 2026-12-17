@@ -1,0 +1,16 @@
+# Weavex MCP server for Codex CLI.
+#
+# Merge this table into ~/.codex/config.toml (user scope) or into
+# <repo>/.codex/config.toml (project scope; trusted projects only).
+# Equivalent CLI:  codex mcp add weavex -- weavex mcp serve
+#
+# Requires: weavex on PATH (npm install -g @monojitgoswami69/weavex),
+# Node >= 22.13, and `weavex init` run in the repository.
+# The server analyzes the working directory it is started from.
+
+[mcp_servers.weavex]
+command = "weavex"
+args = ["mcp", "serve"]
+# verify_change with runTests=true can exceed the 60s default tool timeout:
+startup_timeout_sec = 30
+tool_timeout_sec = 300

@@ -1,0 +1,12 @@
+{
+  "name": "weavex",
+  "owner": { "name": "Monojit Goswami", "url": "https://github.com/monojitgoswami69" },
+  "description": "Weavex code-graph plugins",
+  "plugins": [
+    {
+      "name": "weavex",
+      "source": "./plugins/weavex",
+      "description": "Weavex code-graph workflow: risk, trace, tests, verify, and Git Guard hooks."
+    }
+  ]
+}

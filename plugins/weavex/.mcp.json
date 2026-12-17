@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "weavex": {
+      "type": "stdio",
+      "command": "weavex",
+      "args": ["mcp", "serve"]
+    }
+  }
+}
