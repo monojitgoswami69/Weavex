@@ -901,7 +901,7 @@ const DEP_SECTIONS = [
   ['peerDependencies', 'peer'],
 ];
 
-const SOURCE_EXT_RE = /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|py)$/i;
+const SOURCE_EXT_RE = /\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|py|go|java|rs|c|h|cpp|cc|cxx|hpp|hh)$/i;
 const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 
 function normalizePyName(name) {

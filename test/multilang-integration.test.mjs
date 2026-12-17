@@ -2,6 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { analyze } from '../src/analyze.mjs';
 import { EXTRA_LANGS, extraLanguageFor } from '../src/multilang.mjs';
+import { isSourceCodeFile, SAFE_BASENAMES } from '../src/intake.mjs';
+
+test('intake eligibility gate admits the new languages and their manifests', () => {
+  for (const f of ['a.go', 'A.java', 'a.rs', 'a.c', 'a.h', 'a.cpp', 'a.cc', 'a.hpp']) {
+    assert.equal(isSourceCodeFile(f), true, `${f} must be eligible for intake`);
+  }
+  assert.ok(SAFE_BASENAMES.has('go.mod'));
+  assert.ok(SAFE_BASENAMES.has('Cargo.toml'));
+});
 
 test('registry exposes all five fundamental languages', () => {
   assert.deepEqual(Object.keys(EXTRA_LANGS).sort(), ['c', 'cpp', 'go', 'java', 'rust']);

@@ -16,7 +16,7 @@ import { applicationModel, evidenceExclusion, isTestPath, ownerOf, parseScriptCo
 
 export const CONTEXT_MODEL_VERSION = 2;
 
-const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py)$/i;
+const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py|go|java|rs|c|h|cpp|cc|cxx|hpp|hh)$/i;
 const JS_RE = /\.(?:[cm]?[jt]sx?)$/i;
 const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 const MOCK_DIR_RE = /(?:^|\/)(?:__mocks__|mocks)(?:\/|$)/i;

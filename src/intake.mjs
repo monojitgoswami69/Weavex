@@ -5,6 +5,7 @@ import path from 'node:path';
 
 export const SOURCE_EXTENSIONS = new Set([
   '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.py',
+  '.go', '.java', '.rs', '.c', '.h', '.cpp', '.cc', '.cxx', '.hpp', '.hh',
 ]);
 
 export const EXTRA_EXTENSIONS = new Set([
@@ -15,6 +16,7 @@ export const SAFE_BASENAMES = new Set([
   'package.json', 'tsconfig.json', 'jsconfig.json', 'pyproject.toml',
   'pnpm-workspace.yaml', 'requirements.txt', 'Dockerfile', 'Makefile', 'Containerfile',
   'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml',
+  'go.mod', 'Cargo.toml',
 ]);
 
 // Process, deployment and workspace definitions that describe how a repository is

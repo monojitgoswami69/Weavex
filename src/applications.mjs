@@ -19,7 +19,7 @@ export const APPLICATION_MODEL_VERSION = 2;
 
 const JS_RE = /\.(?:[cm]?[jt]sx?)$/i;
 const PY_RE = /\.py$/i;
-const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py)$/i;
+const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py|go|java|rs|c|h|cpp|cc|cxx|hpp|hh)$/i;
 const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 const TS_RE = /\.(?:ts|tsx|mts|cts)$/i;
 const MAX_EVIDENCE = 16;
