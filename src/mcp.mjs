@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { resolveAnalysisMode } from './analysis-mode.mjs';
 import { analyzeChangeReport } from './change-intelligence.mjs';
 import { impact, normalizeImpactOptions } from './impact.mjs';
+import { assessChange } from './risk.mjs';
 import { sanitizeValue } from './sanitize.mjs';
 import { NODE_TYPES, canonicalLabel } from './schema.mjs';
 import { databasePath, initStore, openStore } from './store.mjs';
@@ -184,6 +185,22 @@ export const MCP_TOOLS = [
         depth: { type: 'integer', minimum: 1, maximum: 10 },
         scope: { type: 'string', enum: ['all', 'production'] },
         tests: { type: 'boolean' },
+      },
+      required: ['symbol'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'assess_change',
+    description: 'Quantify the risk of changing a symbol (0-100 score + verdict) from deterministic graph evidence: blast size, hub centrality, cross-service spread, test-coverage gap, uncertainty, complexity. Returns explainable proof paths (per-hop provenance + confidence + file:line) and recommendations. Grounded guidance, not a formal proof.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        symbol: { type: 'string' },
+        depth: { type: 'integer', minimum: 1, maximum: 10 },
+        scope: { type: 'string', enum: ['all', 'production'] },
+        proofLimit: { type: 'integer', minimum: 1, maximum: 25 },
+        revision: { type: 'string' },
       },
       required: ['symbol'],
       additionalProperties: false,
@@ -841,6 +858,21 @@ export async function executeMcpTool(root, name, rawArgs = {}) {
         });
       } catch (impactErr) {
         return { error: String(impactErr.message).replace(/^--([a-z]+)/i, '$1') };
+      }
+    }
+
+    if (name === 'assess_change') {
+      const { graph, err } = requireGraph(args.revision || 'WORKTREE');
+      if (err) return err;
+      try {
+        const assessment = assessChange(graph, String(args.symbol), {
+          depth: args.depth ?? 4,
+          scope: args.scope ?? 'all',
+          proofLimit: args.proofLimit ?? 8,
+        });
+        return sanitizeValue(assessment);
+      } catch (e) {
+        return { error: String(e.message), ...(e.ambiguous ? { candidates: e.ambiguous } : {}) };
       }
     }
 

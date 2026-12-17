@@ -65,7 +65,7 @@ const root = resolve(
             : (mcpActions.has(positional[0]) ? positional[1] : positional[0]))
         : command === 'diff'
           ? positional[2]
-          : command === 'impact'
+          : command === 'impact' || command === 'risk'
             ? undefined
             : command === 'memory'
               ? flagValue('--dir')
@@ -178,6 +178,7 @@ ${fmt.bold('Usage:')}
 
 ${fmt.bold('Inspect & Verify')}
   ${c('weavex impact <symbol>')} [--revision SHA] [--depth N] [--edges a,b] [--tests] [--scope all|production] [--json]
+  ${c('weavex risk <symbol>')} [--revision SHA] [--depth N] [--scope all|production] [--json]  ${fmt.dim('# quantified change-risk score + verdict + proof paths')}
   ${c('weavex check [directory]')} [--staged] [--incoming] [--pre-push] [--explain] [--json] [--strict] [--base REV] [--target REV] [--analysis auto|structural|full]
   ${c('weavex guard <install|status|uninstall> [directory]')} [--strict] [--pre-push] [--json]
   ${c('weavex test [directory]')} [--staged] [--json] [--base REV] [--target REV]
@@ -619,6 +620,32 @@ try {
           const marker = result.crossService ? '  [cross-service]' : '';
           lines.push(`${node.name} (${location})  ${result.path.join(' -> ')}${marker}`);
         }
+      }
+      fmt.print(lines);
+    }
+  } else if (command === 'risk') {
+    const symbol = positional[0];
+    if (!symbol) throw new Error('usage: weavex risk <symbol> [--depth N] [--scope all|production] [--json]');
+    const revisionFlag = args.indexOf('--revision');
+    const revision = revisionFlag >= 0 ? args[revisionFlag + 1] : 'WORKTREE';
+    if (!revision) throw new Error('--revision requires a revision ID');
+    const asJson = args.includes('--json');
+    store = openStore(root);
+    const graph = store.load(revision);
+    if (!graph) throw new Error(`No graph is saved for ${revision}. Run "weavex sync" first.`);
+    const { assessChange } = await import('./risk.mjs');
+    const a = assessChange(graph, symbol, { depth: flagValue('--depth'), scope: flagValue('--scope') });
+    if (asJson) {
+      console.log(JSON.stringify(a, null, 2));
+    } else {
+      const lines = [];
+      lines.push(`${fmt.heading(`Change risk: ${a.name}`)}  score ${a.riskScore}/100  verdict ${a.verdict.toUpperCase()}${a.reviewRequired ? '  (review required)' : ''}`);
+      lines.push(`Blast ${a.blastTotal} ${fmt.sym.dot} cross-service ${a.crossService} ${fmt.sym.dot} untested ${a.untestedAffected} ${fmt.sym.dot} possible ${a.possiblePaths}`);
+      lines.push('Factors: ' + Object.entries(a.factors).map(([k, v]) => `${k}=${v.toFixed(2)}`).join('  '));
+      for (const r of a.recommendations) lines.push(`  ${fmt.sym.dot} ${r}`);
+      if (a.proofPaths.length) {
+        lines.push('Proof paths:');
+        for (const p of a.proofPaths) lines.push(`  ${p.consumer} (${p.file ?? '?'}:${p.line ?? '?'}) hops=${p.hops} ${p.confidence}${p.crossService ? ' [cross-service]' : ''}`);
       }
       fmt.print(lines);
     }
