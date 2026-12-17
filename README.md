@@ -73,6 +73,13 @@ weavex sync [directory] [--analysis auto|structural|full]
 weavex watch [directory] [--analysis auto|structural|full]
 weavex history [limit] [directory]
 weavex impact <symbol> [--revision SHA] [--depth N] [--edges a,b] [--scope production|all] [--tests] [--json]
+weavex risk <symbol> [--revision SHA] [--depth N] [--scope production|all] [--json]
+weavex why <symbol> [--depth N] [--json]
+weavex trace <route-or-symbol> [--json]
+weavex query <expression> [--limit N] [--json]
+weavex review [--base REV] [--target REV] [--staged] [--run] [--json]
+weavex tests [--staged] [--run] [--json]
+weavex owners <symbol> [--file PATH] [--json]
 weavex check [directory] [--staged] [--incoming] [--pre-push] [--explain] [--json] [--strict] [--base REV] [--target REV] [--analysis auto|structural|full]
 weavex guard <install|status|uninstall> [directory] [--strict] [--pre-push] [--json]
 weavex test [directory] [--staged] [--json] [--base REV] [--target REV]
@@ -145,12 +152,16 @@ weavex guard uninstall             # Restore preserved original hook and remove 
 - **Live Change Radar & Time Machine** (`weavex serve`): `LIVE CHANGES` highlights breaking/stale consumers, modified/added nodes, and removed symbols over live `change-report` SSE events. Developers can inspect affected consumers, trace paths (`View impact`), check suggested tests, or scrub commit history with the Time Machine bar.
 - **Interactive Guard Demo**: run `npm run demo:guard` to walk offline through baseline -> breaking `username` removal -> Live Change Radar & deterministic explanation -> rejected breaking commit -> staged consumer/test repair -> clean commit -> Time Machine history.
 - **Offline Architecture Walkthrough**: run `npm run demo` to launch a live sample storefront + Express API and toggle `loadOrders` filter changes live in the Explorer.
-- **Local Stdio MCP Server** (`weavex mcp [directory]`): runs over clean newline-delimited JSON-RPC 2.0 on stdout (diagnostics on stderr) and works even in a fresh, uninitialized repository with **zero automatic indexing or LLM calls on connect**. It exposes repository-scoped lifecycle tools (`get_weavex_status`, `initialize_weavex`, `analyze_repository`) plus 11 read-only architectural query tools (`search_symbols`, `get_node`, `get_dependencies`, `get_dependents`, `get_blast_radius`, `get_worktree_changes`, `get_breaking_changes`, `get_affected_tests`, `compare_revisions`, `get_service_map`, `trace_request`). Never edits source code or executes arbitrary shell commands.
+- **Local Stdio MCP Server** (`weavex mcp [directory]`): runs over clean newline-delimited JSON-RPC 2.0 on stdout (diagnostics on stderr) and works even in a fresh, uninitialized repository with **zero automatic indexing or LLM calls on connect**. It exposes repository-scoped lifecycle tools (`get_weavex_status`, `initialize_weavex`, `analyze_repository`) plus read-only architectural query and change-safety tools (`search_symbols`, `get_node`, `get_dependencies`, `get_dependents`, `get_blast_radius`, `assess_change`, `plan_change`, `verify_change`, `get_owners`, `get_worktree_changes`, `get_breaking_changes`, `get_affected_tests`, `compare_revisions`, `get_service_map`, `trace_request`). `assess_change` returns a quantified change-risk score + verdict + proof paths; `plan_change` returns a safe ordered edit sequence; `verify_change` runs the breaking-change gate and identifies (or, with `runTests:true`, executes) the exact affected tests, returning a `pass`/`warn`/`fail` verdict; `get_owners` reports git ownership + churn. Large responses accept `budget_chars` for token-budgeting. Never edits source code; the only execution is `verify_change` optionally running the repository's own statically-identified test commands (bounded, opt-in).
 - **Optional Geniffy memory workflow tools** (when `weavex memory setup` is configured): `get_task_context`, `get_session_briefing`, `match_skills`, `check_skills` (read), and `record_engineering_memory`, `record_session_handover`, `record_session`, `record_skill_outcome`, `correct_memory` (write). Without a key/config they degrade gracefully and every local graph tool keeps working. See [Shared Engineering Memory](#shared-engineering-memory-geniffy--studio1-buildathon-ps-05).
 
 ## Coding Agent Integrations & Skills
 
 Weavex can safely configure MCP connections (tools) and reusable `SKILL.md` workflow instructions separately without touching unrelated user settings. Every existing file modification creates a timestamped `.bak.*` backup, writes atomically via a temporary file, preserves JSONC comments and TOML sections, refuses malformed configs, and requires interactive confirmation (or explicit `--yes` non-interactively).
+
+### Claude Code plugin (commands, verifier agent, Git Guard hooks)
+
+A complete, validated Claude Code plugin ships in [`plugins/weavex/`](plugins/weavex/README.md): five slash commands (`/weavex:weavex-risk|review|tests|trace|why`), a **read-only `weavex-verifier` subagent** to delegate to before claiming a task done or committing, a `weavex` skill, an auto-wired MCP server, and two hooks — a post-edit reminder and a pre-commit **Git Guard** that blocks commits containing breaking changes (`weavex check --strict`, exit 2). Install locally with `claude --plugin-dir plugins/weavex`, or via the marketplace manifest (`.claude-plugin/marketplace.json`): `/plugin marketplace add monojitgoswami69/Weavex` then `/plugin install weavex@weavex`. Codex (`AGENTS.md` + `config.toml`) and Cursor (`mcp.json` + always-on `.mdc` rule) snippets are bundled in the same directory. The plugin is best-effort at the agent layer; for a hard git-level gate use `weavex guard install --strict`.
 
 ### Supported Clients & Verified Configuration Paths
 
