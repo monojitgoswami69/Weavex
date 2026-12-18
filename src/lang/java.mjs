@@ -71,6 +71,14 @@ export default {
     const imports = [];
     const calls = [];
     const heritage = [];
+    // Overloaded methods share scope+name; disambiguate ids so every overload
+    // survives as its own node (first occurrence keeps the bare id).
+    const identities = new Map();
+    const uniqueId = (key) => {
+      const count = identities.get(key) ?? 0;
+      identities.set(key, count + 1);
+      return count ? `${key}#${count + 1}` : key;
+    };
     const visit = (node, parentId, scope, className) => {
       let currentId = parentId;
       let nextScope = scope;
@@ -105,9 +113,11 @@ export default {
       } else if (METHOD_LIKE.has(node.type)) {
         const name = text(field(node, 'name'));
         if (name) {
-          const id = `function:${file}:${[...scope, name].join('.')}`;
+          const id = uniqueId(`function:${file}:${[...scope, name].join('.')}`);
           const def = { id, name, type: 'function', file, line: line(node), endLine: endLine(node), _parent: parentId };
           if (className) def.className = className;
+          const params = field(node, 'parameters');
+          def.arity = params ? params.namedChildren.filter(c => c.type === 'formal_parameter' || c.type === 'spread_parameter').length : 0;
           definitions.push(def);
           currentId = id; nextScope = [...scope, name];
         }
@@ -117,6 +127,9 @@ export default {
           const call = { callee: text(name), line: line(node), source: currentId };
           const obj = field(node, 'object');
           if (obj) call.receiver = text(obj);
+          const args = field(node, 'arguments');
+          const argc = args ? args.namedChildren.length : 0;
+          if (argc > 0) call.argc = argc;
           calls.push(call);
         }
       } else if (node.type === 'class_body' && !CLASS_LIKE.has(node.parent?.type)) {

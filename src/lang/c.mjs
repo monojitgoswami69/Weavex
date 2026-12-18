@@ -93,6 +93,12 @@ export default {
     // Then the repo root (common -I. style includes).
     const rooted = path.posix.normalize(specifier);
     if (Object.hasOwn(files, rooted)) return rooted;
+    // Then a top-level include/ directory (common -Iinclude style includes).
+    // Never let a parent-escaping specifier climb out of the include root.
+    if (!specifier.startsWith('..') && !specifier.startsWith('/')) {
+      const included = path.posix.normalize(path.posix.join('include', specifier));
+      if (Object.hasOwn(files, included)) return included;
+    }
     return null;
   },
 };

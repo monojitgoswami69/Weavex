@@ -126,6 +126,14 @@ export default {
     const imports = [];
     const calls = [];
     const heritage = [];
+    // Two impl blocks for the same type can declare the same method name; keep
+    // every definition as its own node (first occurrence keeps the bare id).
+    const identities = new Map();
+    const uniqueId = (key) => {
+      const count = identities.get(key) ?? 0;
+      identities.set(key, count + 1);
+      return count ? `${key}#${count + 1}` : key;
+    };
     // implType is threaded only into the immediate methods of an impl block;
     // it is cleared when descending into a function body so nested free
     // functions are not mistaken for methods.
@@ -162,7 +170,7 @@ export default {
         const name = text(field(node, 'name'));
         if (name) {
           const qualified = implType ? `${implType}.${name}` : [...scope, name].join('.');
-          const id = `function:${file}:${qualified}`;
+          const id = uniqueId(`function:${file}:${qualified}`);
           const record = { id, name, type: 'function', file, line: line(node), endLine: endLine(node), _parent: parentId };
           if (implType) record.className = implType;
           definitions.push(record);
@@ -173,7 +181,12 @@ export default {
         const fn = field(node, 'function');
         if (fn) {
           if (fn.type === 'identifier') calls.push({ callee: text(fn), line: line(node), source: currentId });
-          else if (fn.type === 'scoped_identifier') calls.push({ callee: text(field(fn, 'name')), line: line(node), source: currentId });
+          else if (fn.type === 'scoped_identifier') {
+            const call = { callee: text(field(fn, 'name')), line: line(node), source: currentId };
+            const pathNode = field(fn, 'path');
+            if (pathNode) call.qualifier = text(pathNode);
+            calls.push(call);
+          }
           else if (fn.type === 'field_expression') calls.push({ callee: text(field(fn, 'field')), receiver: text(field(fn, 'value')), line: line(node), source: currentId });
         }
       }

@@ -118,9 +118,11 @@ export default {
         nextScope = [...scope, ...namespaceSegments(node)];
       } else if (node.type === 'class_specifier' || node.type === 'struct_specifier') {
         const name = text(field(node, 'name'));
-        if (name) {
+        // Only definitions carry a body; usage sites (`using Stat = struct stat;`)
+        // and forward declarations must not emit fake class nodes.
+        if (name && field(node, 'body')) {
           const id = uniqueId(`class:${file}:${[...scope, name].join('.')}`);
-          definitions.push({ id, name, type: 'class', file, line: line(node), endLine: endLine(node), _parent: parentId });
+          definitions.push({ id, name, type: 'class', file, line: line(node), endLine: endLine(node), _parent: parentId, scope: [...scope].join('.') });
           const clause = node.namedChildren.find(c => c.type === 'base_class_clause');
           if (clause) {
             for (const child of clause.namedChildren) {
@@ -142,15 +144,27 @@ export default {
           // In-class methods take className from scope; out-of-class qualified
           // definitions (Svc::run) take it from the segment before the name.
           const cls = className ?? (segments.length > 1 ? segments.at(-2) : undefined);
-          const record = { id, name, type: 'function', file, line: line(node), endLine: endLine(node), _parent: parentId };
+          const record = { id, name, type: 'function', file, line: line(node), endLine: endLine(node), _parent: parentId, scope: [...scope, ...segments].slice(0, -1).join('.') };
           if (cls) record.className = cls;
           definitions.push(record);
           currentId = id;
           nextScope = [...scope, ...segments];
         }
       } else if (node.type === 'call_expression') {
-        const callee = calleeName(field(node, 'function'));
-        if (callee) calls.push({ callee, line: line(node), source: currentId });
+        const fn = field(node, 'function');
+        const callee = calleeName(fn);
+        if (callee) {
+          const call = { callee, line: line(node), source: currentId };
+          if (fn.type === 'field_expression') {
+            const value = field(fn, 'value');
+            if (value) call.receiver = text(value);
+          } else if (fn.type === 'qualified_identifier' || fn.type === 'template_function') {
+            const scopeNode = field(fn, 'scope');
+            const qualifier = scopeNode ? text(scopeNode) : '';
+            if (qualifier) call.qualifier = qualifier;
+          }
+          calls.push(call);
+        }
       }
       for (const child of node.namedChildren) visit(child, currentId, nextScope, nextClass);
     };
@@ -167,6 +181,11 @@ export default {
     if (inRepo(local) && Object.hasOwn(files, local)) return local;
     const root = path.posix.normalize(spec);
     if (inRepo(root) && Object.hasOwn(files, root)) return root;
+    // Then a top-level include/ directory (fmt's public headers live there).
+    if (!spec.startsWith('..') && !spec.startsWith('/')) {
+      const included = path.posix.normalize(path.posix.join('include', spec));
+      if (inRepo(included) && Object.hasOwn(files, included)) return included;
+    }
     return null;
   },
 };

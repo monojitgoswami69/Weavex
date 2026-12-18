@@ -82,7 +82,7 @@ export async function analyze(files, previous, onStructure, options = {}) {
   // 1. Tree-sitter WASM structural parsing & fact extraction
   const graph = await structural(sources, previous);
   graph.phase = 'structural';
-  graph.unresolved = [];
+  graph.unresolved = [...(graph.unresolved ?? [])];
 
   // Record content hashes for non-source manifests/configs/docs so incremental sync stays accurate.
   for (const [file, content] of Object.entries(allFiles)) {
@@ -98,6 +98,7 @@ export async function analyze(files, previous, onStructure, options = {}) {
   const py = Object.create(null);
   for (const [file, text] of Object.entries(sources)) {
     if (extraLanguageFor(file)) continue; // handled by the structural multi-language engines
+    if (/(^|\/)(go\.mod|Cargo\.toml)$/.test(file)) continue; // extra-language manifests are not JS/Py source
     if (/\.py$/i.test(file)) py[file] = text;
     else js[file] = text;
   }
@@ -318,5 +319,5 @@ export async function analyze(files, previous, onStructure, options = {}) {
   return graph;
 }
 
-analyze.pipelineVersion = 14;
+analyze.pipelineVersion = 15;
 analyze.supportsAnalysisCapability = true;

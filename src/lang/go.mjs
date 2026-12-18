@@ -39,7 +39,15 @@ export default {
       let nextScope = scope;
       if (node.type === 'import_spec') {
         const p = field(node, 'path');
-        if (p) imports.push({ specifier: unquote(text(p)) });
+        if (p) {
+          const imp = { specifier: unquote(text(p)) };
+          // Capture the local alias (import f "fmt", import . "x", import _ "y")
+          // so the edge layer can map a receiver qualifier to its package and
+          // tell stdlib/external packages from intra-module ones.
+          const name = field(node, 'name');
+          if (name) imp.alias = text(name);
+          imports.push(imp);
+        }
       } else if (node.type === 'function_declaration') {
         const name = text(field(node, 'name'));
         if (name) {
