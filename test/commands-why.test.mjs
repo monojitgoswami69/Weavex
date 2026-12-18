@@ -138,6 +138,40 @@ test('why handles not-found gracefully with suggestions', async () => {
   });
 });
 
+test('why renders ambiguous candidates as readable identities, not [object Object]', async () => {
+  const { ctx } = makeCtx({
+    positional: ['query'],
+    overrides: {
+      get_node: {
+        error: 'Ambiguous symbol "query"; use an exact node ID.',
+        candidates: [
+          { name: 'query', id: 'function:src/lib/server/db.ts:query' },
+          { name: 'query', id: 'function:optimized-worker/worker/db.py:query' },
+        ],
+      },
+    },
+  });
+  await assert.rejects(() => run(ctx), (err) => {
+    assert.match(err.message, /Ambiguous symbol/);
+    assert.match(err.message, /function:src\/lib\/server\/db\.ts:query/);
+    assert.match(err.message, /function:optimized-worker\/worker\/db\.py:query/);
+    assert.doesNotMatch(err.message, /\[object Object\]/);
+    return true;
+  });
+});
+
+test('why passes through string candidates unchanged', async () => {
+  const { ctx } = makeCtx({
+    positional: ['query'],
+    overrides: { get_node: { error: 'Ambiguous symbol "query"', candidates: ['function:src/a.ts:query', 'function:src/b.ts:query'] } },
+  });
+  await assert.rejects(() => run(ctx), (err) => {
+    assert.match(err.message, /function:src\/a\.ts:query/);
+    assert.doesNotMatch(err.message, /\[object Object\]/);
+    return true;
+  });
+});
+
 test('why rejects invalid --depth', async () => {
   const { ctx } = makeCtx({ flags: { '--depth': '99' } });
   await assert.rejects(() => run(ctx), /--depth/);

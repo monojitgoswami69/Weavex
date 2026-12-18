@@ -44,7 +44,7 @@ export async function run(ctx) {
       msg += '\nDid you mean:\n' + nodeRes.suggestions.map((s) => `  ${fmt.sym.dot} ${s.name ?? s.id} (${s.id})`).join('\n');
     }
     if (Array.isArray(nodeRes.candidates) && nodeRes.candidates.length) {
-      msg += '\nCandidates:\n' + nodeRes.candidates.map((c) => `  ${fmt.sym.dot} ${c}`).join('\n');
+      msg += '\nCandidates:\n' + nodeRes.candidates.map((c) => `  ${fmt.sym.dot} ${typeof c === 'string' ? c : `${c.name ?? c.id} (${c.id})`}`).join('\n');
     }
     if (nodeRes.hint) msg += `\n${nodeRes.hint}`;
     throw new Error(msg);
