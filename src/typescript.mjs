@@ -2,6 +2,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { makeEvidence, mergeEdge } from './schema.mjs';
 import { computeContexts, contextsOf, entryReach, runtimeCompatible } from './contexts.mjs';
+import { applicationModel } from './applications.mjs';
 
 // Keep compiler objects out of serialized graph snapshots.
 const programs = new WeakMap();
@@ -62,6 +63,81 @@ const MAX_OVERRIDE_CANDIDATES = 50;
 const GLOBAL_OBJECTS = new Set(['globalThis', 'window', 'global', 'self', 'top', 'frames', 'parent']);
 const MODULE_OBJECTS = new Set(['module', 'exports']);
 const GLOBAL_CALLEE_RE = /^(?:globalThis|window|global|self)[.](\w+)$/;
+
+// Names the runtime provides itself: a call rooted at one of these is a builtin,
+// not an actionable project-internal miss. Kept lexical so classification is
+// deterministic and does not depend on lib.d.ts being served.
+const BUILTIN_GLOBALS = new Set(('console JSON Object Array Math Promise Number String Boolean Symbol Reflect Proxy Date RegExp Map Set WeakMap WeakSet ' +
+  'Error TypeError RangeError SyntaxError EvalError ReferenceError URIError AggregateError Intl URL URLSearchParams TextEncoder TextDecoder Buffer process ' +
+  'globalThis window document navigator location history localStorage sessionStorage fetch setTimeout setInterval clearTimeout clearInterval setImmediate ' +
+  'queueMicrotask structuredClone parseInt parseFloat isNaN isFinite encodeURI encodeURIComponent decodeURI decodeURIComponent escape unescape atob btoa ' +
+  'requestAnimationFrame cancelAnimationFrame performance crypto alert confirm prompt Function ArrayBuffer SharedArrayBuffer DataView BigInt WeakRef ' +
+  'FinalizationRegistry Atomics WebAssembly Event CustomEvent EventTarget AbortController AbortSignal Headers Request Response FormData Blob File FileReader ' +
+  'WebSocket MutationObserver IntersectionObserver ResizeObserver DOMParser XMLSerializer Node Element HTMLElement getComputedStyle matchMedia ' +
+  'module exports require __dirname __filename global self top frames parent ' +
+  'Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array').split(/\s+/));
+// Test-runner globals (vitest/jest/mocha globals mode). They are external test
+// framework surface, not actionable project work, even when not imported.
+const TEST_GLOBALS = new Set(('it describe test expect beforeEach afterEach beforeAll afterAll before after vi jest chai sinon spy stub mock fn ' +
+  'suite setup teardown bench xit xdescribe fit fdescribe context specify rerender screen fireEvent waitFor act cleanup ' +
+  'assert should request supertest agent').split(/\s+/));
+const NODE_BUILTINS = new Set(('fs path os crypto http https http2 url util child_process events stream buffer assert zlib net tls dns dgram querystring ' +
+  'readline repl worker_threads perf_hooks async_hooks v8 vm module process string_decoder timers tty cluster domain punycode constants trace_hooks ' +
+  'inspector wasi diagnostics_channel sea sqlite test mock').split(/\s+/));
+const packageNameOf = (specifier) => {
+  const parts = String(specifier).split('/');
+  return specifier.startsWith('@') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+};
+
+// A clean, single-line identifier/member name for a callee expression. Raw
+// `getText` leaks multi-line function bodies (`users.map(function(user){\n…}).join`);
+// this collapses sub-expressions to compact tokens so the unresolved list stays a
+// usable diagnostic. Never returns raw multi-line source.
+const calleeText = (expr) => {
+  const name = (n) => {
+    if (!n) return '?';
+    if (ts.isIdentifier(n)) return n.text;
+    if (ts.isPropertyAccessExpression(n)) return `${name(n.expression)}.${n.name.text}`;
+    if (ts.isElementAccessExpression(n)) {
+      const key = n.argumentExpression;
+      const literal = key && (ts.isStringLiteral(key) || ts.isNumericLiteral(key)) ? key.text : '?';
+      return `${name(n.expression)}[${literal}]`;
+    }
+    if (ts.isCallExpression(n)) return `${name(n.expression)}(...)`;
+    if (ts.isNewExpression(n)) return `new ${name(n.expression)}(...)`;
+    if (ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n) || ts.isAsExpression(n) || ts.isAwaitExpression(n)) return name(n.expression);
+    if (n.kind === ts.SyntaxKind.TypeAssertionExpression) return name(n.expression);
+    if (ts.isTaggedTemplateExpression(n)) return name(n.tag);
+    if (n.kind === ts.SyntaxKind.ThisKeyword) return 'this';
+    if (n.kind === ts.SyntaxKind.SuperKeyword) return 'super';
+    if (ts.isFunctionExpression(n) || ts.isArrowFunction(n)) return '(fn)';
+    if (ts.isClassExpression(n)) return '(class)';
+    if (ts.isTemplateExpression(n) || ts.isNoSubstitutionTemplateLiteral(n)) return '(template)';
+    return '(expr)';
+  };
+  const out = name(expr).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return out.length > 200 ? `${out.slice(0, 200)}…` : out;
+};
+
+// True when a call is an inner link of a member/call chain (`a.b().c()`): its
+// value feeds the callee of an enclosing call. Only the outermost call of a chain
+// is listed as unresolved so member-chain inflation (1.29×/1.35×) collapses.
+// Argument calls (`foo(bar())`) are independent sites and are kept.
+const isInnerCall = (node) => {
+  let child = node;
+  let parent = node.parent;
+  while (parent) {
+    if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) ||
+        ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)) {
+      child = parent;
+      parent = parent.parent;
+      continue;
+    }
+    if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return parent.expression === child;
+    return false;
+  }
+  return false;
+};
 
 const clean = (value) => String(value).replace(/\\/g, '/').replace(/^\.\//, '');
 const isFunctionLike = (node) => ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) ||
@@ -496,10 +572,107 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     addOverride({ id: target?.id ?? null, file, line: lineOf(object, sf), name, form: surface.form, symbol: null });
   }
 
+  // Execution-context gate for assigned-function targets. A hook-slot assignment
+  // (`options.vnode = …`) made by a downstream application (a demo, a consumer)
+  // must not stand in for the library's own production callers: the slot is null
+  // in production core. Only same-file mutations and same-application,
+  // runtime-compatible customizations resolve a call; cross-application hook
+  // assignments stay dynamic instead of becoming a single wrong RESOLVED target.
+  const appModel = applicationModel(input, graph);
+  const selfPackageNames = new Set((appModel.applications ?? []).map((app) => app.name).filter((name) => typeof name === 'string' && name));
+  const reach = entryReach(input, graph, categories);
+  const contextAllows = (assignFile, callerFile) => {
+    if (!assignFile || assignFile === callerFile) return true;
+    if (reach.unitOf(assignFile) !== reach.unitOf(callerFile)) return false;
+    return runtimeCompatible(categories[assignFile]?.runtime, categories[callerFile]?.runtime);
+  };
+
+  // Classify an unresolved call site so the list is a usable diagnostic: only
+  // `internal-miss` is actionable project work; builtin/external-import/
+  // self-package/dynamic are legitimate non-project noise.
+  const importSpecByFile = new Map();
+  const importSpecs = (file) => {
+    if (importSpecByFile.has(file)) return importSpecByFile.get(file);
+    const map = new Map();
+    for (const imp of graph._fileFacts?.[file]?.js?.imports ?? []) {
+      if (!imp.isTypeOnly && imp.local) map.set(imp.local, imp.source);
+    }
+    importSpecByFile.set(file, map);
+    return map;
+  };
+  // Project file an imported binding ultimately points at (resolves tsconfig path
+  // aliases too), or null. Lets `@/lib/...` count as project, not external.
+  const importTargetFile = (rootId) => {
+    if (!rootId || !ts.isIdentifier(rootId)) return null;
+    const symbol = checker.getSymbolAtLocation(rootId);
+    if (!symbol) return null;
+    const resolved = (symbol.flags & ts.SymbolFlags.Alias) ? checker.getAliasedSymbol(symbol) : symbol;
+    const decl = resolved.valueDeclaration ?? resolved.declarations?.[0];
+    if (!decl?.getSourceFile) return null;
+    return clean(path.relative(cwd, decl.getSourceFile().fileName));
+  };
+  const isProjectFunctionDecl = (symbol) => {
+    if (!symbol) return false;
+    const resolved = (symbol.flags & ts.SymbolFlags.Alias) ? checker.getAliasedSymbol(symbol) : symbol;
+    const decl = resolved.valueDeclaration;
+    if (!decl?.getSourceFile) return false;
+    if (!Object.hasOwn(input, clean(path.relative(cwd, decl.getSourceFile().fileName)))) return false;
+    if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) return true;
+    return ts.isVariableDeclaration(decl) && !!decl.initializer &&
+      (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer));
+  };
+  const classifyUnresolved = (node, file, callee) => {
+    if (callee === 'require' || callee === 'import' || callee === 'require(...)' || callee === 'import(...)') return 'builtin';
+    const root = /^(?:new\s+)?([A-Za-z_$][\w$]*)/.exec(callee)?.[1] ?? null;
+    if (root === 'this' || root === 'super') return 'dynamic';
+    if (root && BUILTIN_GLOBALS.has(root)) return 'builtin';
+    const isMember = callee.includes('.') || callee.includes('[');
+    let rootId = node.expression ?? node.tagName;
+    while (rootId && (ts.isPropertyAccessExpression(rootId) || ts.isElementAccessExpression(rootId) ||
+      ts.isParenthesizedExpression(rootId) || ts.isNonNullExpression(rootId))) rootId = rootId.expression;
+    const specs = importSpecs(file);
+    if (root && specs.has(root)) {
+      const spec = specs.get(root);
+      if (selfPackageNames.has(packageNameOf(spec))) return 'self-package';
+      if (spec.startsWith('node:') || NODE_BUILTINS.has(packageNameOf(spec))) return 'builtin';
+      if (spec.startsWith('.') || spec.startsWith('/')) return 'internal-miss';
+      // Bare specifier: a tsconfig alias into the project is internal, not external.
+      const target = importTargetFile(rootId);
+      if (target && Object.hasOwn(input, target)) return 'internal-miss';
+      if (target && isCompilerLib(target)) return 'builtin';
+      return 'external-import';
+    }
+    const decl = (ts.isCallExpression(node) || ts.isNewExpression(node)) ? checker.getResolvedSignature(node)?.declaration : null;
+    if (decl?.getSourceFile && isCompilerLib(decl.getSourceFile().fileName)) return 'builtin';
+    if (rootId && ts.isIdentifier(rootId)) {
+      const symbol = checker.getSymbolAtLocation(rootId);
+      if (symbol && (symbol.flags & ts.SymbolFlags.Alias)) {
+        const target = importTargetFile(rootId);
+        if (target && Object.hasOwn(input, target)) return 'internal-miss';
+        if (target && isCompilerLib(target)) return 'builtin';
+        let spec = null;
+        for (let p = symbol.declarations?.[0]; p && !ts.isSourceFile(p); p = p.parent) {
+          if (ts.isImportDeclaration(p) && ts.isStringLiteral(p.moduleSpecifier)) { spec = p.moduleSpecifier.text; break; }
+        }
+        if (spec) {
+          if (selfPackageNames.has(packageNameOf(spec))) return 'self-package';
+          if (spec.startsWith('.') || spec.startsWith('/')) return 'internal-miss';
+          if (spec.startsWith('node:') || NODE_BUILTINS.has(packageNameOf(spec))) return 'builtin';
+        }
+        return 'external-import';
+      }
+      // A bare project function that failed to map is a genuine internal miss;
+      // parameters, state setters and hook returns are opaque indirection.
+      if (!isMember && isProjectFunctionDecl(symbol)) return 'internal-miss';
+    }
+    if (root && TEST_GLOBALS.has(root)) return 'external-import';
+    return 'dynamic';
+  };
+
   // Set when the callee of the call expression being resolved is a function that a
   // file outside production replaces.
   let overrideHit = null;
-  const resolveTarget = (node) => {
+  const resolveTarget = (node, callerFile) => {
     let decl = null;
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       decl = checker.getResolvedSignature(node)?.declaration ?? null;
@@ -527,7 +700,7 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const symbol = ts.isCallExpression(node) ? checker.getSymbolAtLocation(node.expression) : null;
       const targets = symbol && assignedFunctionTargets.get(symbol);
-      const real = targets && [...targets].filter((target) => !excludedOverrides.has(target.id));
+      const real = targets && [...targets].filter((target) => !excludedOverrides.has(target.id) && contextAllows(target.file, callerFile));
       const replacements = symbol && overrideTargets.get(symbol);
       overrideHit = replacements?.size ? [...replacements] : null;
       if (real?.length === 1) return real[0];
@@ -559,12 +732,47 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
       // Overload signatures and inherited declarations can point at a signature
       // without a graph node; use its owning class declaration when available.
       if (decl.parent && ts.isClassLike(decl.parent)) return nodeForDeclaration(decl.parent);
+      // Binding-level fallback: a call whose signature resolves only into a
+      // compiler lib (`export const assign = Object.assign` then `assign()`)
+      // still invokes the project binding it was assigned to. Link that binding
+      // rather than dropping the site as unresolved.
+      if (ts.isCallExpression(node) && decl.getSourceFile && isCompilerLib(decl.getSourceFile().fileName)) {
+        let bindingSymbol = checker.getSymbolAtLocation(node.expression);
+        if (bindingSymbol && (bindingSymbol.flags & ts.SymbolFlags.Alias)) bindingSymbol = checker.getAliasedSymbol(bindingSymbol);
+        const valueDecl = bindingSymbol?.valueDeclaration;
+        let bindingTarget = nodeForDeclaration(valueDecl);
+        if (!bindingTarget && valueDecl && ts.isVariableDeclaration(valueDecl) && ts.isIdentifier(valueDecl.name)) {
+          // The exported-constant node is emitted by a later detector; create the
+          // binding node now so the alias call links (the detector merges it by id).
+          const bsf = valueDecl.getSourceFile();
+          const bfile = clean(path.relative(cwd, bsf.fileName));
+          if (Object.hasOwn(input, bfile)) {
+            const bline = bsf.getLineAndCharacterOfPosition(valueDecl.getStart(bsf)).line + 1;
+            const id = `const:${bfile}:${valueDecl.name.text}`;
+            bindingTarget = graph.nodes.find((n) => n.id === id) ?? null;
+            if (!bindingTarget) {
+              bindingTarget = { id, name: valueDecl.name.text, type: 'exported_constant', file: bfile, line: bline };
+              graph.nodes.push(bindingTarget);
+              const key = `${bfile}\0${bline}\0${valueDecl.name.text}`;
+              graphDecls.set(key, [...(graphDecls.get(key) ?? []), bindingTarget]);
+            }
+          }
+        }
+        if (bindingTarget) return bindingTarget;
+      }
     }
     return null;
   };
 
   const resolvedEdges = [];
   const unresolved = [];
+  // Sites the structural pass already linked (e.g. same-file `this.*` prototype
+  // dispatch). The compiler cannot type them, but they are not unresolved graph
+  // gaps, so do not also list them as actionable unresolved diagnostics.
+  const structuralCallSites = new Set();
+  for (const edge of graph.edges) {
+    if (edge.label === 'calls' && edge.file && edge.line != null) structuralCallSites.add(`${edge.source}\0${edge.file}\0${edge.line}`);
+  }
   for (const [file, text] of Object.entries(input)) {
     const sf = program.getSourceFile(absolute(file));
     if (!sf) continue;
@@ -578,18 +786,25 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
         ts.isIdentifier(node.tagName) && /^[a-z]/.test(node.tagName.text);
       if (isCall && !isIntrinsicJsx) {
         overrideHit = null;
-        const target = resolveTarget(node);
+        const target = resolveTarget(node, file);
         const source = callerStack.at(-1)?.id ?? `file:${file}`;
-        const describe = () => ({ source, file, line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1, callee: (node.expression ?? node.tagName).getText(sf) });
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        const callee = calleeText(node.expression ?? node.tagName);
+        const describe = () => ({ source, file, line, callee, category: classifyUnresolved(node, file, callee) });
         // A call site that a replacement outside production would have resolved to
         // is listed against that replacement so that nothing is dropped silently.
         const sites = (overrideHit ?? []).filter((override) => override.id !== source)
           .map((override) => ({ ...describe(), kind: OVERRIDE_KIND, override: override.id }));
-        if (target && source !== target.id) {
-          resolvedEdges.push({ source, target: target.id, label: 'calls', provenance: 'RESOLVED' });
+        if (target) {
+          // Keep genuine self-recursion (consistent with the Python pass) and carry
+          // the call-site file/line so RESOLVED edges are traceable like pyright's.
+          resolvedEdges.push({ source, target: target.id, label: 'calls', provenance: 'RESOLVED', file, line });
           unresolved.push(...sites);
-        } else if (!target) unresolved.push(...(sites.length ? sites : [describe()]));
-        else unresolved.push(...sites);
+        } else if (sites.length) {
+          unresolved.push(...sites);
+        } else if (!isInnerCall(node) && !structuralCallSites.has(`${source}\0${file}\0${line}`)) {
+          unresolved.push(describe());
+        }
       }
       ts.forEachChild(node, walk);
       if (declaration) callerStack.pop();
@@ -621,10 +836,19 @@ export function resolveTypeScript(files, graph, previous, configs = {}) {
   graph.edges = [...edgeMap.values()];
   // Preserve non-JS unresolved records (e.g. Python import scope/ambiguity) while updating JS entries.
   const nonJsUnresolved = (graph.unresolved ?? []).filter((entry) => !entry.file || !Object.hasOwn(input, clean(entry.file)));
+  // Collapse exact duplicate sites (same caller/file/line/callee) left after chain dedup.
+  const seenUnresolved = new Set();
+  const dedupedUnresolved = [];
+  for (const entry of unresolved) {
+    const key = `${entry.source ?? ''}\0${entry.file ?? ''}\0${entry.line ?? ''}\0${entry.callee ?? ''}\0${entry.kind ?? ''}\0${entry.override ?? ''}`;
+    if (seenUnresolved.has(key)) continue;
+    seenUnresolved.add(key);
+    dedupedUnresolved.push(entry);
+  }
   // The replacement records lead the list so that clients showing the first entries see them.
   graph.unresolved = [...overrideRecords.values()].map((record) => ({
-    kind: OVERRIDE_KIND, source: record.id, file: record.file, line: record.line, callee: record.name, form: record.form,
-  })).concat(unresolved, nonJsUnresolved);
+    kind: OVERRIDE_KIND, category: OVERRIDE_KIND, source: record.id, file: record.file, line: record.line, callee: record.name, form: record.form,
+  })).concat(dedupedUnresolved, nonJsUnresolved);
   linkTestOverrides(graph, input);
   return graph;
 }

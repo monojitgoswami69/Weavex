@@ -63,6 +63,38 @@ function unquote(node) {
   return null;
 }
 
+// Dotted text of a member-access object made only of identifiers (`res`,
+// `Foo.prototype`, `module.exports`); null for anything opaque (calls, etc.).
+function memberObjectText(node) {
+  if (!node) return null;
+  if (node.type === 'identifier') return node.text;
+  if (node.type === 'this') return 'this';
+  if (node.type === 'member_expression') {
+    const object = memberObjectText(unwrapExpr(node.childForFieldName('object')));
+    const property = node.childForFieldName('property')?.text;
+    return object && property ? `${object}.${property}` : null;
+  }
+  return null;
+}
+
+// The object a member-assigned function's `this` denotes at call time:
+// `res.send = function () { this.json(); }` dispatches on `res`. Prototype chains
+// keep their full text (`Foo.prototype`). Arrows inherit `this` lexically instead.
+function assignedThisObject(node) {
+  if (node.type === 'arrow_function') return null;
+  let parent = node.parent;
+  while (parent && WRAPPERS.has(parent.type)) parent = parent.parent;
+  if (parent?.type !== 'assignment_expression') return null;
+  const right = unwrapExpr(parent.childForFieldName('right'));
+  // Tree-sitter Node wrappers are not reference-stable; compare by source position.
+  if (!right || right.startIndex !== node.startIndex || right.endIndex !== node.endIndex) return null;
+  const left = unwrapExpr(parent.childForFieldName('left'));
+  if (left?.type !== 'member_expression') return null;
+  const object = memberObjectText(unwrapExpr(left.childForFieldName('object')));
+  const member = left.childForFieldName('property')?.text;
+  return object && member ? { name: object, line: parent.startPosition.row + 1 } : null;
+}
+
 function enclosingDeclarationInfo(node) {
   let name = node.childForFieldName('name')?.text ?? null;
   let line = node.startPosition.row + 1;
@@ -139,6 +171,7 @@ export function extractJsStructural(file, source, rootNode, _language) {
   const classes = [];
   const callSites = [];
   const jsxCalls = [];
+  const objectMembers = []; // member-function assignments: { object, member, line }
   const topLevelDecls = Object.create(null); // localName -> { kind, line }
   let cjsSurface = false; // file assigns module.exports / exports.* (a CJS export surface)
 
@@ -396,10 +429,11 @@ export function extractJsStructural(file, source, rootNode, _language) {
   }
 
   // Build lexical scope tree + call sites with write tracking
-  const makeScope = (parent, execution, thisClass = null) => ({
+  const makeScope = (parent, execution, thisClass = null, thisObject = null) => ({
     parent,
     execution: execution ?? null,
     thisClass: thisClass ?? parent?.thisClass ?? null,
+    thisObject,
     bindings: new Map(), // name -> { kind, ... , initializedAt, writes: [] }
   });
   const rootScope = makeScope(null, null, null);
@@ -502,7 +536,10 @@ export function extractJsStructural(file, source, rootNode, _language) {
       const thisClass = node.type === 'arrow_function'
         ? scope.thisClass
         : (node.type === 'method_definition' ? scope.thisClass : null);
-      const fnScope = makeScope(scope, null, thisClass);
+      const thisObject = node.type === 'arrow_function'
+        ? scope.thisObject
+        : (node.type === 'method_definition' ? null : assignedThisObject(node));
+      const fnScope = makeScope(scope, null, thisClass, thisObject);
       fnScope.execution = fnScope;
       if (info && (node.type === 'function_expression' || node.type === 'generator_function') && node.childForFieldName('name')) {
         fnScope.bindings.set(node.childForFieldName('name').text, {
@@ -525,7 +562,7 @@ export function extractJsStructural(file, source, rootNode, _language) {
     }
 
     if (BLOCK_SCOPES.has(node.type)) {
-      const blkScope = makeScope(scope, scope.execution, scope.thisClass);
+      const blkScope = makeScope(scope, scope.execution, scope.thisClass, scope.thisObject);
       if (node.type === 'catch_clause') {
         const param = node.childForFieldName('parameter');
         for (const pName of collectPatternIdentifiers(param)) blkScope.bindings.set(pName, null);
@@ -625,6 +662,16 @@ export function extractJsStructural(file, source, rootNode, _language) {
       else if (left?.type === 'member_expression' && unwrapExpr(left.childForFieldName('object'))?.type === 'identifier') {
         recordWrite(scope, unwrapExpr(left.childForFieldName('object')).text, node.endIndex, left.childForFieldName('property')?.text ?? null);
       }
+      // Record the member-function assignment surface so a same-file `this.member`
+      // call inside it can dispatch back to the object's own members (prototype style).
+      if (node.type === 'assignment_expression' && left?.type === 'member_expression') {
+        const right = unwrapExpr(node.childForFieldName('right'));
+        if (right && FUNCTION_TYPES.has(right.type)) {
+          const object = memberObjectText(unwrapExpr(left.childForFieldName('object')));
+          const member = left.childForFieldName('property')?.text;
+          if (object && member) objectMembers.push({ object, member, line: node.startPosition.row + 1 });
+        }
+      }
     } else if (node.type === 'update_expression') {
       const arg = unwrapExpr(node.childForFieldName('argument'));
       if (arg?.type === 'identifier') recordWrite(scope, arg.text, node.endIndex);
@@ -692,6 +739,16 @@ export function extractJsStructural(file, source, rootNode, _language) {
             callLine,
             kind: 'thisMethod',
             className: scope.thisClass.name,
+            memberName: prop,
+          });
+        } else if (obj?.type === 'this' && prop && scope.thisObject) {
+          callSites.push({
+            callerName: caller.name,
+            callerLine: caller.line,
+            callerClassName: caller.className,
+            callLine,
+            kind: 'thisObjectMethod',
+            objectName: scope.thisObject.name,
             memberName: prop,
           });
         } else if (obj?.type === 'identifier' && prop) {
@@ -794,6 +851,7 @@ export function extractJsStructural(file, source, rootNode, _language) {
     classes,
     callSites,
     jsxCalls,
+    objectMembers,
     cjsSurface,
   };
 }
@@ -1073,6 +1131,22 @@ export function resolveStructuralJs(jsFiles, graph, appModel = null, configs = {
     classMetaByFile.set(file, map);
   }
 
+  // Index member-function assignments per file so a same-file `this.member` call
+  // inside `obj.member = function(){}` can dispatch to `obj`'s own members.
+  const objectMembersByFile = new Map();
+  for (const file of paths) {
+    const members = facts[file]?.js?.objectMembers ?? [];
+    if (!members.length) continue;
+    const map = new Map();
+    for (const member of members) {
+      const key = `${member.object}\0${member.member}`;
+      const lines = map.get(key) ?? [];
+      lines.push(member.line);
+      map.set(key, lines);
+    }
+    objectMembersByFile.set(file, map);
+  }
+
   // Follow exports + re-exports across files with cycle protection
   const resolveExportedSymbol = (file, exportedName, seen = new Set()) => {
     const cleanF = clean(file);
@@ -1220,6 +1294,19 @@ export function resolveStructuralJs(jsFiles, graph, appModel = null, configs = {
       } else if (c.kind === 'thisMethod') {
         target = resolveClassMethod(file, c.className, c.memberName);
         provenance = 'EXTRACTED';
+      } else if (c.kind === 'thisObjectMethod') {
+        // Same-file/prototype dispatch: `res.send = function(){ this.json(); }`.
+        // Heuristic (the receiver is the assigned object at call time), so INFERRED.
+        const lines = objectMembersByFile.get(file)?.get(`${c.objectName}\0${c.memberName}`) ?? [];
+        for (const line of lines) {
+          target = findDeclNode(file, c.memberName, line, null, 'function');
+          if (target) break;
+        }
+        if (!target && c.objectName.endsWith('.prototype')) {
+          const className = c.objectName.slice(0, -'.prototype'.length);
+          if (classMetaByFile.get(file)?.has(className)) target = resolveClassMethod(file, className, c.memberName);
+        }
+        provenance = 'INFERRED';
       } else if (c.kind === 'newMethod') {
         if (classMetaByFile.get(file)?.has(c.className)) {
           target = resolveClassMethod(file, c.className, c.memberName);
@@ -1233,7 +1320,8 @@ export function resolveStructuralJs(jsFiles, graph, appModel = null, configs = {
         }
       }
 
-      if (target && target.id !== caller.id) {
+      // Keep genuine self-recursion (consistent with the Python and semantic passes).
+      if (target) {
         addEdge({
           source: caller.id,
           target: target.id,
@@ -1258,7 +1346,7 @@ export function resolveStructuralJs(jsFiles, graph, appModel = null, configs = {
           target = resolveExportedSymbol(modTarget, jc.imported)?.node ?? null;
         }
       }
-      if (target && target.id !== caller.id) {
+      if (target) {
         addEdge({
           source: caller.id,
           target: target.id,
