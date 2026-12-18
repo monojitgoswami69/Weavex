@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { detectRuntimeCapabilities } from './analysis-mode.mjs';
+import { mergeEdge } from './schema.mjs';
 
 const require = createRequire(import.meta.url);
 const PYRIGHT_LANGSERVER = (() => { try { return require.resolve('pyright/langserver.index.js'); } catch { return null; } })();
@@ -466,6 +467,7 @@ plan = (payload.get('plan') or {}) if files is not payload else {}
 PLAN_ROOTS = plan.get('roots') or {}
 PLAN_OWNERS = plan.get('owners') or {}
 PLAN_RULES = plan.get('rules') or {}
+PLAN_SELF_PACKAGES = plan.get('selfPackages') or {}
 paths = sorted(p.replace('\\\\', '/').removeprefix('./') for p in files)
 sources = {p: str(files[p]) for p in files}
 nodes, edges, unresolved, diagnostics, calls = [], [], [], [], []
@@ -625,6 +627,12 @@ def member_module(package_dir, name):
 def module_targets(source, mod, base=None):
     # Files and namespace directories named by a module, nearest root first.
     roots = [base] if base is not None else PLAN_ROOTS.get(source) or ['']
+    # src-layout self-package: an absolute import of the project's own package name
+    # searches the declared source root (e.g. 'src') first, so 'import flask' /
+    # 'from flask.globals import x' resolve to the local src tree from any file.
+    if base is None and mod:
+        sp = PLAN_SELF_PACKAGES.get(mod.split('.')[0])
+        if sp: roots = list(dict.fromkeys(list(sp) + list(roots)))
     out = []
     for root in roots:
         path = (root + '/' if root else '') + mod.replace('.', '/')
@@ -682,7 +690,7 @@ for p in paths:
                 target, status, candidates = resolve_statement(p, a.name, 0)
                 imp_entry = {'kind': 'import', 'module': a.name, 'level': 0, 'names': [{'name': a.name, **({'asname': a.asname} if a.asname else {})}], 'line': node.lineno}
                 if target:
-                    if target != p: edges.append({'source': file_ids[p], 'target': file_ids[target], 'label': 'imports', 'provenance': 'RESOLVED'})
+                    if target != p: edges.append({'source': file_ids[p], 'target': file_ids[target], 'label': 'imports', 'provenance': 'RESOLVED', 'file': p, 'line': node.lineno})
                     binding = {'scope': scope_str, 'local': a.asname or a.name.split('.')[0], 'target': target, 'symbol': '*'}
                     # import pkg.mod (no alias) binds the head package pkg; the
                     # dotted tail still routes pkg.mod.fn through the leaf module.
@@ -727,7 +735,7 @@ for p in paths:
                     # A from-package import links the child module; its initializer is
                     # reached through that module.
                     if imported_target and imported_target != p:
-                        edges.append({'source': file_ids[p], 'target': file_ids[imported_target], 'label': 'imports', 'provenance': 'RESOLVED'})
+                        edges.append({'source': file_ids[p], 'target': file_ids[imported_target], 'label': 'imports', 'provenance': 'RESOLVED', 'file': p, 'line': node.lineno})
                 if package_dir and not resolved_members:
                     unresolved_import(p, node, '.' * node.level + (node.module or ''), 'namespace-package', [])
             else:
@@ -1160,12 +1168,103 @@ for c in calls:
                 class_name=classes[0].split(':')[-1]
                 found=data['methods'].get(class_name,{}).get(callee[1],[])
                 if len(found)==1: target=found[0]
-    if target: edges.append({'source': c['from'], 'target': target, 'label': 'calls', 'provenance': provenance})
+    c['resolved'] = target is not None
+    if target: edges.append({'source': c['from'], 'target': target, 'label': 'calls', 'provenance': provenance, 'file': p, 'line': c['line']})
     else:
         unresolved.append({'file': p, 'line': c['line'], 'kind': 'call', 'name': '.'.join(callee), 'from': c['from']})
 
+# Inheritance: emit 'extends' for every class base list. Local bases resolve through
+# the same import-aware machinery as calls (precise, never global name matching);
+# external bases (e.g. enum.Enum) become honest virtual external class nodes rather
+# than being silently dropped.
+ext_nodes = set()
+for p in paths:
+    data = by_file[p]
+    if not data or not isinstance(data, dict): continue
+    for cls in (meta.get(p, {}).get('classes') or []):
+        cls_id = cls.get('id'); cls_scope = cls.get('scope', '')
+        if not cls_id: continue
+        for base in (cls.get('bases') or []):
+            clean_base = base.split('[')[0].strip()
+            if not clean_base: continue
+            parts = clean_base.split('.')
+            target = None
+            if len(parts) == 1:
+                name = parts[0]
+                for prefix in scope_chain_prefixes(p, cls_scope):
+                    found = [x for x in data['scopedSymbols'].get(prefix, {}).get(name, []) if x.startswith('class:')]
+                    if found:
+                        if len(found) == 1: target = found[0]
+                        break
+                if not target:
+                    imp = import_binding_for(p, cls_scope, name)
+                    if imp:
+                        resolved = imported_symbol_target(imp)
+                        if resolved and resolved.startswith('class:'): target = resolved
+            else:
+                imp = import_binding_for(p, cls_scope, parts[0])
+                if imp and imp['symbol'] == '*':
+                    resolved = imported_chain_target(imp, parts[1:], p)
+                    if resolved and resolved.startswith('class:'): target = resolved
+                if not target and len(parts) == 2:
+                    head_classes = [x for x in data['symbols'].get(parts[0], []) if x.startswith('class:')]
+                    if len(head_classes) == 1:
+                        nested = [x for x in data['scopedSymbols'].get(parts[0], {}).get(parts[1], []) if x.startswith('class:')]
+                        if len(nested) == 1: target = nested[0]
+            if target and target != cls_id:
+                edges.append({'source': cls_id, 'target': target, 'label': 'extends', 'provenance': 'RESOLVED', 'file': p, 'line': cls['line']})
+            elif not target:
+                ext_id = 'extclass:' + clean_base
+                if ext_id not in ext_nodes:
+                    ext_nodes.add(ext_id)
+                    nodes.append({'id': ext_id, 'name': parts[-1], 'type': 'class', 'metadata': {'external': True, 'base': clean_base}})
+                edges.append({'source': cls_id, 'target': ext_id, 'label': 'extends', 'provenance': 'EXTRACTED', 'file': p, 'line': cls['line']})
+
+# Pyright query selection: fair (per-file round-robin) + smart (prioritize cross-module
+# self/cls instance-attribute chains over obvious stdlib/third-party heads). Only calls
+# the AST pass could not resolve need a definition lookup, so the budget is spent on the
+# sites that actually gain recall instead of the first few alphabetical files.
+PYRIGHT_EXTERNAL_HEADS = frozenset((
+    'np', 'numpy', 'pd', 'pandas', 'plt', 'matplotlib', 'cv2', 'logger', 'logging',
+    'st', 'streamlit', 'os', 'sys', 're', 'json', 'math', 'time', 'datetime', 'pathlib',
+    'typing', 'functools', 'itertools', 'collections', 'abc', 'enum', 'dataclasses',
+    'subprocess', 'threading', 'asyncio', 'pytest', 'unittest', 'mock', 'urllib', 'http',
+    'socket', 'io', 'copy', 'random', 'string', 'textwrap', 'inspect', 'traceback',
+    'warnings', 'contextlib', 'tempfile', 'shutil', 'glob', 'pickle', 'hashlib', 'base64',
+    'uuid', 'click', 'jinja2', 'werkzeug', 'yaml', 'toml', 'six', 'tqdm', 'scipy',
+    'sklearn', 'torch', 'tensorflow', 'PIL', 'boto3', 'botocore', 'redis', 'sqlalchemy',
+    'alembic', 'logging',
+))
+MAX_PYRIGHT_QUERIES = 800
+
+def select_pyright_queries(all_calls, cap):
+    tiers = {0: [], 1: [], 2: []}
+    for c in all_calls:
+        if c.get('route') or len(c.get('callee', [])) <= 1 or c.get('resolved'): continue
+        head = c['callee'][0]
+        tier = 0 if head in ('self', 'cls') else (2 if head in PYRIGHT_EXTERNAL_HEADS else 1)
+        tiers[tier].append(c)
+    out = []
+    for tier in (0, 1, 2):
+        by_file = {}
+        for c in tiers[tier]: by_file.setdefault(c['file'], []).append(c)
+        files = sorted(by_file)
+        for f in files: by_file[f].sort(key=lambda c: (c['line'], c.get('character', 0)))
+        idx = 0
+        while len(out) < cap:
+            progressed = False
+            for f in files:
+                lst = by_file[f]
+                if idx < len(lst):
+                    out.append(lst[idx]); progressed = True
+                    if len(out) >= cap: break
+            if not progressed: break
+            idx += 1
+        if len(out) >= cap: break
+    return out
+
 # symtable validates module-level symbol tables and helps keep syntax failures explicit.
-result={'nodes':nodes,'edges':edges,'unresolved':unresolved,'diagnostics':diagnostics,'pyrightQueries':[c for c in calls if not c.get('route') and len(c.get('callee',[])) > 1][:120],'ambiguous':{f: sorted(v) for f, v in ambiguous.items()},'meta':meta}
+result={'nodes':nodes,'edges':edges,'unresolved':unresolved,'diagnostics':diagnostics,'pyrightQueries':select_pyright_queries(calls, MAX_PYRIGHT_QUERIES),'ambiguous':{f: sorted(v) for f, v in ambiguous.items()},'meta':meta}
 print(json.dumps(result, allow_nan=False, separators=(',', ':')))
 `;
 
@@ -1242,12 +1341,33 @@ export function pythonImportModel(files, applications) {
     const owner = ownerByFile[target] ?? null;
     return owner === null || owner === same || kin.includes(owner);
   };
+  // src-layout self-package mapping: a declared source root (e.g. `src`, from
+  // pyproject/setup.py/setup.cfg `where`/package roots) that directly contains an
+  // importable package maps that package's distribution name to the root. Absolute
+  // self-imports (`import flask`, `from flask.globals import x`) then resolve to the
+  // local src tree from any file, instead of being modeled as an external package.
+  const selfPackages = {};
+  for (const app of apps) {
+    const appRoots = Array.isArray(app.pythonRoots) ? app.pythonRoots.map(cleanRoot) : [];
+    for (const root of appRoots) {
+      const isSrcRoot = root !== app.root || root === 'src' || root.endsWith('/src');
+      if (!isSrcRoot) continue;
+      for (const pkgDir of packages) {
+        if (pkgDir === root || dirOf(pkgDir) !== root) continue;
+        const name = root ? pkgDir.slice(root.length + 1) : pkgDir;
+        if (!name || name.includes('/')) continue;
+        (selfPackages[name] ??= []).push(root);
+      }
+    }
+  }
+  for (const name of Object.keys(selfPackages)) selfPackages[name] = [...new Set(selfPackages[name])].sort();
   return {
     roots,
     // Whether `file` may link to `target` under the application scope rules.
     allows,
+    selfPackages,
     // The plan hands the same roots and rules to the helper that resolves imports.
-    plan: { roots, owners: Object.fromEntries(paths.map((file) => [file, ownerByFile[file] ?? null])), rules },
+    plan: { roots, owners: Object.fromEntries(paths.map((file) => [file, ownerByFile[file] ?? null])), rules, selfPackages },
   };
 }
 
@@ -1370,9 +1490,9 @@ async function resolveWithPyright(files, facts, model, overallMs = 12000) {
         // A semantic result obeys the same scope and ambiguity rules as an import.
         if (!model.allows(r.q.file, name) || facts.ambiguous?.[r.q.file]?.includes(name)) continue;
         const target = nodeByFileLine.get(`${name}:${loc.range?.start?.line + 1}`);
-        // Carry the query's call site so unresolved suppression matches the exact
-        // source+line (a line-less RESOLVED edge would leave a phantom unresolved).
-        if (target && target !== r.q.from) out.push({ source: r.q.from, target, label: 'calls', provenance: 'RESOLVED', line: r.q.line });
+        // Carry the query's call site (file + line) so unresolved suppression matches
+        // the exact site and the edge is traceable to its source location.
+        if (target && target !== r.q.from) out.push({ source: r.q.from, target, label: 'calls', provenance: 'RESOLVED', file: r.q.file, line: r.q.line });
       }
     }
     return { edges: out, failedQueries: lookupFailures.length };
@@ -1502,14 +1622,32 @@ export async function analyzePython(files, { applications, pythonBin, mode = 'au
     }
   }
   const edges = new Map();
-  for (const edge of [...facts.edges, ...semanticEdges]) edges.set(`${edge.source}\0${edge.target}\0${edge.label}`, edge);
+  // Dedup call edges at the exact call site (source+target+label+file+line) so repeated
+  // calls to the same target on different lines each keep their own site. A site-less
+  // (source,target,label) key would collapse them to the last line and leave phantom
+  // unresolved entries at the other sites. Other labels keep one edge per logical pair.
+  const edgeKey = (edge) => edge.label === 'calls'
+    ? `${edge.source}\0${edge.target}\0${edge.label}\0${edge.file ?? ''}\0${edge.line ?? ''}`
+    : `${edge.source}\0${edge.target}\0${edge.label}`;
+  for (const edge of [...facts.edges, ...semanticEdges]) {
+    const key = edgeKey(edge);
+    const existing = edges.get(key);
+    edges.set(key, existing ? mergeEdge(existing, edge) : edge);
+  }
   // Suppress unresolved calls only at the exact resolved call site (source + line),
   // not by last-segment name (which would hide a different receiver's unresolved call).
   const resolvedCallSites = new Set([...edges.values()]
     .filter((edge) => edge.label === 'calls')
     .map((edge) => `${edge.source}\0${edge.line ?? ''}`));
-  const unresolved = facts.unresolved.filter((entry) =>
-    !(entry.kind === 'call' && resolvedCallSites.has(`${entry.from}\0${entry.line ?? ''}`)));
+  const unresolvedSeen = new Set();
+  const unresolved = [];
+  for (const entry of facts.unresolved) {
+    if (entry.kind === 'call' && resolvedCallSites.has(`${entry.from}\0${entry.line ?? ''}`)) continue;
+    const uKey = `${entry.kind}\0${entry.file ?? ''}\0${entry.line ?? ''}\0${entry.name ?? ''}\0${entry.from ?? ''}`;
+    if (unresolvedSeen.has(uKey)) continue;
+    unresolvedSeen.add(uKey);
+    unresolved.push(entry);
+  }
   return {
     unavailable: false,
     pythonStatus: 'active',

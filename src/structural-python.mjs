@@ -1,6 +1,15 @@
 import { mergeEdge } from './schema.mjs';
 import { pythonImportModel } from './python.mjs';
 
+// Call edges are deduped at the exact call site (source+target+label+file+line) so
+// repeated calls to the same target on different lines keep their own site; this is
+// what lets unresolved suppression (source+line) clear every resolved site instead of
+// leaving phantom unresolved entries at the collapsed lines. Other labels keep one
+// edge per logical source/target pair.
+const pythonEdgeKey = (edge) => edge.label === 'calls'
+  ? `${edge.source}\0${edge.target}\0${edge.label}\0${edge.file ?? ''}\0${edge.line ?? ''}`
+  : `${edge.source}\0${edge.target}\0${edge.label}`;
+
 const FRAMEWORK_CALL_NAMES = new Set([
   'include_router', 'register_blueprint', 'add_url_rule', 'add_api_route',
   'before_request', 'after_request', 'errorhandler', 'exception_handler',
@@ -1381,6 +1390,7 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
   const model = pythonImportModel(pyFiles, appModel);
   const rootsByFile = model.roots ?? {};
   const allows = model.allows ?? (() => true);
+  const selfPackages = model.selfPackages ?? {};
   const sources = new Set(paths);
   const moduleDirSet = new Set();
   for (const p of paths) {
@@ -1409,7 +1419,13 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
     return moduleFile(pkgDir ? `${pkgDir}/${name}` : name);
   };
   const moduleTargets = (sourceFile, mod, base = null) => {
-    const roots = base !== null ? [base] : (rootsByFile[sourceFile] ?? ['']);
+    let roots = base !== null ? [base] : (rootsByFile[sourceFile] ?? ['']);
+    // src-layout self-package: an absolute import of the project's own package name
+    // searches the declared source root first (mirrors the semantic helper plan).
+    if (base === null && mod) {
+      const sp = selfPackages[mod.split('.')[0]];
+      if (sp) roots = [...new Set([...sp, ...roots])];
+    }
     const out = [];
     for (const root of roots) {
       const joined = (root ? `${root}/` : '') + (mod ? mod.replace(/\./g, '/') : '');
@@ -1455,13 +1471,13 @@ export function resolveStructuralPython(pyFiles, graph, appModel) {
   const edgeMap = new Map();
   for (const edge of graph.edges) {
     if (edge.label === 'imports' && edge.source.endsWith('.py')) continue;
-    const key = `${edge.source}\0${edge.target}\0${edge.label}`;
+    const key = pythonEdgeKey(edge);
     const existing = edgeMap.get(key);
     edgeMap.set(key, existing ? mergeEdge(existing, edge) : edge);
   }
   const addEdge = (edge) => {
     if (edge.label === 'imports' && edge.source === edge.target) return;
-    const key = `${edge.source}\0${edge.target}\0${edge.label}`;
+    const key = pythonEdgeKey(edge);
     const existing = edgeMap.get(key);
     edgeMap.set(key, existing ? mergeEdge(existing, edge) : edge);
   };
@@ -1952,12 +1968,12 @@ export function reconcilePythonSemantic(graph, pyFiles, semantic, structuralMeta
     ) {
       continue;
     }
-    const key = `${edge.source}\0${edge.target}\0${edge.label}`;
+    const key = pythonEdgeKey(edge);
     edgeMap.set(key, edge);
   }
   for (const edge of semantic.edges ?? []) {
     const cloned = structuredClone(edge);
-    const key = `${cloned.source}\0${cloned.target}\0${cloned.label}`;
+    const key = pythonEdgeKey(cloned);
     const existing = edgeMap.get(key);
     edgeMap.set(key, existing ? mergeEdge(existing, cloned) : cloned);
   }
@@ -1978,11 +1994,18 @@ export function reconcilePythonSemantic(graph, pyFiles, semantic, structuralMeta
     if (!(u.file?.endsWith('.py') && u.kind === 'import')) return true;
     return brokenPyFiles.has(u.file) || !semanticImportedFiles.has(`file:${u.file}`);
   });
-  const mergedUnresolved = [...nonPyUnresolved];
+  const mergedUnresolved = [];
+  const unresolvedSeen = new Set();
+  const pushUnresolved = (u) => {
+    const k = `${u.kind}\0${u.file ?? ''}\0${u.line ?? ''}\0${u.name ?? ''}\0${u.from ?? ''}`;
+    if (unresolvedSeen.has(k)) return;
+    unresolvedSeen.add(k);
+    mergedUnresolved.push(u);
+  };
+  for (const u of nonPyUnresolved) pushUnresolved(u);
   for (const u of semantic.unresolved ?? []) {
-    if (!(u.kind === 'call' && pyResCallSites.has(`${u.from}\0${u.line ?? ''}`))) {
-      mergedUnresolved.push(structuredClone(u));
-    }
+    if (u.kind === 'call' && pyResCallSites.has(`${u.from}\0${u.line ?? ''}`)) continue;
+    pushUnresolved(structuredClone(u));
   }
   graph.unresolved = mergedUnresolved;
 
